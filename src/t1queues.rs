@@ -615,39 +615,54 @@ impl<T: Clone> WSUdpLike<T> {
             .expect("modulo by zero (data.len() == 0)");
     }
 
-    fn edit_my_state(&mut self, size_of_ret: usize, last_item_ctr: u64) {
+    fn edit_my_state(&mut self, size_of_ret: usize, last_item_ctr: u64) -> Result<(), String> {
         let le = self.data.len();
-        let end = EXPCP!(
-            size_of_ret.checked_add(self.k_mod),
-            "err self.k_mod + size_of_ret"
-        );
+
+        if le == 0 {
+            return Err("err edit_my_state: data.len() is 0".to_string());
+        }
+        if self.k_mod >= le {
+            return Err("err edit_my_state: self.k_mod >= data.len()".to_string());
+        }
+        if size_of_ret > self.in_queue {
+            return Err(
+                "fatal error in pub fn get_queue(): it wants to return more elements than it has"
+                    .to_string(),
+            );
+        }
+        if size_of_ret > le {
+            return Err("err edit_my_state: size_of_ret > data.len()".to_string());
+        }
+
+        let end = size_of_ret
+            .checked_add(self.k_mod)
+            .ok_or_else(|| "err self.k_mod + size_of_ret".to_string())?;
+        let new_in_queue = self
+            .in_queue
+            .checked_sub(size_of_ret)
+            .ok_or_else(|| "err self.in_queue - size_of_ret".to_string())?;
+        let new_k_mod = end
+            .checked_rem(le)
+            .ok_or_else(|| "err (self.k_mod + size_of_ret) % data.len()".to_string())?;
 
         for x in self.k_mod..end {
             let idx = x
                 .checked_rem(le)
-                .expect("division by zero in modulo operation");
-            if let Some(slot) = self.data.get_mut(idx) {
-                *slot = None;
-            }
+                .ok_or_else(|| "division by zero in modulo operation".to_string())?;
+            let slot = self
+                .data
+                .get_mut(idx)
+                .ok_or_else(|| "err edit_my_state: slot index out of range".to_string())?;
+            *slot = None;
         }
 
-        self.in_queue = match self.in_queue.checked_sub(size_of_ret) {
-            Some(new_in) => new_in,
-            None => {
-                panic!(
-                    r#"fatal error in pub fn get_queue().
-                function pub fn get_queue wants to
-            return more elements than it has,
-            can't be handled via Result<>, Sorry~~"#
-                );
-            },
-        };
-
-        self.k_add(size_of_ret);
+        self.in_queue = new_in_queue;
+        self.k_mod = new_k_mod;
         self.last_give_ctr = Some(last_item_ctr);
+        Ok(())
     }
 
-    fn fill_queue_vec(&mut self, vec: &mut Vec<(u64, T)>) {
+    fn fill_queue_vec(&mut self, vec: &mut Vec<(u64, T)>) -> Result<(), String> {
         vec.clear(); //Be sure to clean before use!
         vec.extend(
             self.data
@@ -656,20 +671,23 @@ impl<T: Clone> WSUdpLike<T> {
                 .skip(self.k_mod)
                 .take(self.data.len())
                 .take_while(|opt| opt.is_some())
-                .map(|opt| EXPCP!(opt.as_ref(), "unreal state").clone()),
+                .filter_map(|opt| opt.as_ref().map(|(ctr, item)| (*ctr, item.clone()))),
         );
 
-        self.edit_my_state(
-            vec.len(),
-            match vec.last() {
-                Some(x) => x.0,
-
-                _ => {
-                    vec.clear();
-                    return;
-                },
+        let last_item_ctr = match vec.last() {
+            Some(x) => x.0,
+            None => {
+                vec.clear();
+                return Ok(());
             },
-        );
+        };
+
+        if let Err(err) = self.edit_my_state(vec.len(), last_item_ctr) {
+            vec.clear();
+            return Err(err);
+        }
+
+        Ok(())
     }
     ///Retrieve all possible queues from the packets
     ///The packets are sorted in ascending order, without skipping counters,without,duplication
@@ -678,19 +696,24 @@ impl<T: Clone> WSUdpLike<T> {
     ///If pre_created_vec is none, a new vector is created into which the values ​​are placed,
     ///and the function returns Some.
     ///If there are no ready packets in the queue, the queue will always return None.
+    ///Returns Err if the internal queue state is inconsistent.
     pub fn get_queue(
         &mut self,
         pre_created_vec: Option<&mut Vec<(u64, T)>>,
-    ) -> Option<Vec<(u64, T)>> {
+    ) -> Result<Option<Vec<(u64, T)>>, String> {
         match pre_created_vec {
             Some(vec) => {
-                self.fill_queue_vec(vec);
-                None
+                self.fill_queue_vec(vec)?;
+                Ok(None)
             },
             None => {
                 let mut vec = Vec::new();
-                self.fill_queue_vec(&mut vec);
-                if vec.is_empty() { None } else { Some(vec) }
+                self.fill_queue_vec(&mut vec)?;
+                if vec.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(vec))
+                }
             },
         }
     }
@@ -900,14 +923,18 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
     }
 
     ///take an element by its id value and delete it from the table
-    fn get_removed_elem(&mut self, id: u64) -> Option<ElemMy<T, P>> {
+    fn get_removed_elem(&mut self, id: u64) -> Result<Option<ElemMy<T, P>>, String> {
         let removed_elem = self.data_map.remove(&id);
 
-        if removed_elem.is_none() {
-            None
-        } else {
-            self.elems_in_me = EXPCP!(self.elems_in_me.checked_sub(1), "impossible situation");
-            removed_elem
+        match removed_elem {
+            None => Ok(None),
+            Some(elem) => {
+                self.elems_in_me = self
+                    .elems_in_me
+                    .checked_sub(1)
+                    .ok_or_else(|| "impossible situation: elems_in_me underflow".to_string())?;
+                Ok(Some(elem))
+            },
         }
     }
 
@@ -915,9 +942,74 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
     ///Each element has a pointer in the form of an id
     ///cl -> means the next element
     ///cb -> means the previous element
-    pub fn remove(&mut self, id: u64) -> Option<(T, P)> {
+    ///Returns Ok(None) if the id is not in the queue. Returns Err if the internal
+    ///links are inconsistent; in that case the queue is not modified.
+    pub fn remove(&mut self, id: u64) -> Result<Option<(T, P)>, String> {
+        //validate links before changing anything, so an inconsistent queue
+        //is reported without being modified
+        let (cb, cl) = match self.data_map.get(&id) {
+            Some(elem) => (elem.cb, elem.cl),
+            None => return Ok(None),
+        };
+
+        if self.elems_in_me == 0 {
+            return Err(
+                "critical condition: elems_in_me is 0 but data_map is not empty".to_string(),
+            );
+        }
+        if self.of_max_p.is_none() {
+            return Err(
+                "Critically incorrect algorithm behavior! There are elements in data_map, but \
+                 the value of id_of_max_p is undefined!"
+                    .to_string(),
+            );
+        }
+        if self.of_min_p.is_none() {
+            return Err(
+                "Critically incorrect algorithm behavior! There are elements in data_map, but \
+                 the value of id_of_min_p is undefined!"
+                    .to_string(),
+            );
+        }
+
+        if let Some(x_cb) = cb
+            && !self.data_map.contains_key(&x_cb)
+        {
+            return Err(
+                "critical condition, the .cb counter points to an element that is not in the table"
+                    .to_string(),
+            );
+        }
+        if let Some(x_cl) = cl
+            && !self.data_map.contains_key(&x_cl)
+        {
+            return Err(
+                "critical condition, the .cl counter points to an element that is not in the table"
+                    .to_string(),
+            );
+        }
+        if let Some((max_id, _)) = self.of_max_p.as_ref()
+            && !self.data_map.contains_key(max_id)
+        {
+            return Err(
+                "critical condition, id_of_max_p points to an element that is not in the table"
+                    .to_string(),
+            );
+        }
+        if let Some((min_id, _)) = self.of_min_p.as_ref()
+            && !self.data_map.contains_key(min_id)
+        {
+            return Err(
+                "critical condition, id_of_min_p points to an element that is not in the table"
+                    .to_string(),
+            );
+        }
+
         //take an element by its id value and delete it from the table
-        let removed_elem = self.get_removed_elem(id)?;
+        let removed_elem = match self.get_removed_elem(id)? {
+            Some(elem) => elem,
+            None => return Ok(None),
+        };
 
         // example:
         // | id:10 ,cb:None,cl:2 |---> | id:2 ,cb:10,cl:7 |---> | id:7 ,cb:2,cl:15 |---> | id:15 ,cb:7,cl:None |--->
@@ -935,20 +1027,18 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
         // | id:10 ,cb:None,cl:7 |---> | id:7 ,cb:10,cl:15 |---> | id:15 ,cb:7,cl:None |--->
 
         if let Some(x_cb) = removed_elem.cb {
-            let cb_elem = EXPCP!(
-                self.data_map.get_mut(&x_cb),
-                "critical condition, the .cb counter points to an element that is not in the \
-                     table"
-            );
+            let cb_elem = self.data_map.get_mut(&x_cb).ok_or_else(|| {
+                "critical condition, the .cb counter points to an element that is not in the table"
+                    .to_string()
+            })?;
             cb_elem.cl = removed_elem.cl
         }
 
         if let Some(x_cl) = removed_elem.cl {
-            let cl_elem = EXPCP!(
-                self.data_map.get_mut(&x_cl),
-                "critical condition, the .cl counter points to an element that is not in the \
-                     table"
-            );
+            let cl_elem = self.data_map.get_mut(&x_cl).ok_or_else(|| {
+                "critical condition, the .cl counter points to an element that is not in the table"
+                    .to_string()
+            })?;
             cl_elem.cb = removed_elem.cb
         }
 
@@ -958,24 +1048,26 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
         if let Some(last_elem_id) = self.of_max_p.as_ref() {
             if last_elem_id.0 == id {
                 if let Some(cb_id) = removed_elem.cb.as_ref() {
-                    self.of_max_p = Some((
-                        *cb_id,
-                        EXPCP!(
-                            self.data_map.get(cb_id),
-                            "Critical error: incorrect logic, link to previous element \
-                                 exists, but it is missing from the table."
-                        )
+                    let p_order = self
+                        .data_map
+                        .get(cb_id)
+                        .ok_or_else(|| {
+                            "Critical error: incorrect logic, link to previous element exists, \
+                             but it is missing from the table."
+                                .to_string()
+                        })?
                         .p_order
-                        .clone(),
-                    ));
+                        .clone();
+                    self.of_max_p = Some((*cb_id, p_order));
                 } else {
                     self.of_max_p = None;
                 }
             }
         } else {
-            panic!(
+            return Err(
                 "Critically incorrect algorithm behavior! There are elements in data_map, but \
-                     the value of id_of_max_p is undefined!"
+                 the value of id_of_max_p is undefined!"
+                    .to_string(),
             );
         }
         //If the deleted element was the element with the smallest P,
@@ -984,28 +1076,30 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
         if let Some(first_elem_id) = self.of_min_p.as_ref() {
             if first_elem_id.0 == id {
                 if let Some(cl_id) = removed_elem.cl.as_ref() {
-                    self.of_min_p = Some((
-                        *cl_id,
-                        EXPCP!(
-                            self.data_map.get(cl_id),
+                    let p_order = self
+                        .data_map
+                        .get(cl_id)
+                        .ok_or_else(|| {
                             "Critical error: incorrect logic, link does not exist, but it is \
-                                 missing from the table."
-                        )
+                             missing from the table."
+                                .to_string()
+                        })?
                         .p_order
-                        .clone(),
-                    ));
+                        .clone();
+                    self.of_min_p = Some((*cl_id, p_order));
                 } else {
                     self.of_min_p = None;
                 }
             }
         } else {
-            panic!(
+            return Err(
                 "Critically incorrect algorithm behavior! There are elements in data_map, but \
-                     the value of id_of_max_p is undefined!"
+                 the value of id_of_min_p is undefined!"
+                    .to_string(),
             );
         }
 
-        Some((removed_elem.data, removed_elem.p_order.clone()))
+        Ok(Some((removed_elem.data, removed_elem.p_order)))
     }
     ///returns all elements whose p_order value is less than or equal to
     ///p_order_limit as a list Vec<(u64, P, T)>, where u64 is its id, P is
@@ -1692,7 +1786,7 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
                          operations; most likely, the packet has an error.",
                 )?;
 
-            if let Some(ref del_elem) = wait_queue.remove(ret_el) {
+            if let Some(ref del_elem) = wait_queue.remove(ret_el)? {
                 if let Some(min_xax) = &mut min_del {
                     if *min_xax > del_elem.1 {
                         *min_xax = del_elem.1.clone();
@@ -1709,7 +1803,9 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
                     max_del = Some(del_elem.1.clone())
                 }
 
-                how_was_deleted = EXPCP!(how_was_deleted.checked_add(1), "err 1 + how_was_deleted");
+                how_was_deleted = how_was_deleted
+                    .checked_add(1)
+                    .ok_or_else(|| "err 1 + how_was_deleted".to_string())?;
             }
 
             if pre_pross.1 == ret_el {

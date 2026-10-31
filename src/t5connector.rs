@@ -281,6 +281,11 @@ impl_ws_connection! {
                     all_pack_len, sp.mtu
                 )))?;
 
+
+        let _pt = sp.what_should_send;
+
+
+
         init_all_pack_to_send_wrapper(
             buffer_operating_range,
             tp,
@@ -295,9 +300,7 @@ impl_ws_connection! {
             mut_fms,
             sp,
         )?;
-
         //         debug_assert_eq!(self.non_alloc_buf.0, Some(all_pack_len));
-
         Ok(())
     }
 

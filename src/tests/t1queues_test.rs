@@ -109,7 +109,7 @@ mod test_wait {
                     let bs = final_vec.first().unwrap().0;
 
                     for retme in bs..bl {
-                        waa.remove(retme);
+                        let _ = waa.remove(retme);
                     }
 
                     let temp = waa
@@ -121,7 +121,7 @@ mod test_wait {
                         assert_eq!(prevec.len(), 0, "id need pre {}", pre_vec);
                     }
                 }
-                waa.remove(4).unwrap();
+                waa.remove(4).unwrap().unwrap();
                 //====================================
                 let temp = waa.get_elements_to(
                     waa.max_elem_id_and_p().unwrap().1,
@@ -140,9 +140,9 @@ mod test_wait {
                     vec![0, 1, 2, 3, 5, 6, 7, 8, 9]
                 );
 
-                waa.remove(5).unwrap();
-                waa.remove(7).unwrap();
-                waa.remove(1).unwrap();
+                waa.remove(5).unwrap().unwrap();
+                waa.remove(7).unwrap().unwrap();
+                waa.remove(1).unwrap().unwrap();
 
                 //====================================
                 let temp = waa.get_elements_to(
@@ -164,16 +164,16 @@ mod test_wait {
                 assert_eq!(waa.max_elem_id_and_p(), Some((9, 9)));
                 assert_eq!(waa.min_elem_id_and_p(), Some((0, 0)));
 
-                waa.remove(9).unwrap();
+                waa.remove(9).unwrap().unwrap();
 
                 assert_eq!(waa.max_elem_id_and_p(), Some((8, 8)));
 
-                waa.remove(8).unwrap();
+                waa.remove(8).unwrap().unwrap();
 
                 assert_eq!(waa.max_elem_id_and_p(), Some((6, 6)));
                 assert_eq!(waa.min_elem_id_and_p(), Some((0, 0)));
 
-                waa.remove(0).unwrap();
+                waa.remove(0).unwrap().unwrap();
 
                 assert_eq!(waa.min_elem_id_and_p(), Some((2, 2)));
 
@@ -186,10 +186,10 @@ mod test_wait {
                 assert!(waa.push(30, 1000000, true).is_err());
                 assert!(waa.push(31, 1001, true).is_ok());
 
-                waa.remove(2).unwrap();
-                waa.remove(20).unwrap();
-                waa.remove(6).unwrap();
-                waa.remove(10).unwrap();
+                waa.remove(2).unwrap().unwrap();
+                waa.remove(20).unwrap().unwrap();
+                waa.remove(6).unwrap().unwrap();
+                waa.remove(10).unwrap().unwrap();
 
                 assert!(waa.push(50, 0, true).is_ok());
                 assert!(waa.push(51, 43, true).is_ok());
@@ -227,11 +227,11 @@ mod test_wait {
                     vec![3, 1000, 1001, 1001, 1001, 1001]
                 );
 
-                waa.remove(31).unwrap();
-                waa.remove(30).unwrap();
-                waa.remove(50).unwrap();
-                waa.remove(51).unwrap();
-                waa.remove(52).unwrap();
+                waa.remove(31).unwrap().unwrap();
+                waa.remove(30).unwrap().unwrap();
+                waa.remove(50).unwrap().unwrap();
+                waa.remove(51).unwrap().unwrap();
+                waa.remove(52).unwrap().unwrap();
 
                 /*
                 println!("==============");
@@ -247,7 +247,7 @@ mod test_wait {
                 assert_eq!(waa.max_elem_id_and_p(), Some((3, 3)));
                 assert_eq!(waa.min_elem_id_and_p(), Some((3, 3)));
                 assert_eq!(waa.elems_in_me(), 1);
-                waa.remove(3).unwrap();
+                waa.remove(3).unwrap().unwrap();
 
                 assert_eq!(waa.max_elem_id_and_p(), None);
                 assert_eq!(waa.min_elem_id_and_p(), None);
@@ -612,7 +612,7 @@ mod tests_wudp {
                 let geu = if is_prea {
                     vv.clone()
                 } else {
-                    geu.unwrap().clone()
+                    geu.unwrap().unwrap().clone()
                 };
 
                 assert_eq!(geu.len(), 13);
@@ -643,12 +643,14 @@ mod tests_wudp {
         is_pre: bool,
         pre_ve: &mut Vec<(u64, T)>,
     ) -> Vec<(u64, T)> {
-        let geu = uddp.get_queue(if is_pre {
-            Some(pre_ve)
-        } else {
-            pre_ve.clear();
-            None
-        });
+        let geu = uddp
+            .get_queue(if is_pre {
+                Some(pre_ve)
+            } else {
+                pre_ve.clear();
+                None
+            })
+            .unwrap();
 
         if is_pre {
             assert!(geu.is_none())
@@ -1488,7 +1490,7 @@ mod test_collab {
 
                     for non_prosf in get_non_proff_ctr {
                         net_steak.push(non_prosf.0);
-                        wait_que.remove(non_prosf.0).unwrap();
+                        wait_que.remove(non_prosf.0).unwrap().unwrap();
                         wait_que
                             .push(
                                 non_prosf.0,
@@ -1554,7 +1556,7 @@ mod test_collab {
                     ctrs_que.push(*x, 0.2).unwrap();
                 }
                 //udp wue cheak
-                for pack in udp_que.get_queue(None).unwrap_or(vec![]) {
+                for pack in udp_que.get_queue(None).unwrap().unwrap_or(vec![]) {
                     if pack.0 > 0 {
                         if un_blear_ctr + 1 == pack.0 {
                             un_blear_ctr += 1;
@@ -1590,5 +1592,43 @@ mod test_collab {
         }
 
         println!("{:?}", wait_que.get_elements_to(999999999999999999.0, None));
+    }
+}
+
+mod test_result_errors {
+    #![allow(clippy::unwrap_used)]
+
+    use crate::t1queues::*;
+
+    #[test]
+    fn remove_unknown_id_returns_ok_none() {
+        let mut queue = WSWaitQueue::<u32, u32>::new(4).unwrap();
+        assert_eq!(queue.remove(42).unwrap(), None);
+    }
+
+    #[test]
+    fn remove_broken_link_returns_err_without_mutating_queue() {
+        let mut queue = WSWaitQueue::<u32, u32>::new(4).unwrap();
+        queue.push(1, 1, 10).unwrap();
+        queue.push(2, 2, 20).unwrap();
+        queue.push(3, 3, 30).unwrap();
+
+        queue.data_map.get_mut(&2).unwrap().cb = Some(999);
+
+        assert!(queue.remove(2).is_err());
+        assert_eq!(queue.elems_in_me(), 3);
+        assert!(queue.data_map.contains_key(&2));
+    }
+
+    #[test]
+    fn get_queue_rejects_inconsistent_in_queue_without_panic() {
+        let mut queue = WSUdpLike::<u32>::new(4).unwrap();
+        let item = 0;
+        let _ = queue.insert(0, &item);
+        let _ = queue.insert(1, &item);
+        queue.in_queue = 1;
+
+        assert!(queue.get_queue(None).is_err());
+        assert_eq!(queue.how_items_in_me(), 1);
     }
 }
