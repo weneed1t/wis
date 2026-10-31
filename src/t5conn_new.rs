@@ -259,8 +259,8 @@ impl_ws_connection! {
         )
         .map_err(WisErr::Critical)?;
 
-        let file_splitter =
-            WSFileSplitter::new(connect_param.max_len_file()).map_err(WisErr::Critical)?;
+        let file_splitter = WSFileSplitter::new_for_network(connect_param.max_len_file())
+            .map_err(WisErr::Critical)?;
 
         let intermediate_questionable_packages_queue = connect_param
             .intermediate_questionable_packages_queue()

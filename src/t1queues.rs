@@ -19,7 +19,7 @@ use std::hash::{BuildHasher, Hasher};
 use crate::t0pology::PackTopology;
 
 use crate::w1types::{Crcser, PackScheme, PackTypeGroup as PTG, WSQueueState, WisErr};
-use crate::{EXPCP, checked_cast, t1fields, w1utils};
+use crate::{checked_cast, t1fields, w1utils};
 
 //##############################################################################################################################
 //----------------------------------------TRATE TO INTERPT TYPE 'P' IN WSFbackQueue AS BYTE MESSAGE!----------------------------
@@ -168,7 +168,12 @@ impl<Tcrcser: Crcser> WSTcpLike<Tcrcser> {
         data: &[u8],
     ) -> Result<Box<[Box<[u8]>]>, WisErr<String, String>> {
         //let min_len1 = self.pack_topology.total_minimal_len();
-        let mut ret_paks: Vec<Box<[u8]>> = Vec::with_capacity(10);
+        let mut ret_paks: Vec<Box<[u8]>> = Vec::new();
+        ret_paks.try_reserve(10).map_err(|e| {
+            WisErr::Critical(format!(
+                "failed to reserve memory for the split packet list: {e}"
+            ))
+        })?;
         let mut pos_in_data = 0;
 
         while pos_in_data < data.len() {
@@ -393,21 +398,42 @@ impl<Tcrcser: Crcser> WSTcpLike<Tcrcser> {
             return Err(WisErr::Critical("len_of_curent_pack > mtu".to_string()));
         }
 
+        if len_of_curent_pack < pack_topology.overhead_len() {
+            return Err(WisErr::Critical(
+                "declared packet length is less than topology overhead".to_string(),
+            ));
+        }
+
         if *elem_in_buf_quque >= len_of_curent_pack {
-            *ptr_to_start = EXPCP!(
-                ptr_to_start.checked_add(len_of_curent_pack),
-                "err ptr_to_start + len_of_curent_pack"
-            );
+            let new_ptr = ptr_to_start
+                .checked_add(len_of_curent_pack)
+                .ok_or(WisErr::Critical(
+                    "err ptr_to_start + len_of_curent_pack".to_string(),
+                ))?;
+            if new_ptr <= *ptr_to_start {
+                return Err(WisErr::Critical(
+                    "packet parser made no progress while advancing the buffer".to_string(),
+                ));
+            }
+            *ptr_to_start = new_ptr;
         } else {
             return Ok(false);
         }
 
-        let copy_len = EXPCP!(
-            ptr_to_start.checked_sub(*old_ret_pos),
-            "err ptr_to_start - old_ret_pos"
-        );
+        let copy_len = ptr_to_start
+            .checked_sub(*old_ret_pos)
+            .ok_or(WisErr::Critical(
+                "err ptr_to_start - old_ret_pos".to_string(),
+            ))?;
 
-        let mut boxed_slice = vec![0u8; copy_len].into_boxed_slice();
+        let mut boxed = Vec::new();
+        boxed.try_reserve_exact(copy_len).map_err(|e| {
+            WisErr::Critical(format!(
+                "failed to allocate packet buffer of {copy_len} bytes: {e}"
+            ))
+        })?;
+        boxed.resize(copy_len, 0);
+        let mut boxed_slice = boxed.into_boxed_slice();
 
         {
             let buf_ref = self.u_buf.try_borrow().map_err(|e| {
@@ -423,6 +449,11 @@ impl<Tcrcser: Crcser> WSTcpLike<Tcrcser> {
             boxed_slice.copy_from_slice(src_slice);
         }
 
+        ret_paks.try_reserve(1).map_err(|e| {
+            WisErr::Critical(format!(
+                "failed to reserve memory for a split packet handle: {e}"
+            ))
+        })?;
         ret_paks.push(boxed_slice);
         *old_ret_pos = *ptr_to_start;
 
@@ -608,51 +639,68 @@ impl<T: Clone> WSUdpLike<T> {
         WSQueueState::SuccessfulInsertion
     }
     ///k_mod + addin
-    pub fn k_add(&mut self, addin: usize) {
-        let sum = EXPCP!(self.k_mod.checked_add(addin), "err addin + self.k_mod");
+    pub fn k_add(&mut self, addin: usize) -> Result<(), WisErr<String, String>> {
+        let sum = self
+            .k_mod
+            .checked_add(addin)
+            .ok_or_else(|| WisErr::warning("err addin + self.k_mod: k_mod counter overflow"))?;
+        let le = self.data.len();
+        if le == 0 {
+            return Err(WisErr::critical(
+                "err k_add: data.len() is 0, queue state is inconsistent",
+            ));
+        }
         self.k_mod = sum
-            .checked_rem(self.data.len())
-            .expect("modulo by zero (data.len() == 0)");
+            .checked_rem(le)
+            .ok_or_else(|| WisErr::critical("err k_add: modulo by zero"))?;
+        Ok(())
     }
 
-    fn edit_my_state(&mut self, size_of_ret: usize, last_item_ctr: u64) -> Result<(), String> {
+    fn edit_my_state(
+        &mut self,
+        size_of_ret: usize,
+        last_item_ctr: u64,
+    ) -> Result<(), WisErr<String, String>> {
         let le = self.data.len();
 
         if le == 0 {
-            return Err("err edit_my_state: data.len() is 0".to_string());
+            return Err(WisErr::critical("err edit_my_state: data.len() is 0"));
         }
         if self.k_mod >= le {
-            return Err("err edit_my_state: self.k_mod >= data.len()".to_string());
+            return Err(WisErr::critical(
+                "err edit_my_state: self.k_mod >= data.len()",
+            ));
         }
         if size_of_ret > self.in_queue {
-            return Err(
-                "fatal error in pub fn get_queue(): it wants to return more elements than it has"
-                    .to_string(),
-            );
+            return Err(WisErr::critical(
+                "fatal error in pub fn get_queue(): it wants to return more elements than it has",
+            ));
         }
         if size_of_ret > le {
-            return Err("err edit_my_state: size_of_ret > data.len()".to_string());
+            return Err(WisErr::critical(
+                "err edit_my_state: size_of_ret > data.len()",
+            ));
         }
 
         let end = size_of_ret
             .checked_add(self.k_mod)
-            .ok_or_else(|| "err self.k_mod + size_of_ret".to_string())?;
+            .ok_or_else(|| WisErr::critical("err self.k_mod + size_of_ret"))?;
         let new_in_queue = self
             .in_queue
             .checked_sub(size_of_ret)
-            .ok_or_else(|| "err self.in_queue - size_of_ret".to_string())?;
+            .ok_or_else(|| WisErr::critical("err self.in_queue - size_of_ret"))?;
         let new_k_mod = end
             .checked_rem(le)
-            .ok_or_else(|| "err (self.k_mod + size_of_ret) % data.len()".to_string())?;
+            .ok_or_else(|| WisErr::critical("err (self.k_mod + size_of_ret) % data.len()"))?;
 
         for x in self.k_mod..end {
             let idx = x
                 .checked_rem(le)
-                .ok_or_else(|| "division by zero in modulo operation".to_string())?;
+                .ok_or_else(|| WisErr::critical("division by zero in modulo operation"))?;
             let slot = self
                 .data
                 .get_mut(idx)
-                .ok_or_else(|| "err edit_my_state: slot index out of range".to_string())?;
+                .ok_or_else(|| WisErr::critical("err edit_my_state: slot index out of range"))?;
             *slot = None;
         }
 
@@ -662,7 +710,7 @@ impl<T: Clone> WSUdpLike<T> {
         Ok(())
     }
 
-    fn fill_queue_vec(&mut self, vec: &mut Vec<(u64, T)>) -> Result<(), String> {
+    fn fill_queue_vec(&mut self, vec: &mut Vec<(u64, T)>) -> Result<(), WisErr<String, String>> {
         vec.clear(); //Be sure to clean before use!
         vec.extend(
             self.data
@@ -700,7 +748,7 @@ impl<T: Clone> WSUdpLike<T> {
     pub fn get_queue(
         &mut self,
         pre_created_vec: Option<&mut Vec<(u64, T)>>,
-    ) -> Result<Option<Vec<(u64, T)>>, String> {
+    ) -> Result<Option<Vec<(u64, T)>>, WisErr<String, String>> {
         match pre_created_vec {
             Some(vec) => {
                 self.fill_queue_vec(vec)?;
@@ -724,11 +772,11 @@ impl<T: Clone> WSUdpLike<T> {
     }
 
     ///How many free_spacse are there in the queue?
-    pub fn free_space(&self) -> usize {
-        EXPCP!(
-            self.data.len().checked_sub(self.in_queue),
-            "self.data.len() - self.in_queue underflow"
-        )
+    pub fn free_space(&self) -> Result<usize, WisErr<String, String>> {
+        self.data
+            .len()
+            .checked_sub(self.in_queue)
+            .ok_or_else(|| WisErr::critical("self.data.len() - self.in_queue underflow"))
     }
     ///len
     pub fn capacity(&self) -> usize {
@@ -759,14 +807,10 @@ impl<T: Clone> WSUdpLike<T> {
     /// If packet number 14 is missing, then there is a gap.<br>
     /// if there are no packets in the queue, false is returned
     pub fn gap_in_queue(&self) -> bool {
-        if self.in_queue
-            > checked_cast!(u64::MAX => usize, expect "u64::MAX to usize conversion failed")
-        {
-            panic!(
-                "self.in_queue > u64 MAX as usize  There is a slight discrepancy between the \
-                     capacity of usize and u64. Your device is not suitable for this code :("
-            );
-        }
+        let Ok(in_queue_u64) = u64::try_from(self.in_queue) else {
+            debug_assert!(false, "in_queue does not fit into u64");
+            return false;
+        };
 
         let lgctr = self.last_give_ctr.unwrap_or(0);
 
@@ -777,14 +821,20 @@ impl<T: Clone> WSUdpLike<T> {
         if let Some(lctr) = self.largest_ctr {
             let ad = if self.last_give_ctr.is_some() { 1 } else { 0 };
 
-            (EXPCP!(
-                checked_cast!(self.in_queue => u64, expect "in_queue conversion to u64 failed")
-                    .checked_add(ad),
-                "err ad + self.in_queue"
-            )) < EXPCP!(
-                (EXPCP!(lctr.checked_sub(lgctr), "err (lctr - lgctr)")).checked_add(1),
-                "(lctr - lgctr) + 1"
-            )
+            let Some(with_ad) = in_queue_u64.checked_add(ad) else {
+                debug_assert!(false, "ad + in_queue overflow");
+                return false;
+            };
+            let Some(diff) = lctr.checked_sub(lgctr) else {
+                debug_assert!(false, "largest_ctr < last_give_ctr");
+                return false;
+            };
+            let Some(diff_plus_one) = diff.checked_add(1) else {
+                debug_assert!(false, "(largest_ctr - last_give_ctr) + 1 overflow");
+                return false;
+            };
+
+            with_ad < diff_plus_one
         } else {
             false
         }
@@ -803,7 +853,18 @@ impl Hasher for IdentityHasher {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        self.hash = u64::from_ne_bytes(EXPCP!(bytes.try_into(), "unreal state"));
+        self.hash = if let Some(first_eight) = bytes
+            .get(..8)
+            .and_then(|slice| <[u8; 8]>::try_from(slice).ok())
+        {
+            u64::from_ne_bytes(first_eight)
+        } else {
+            // This hasher is only used for u64 keys, but keep `write` total so a
+            // future call cannot panic on a short or empty byte slice.
+            bytes
+                .iter()
+                .fold(0u64, |acc, byte| acc.rotate_left(5) ^ u64::from(*byte))
+        };
     }
 
     fn write_u64(&mut self, i: u64) {
@@ -872,10 +933,40 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
     /// Returns an error if:
     /// * The queue has reached its maximum capacity (`max_capacity_elems`).
     /// * The element with the given `id` already exists in the table.
-    pub fn push(&mut self, id: u64, p_order: P, elem: T) -> Result<(), String> {
+    pub fn push(&mut self, id: u64, p_order: P, elem: T) -> Result<(), WisErr<String, String>> {
         if self.elems_in_me >= self.max_capacity_elems {
-            return Err("queue is full".to_string());
+            return Err(WisErr::warning("queue is full"));
         }
+        if self.data_map.contains_key(&id) {
+            return Err(WisErr::warning("this id elem is already in"));
+        }
+
+        let max_id = self.of_max_p.as_ref().map(|x| x.0);
+        let min_id = self.of_min_p.as_ref().map(|x| x.0);
+
+        if max_id.is_none() != (self.elems_in_me == 0) {
+            return Err(WisErr::critical(
+                "of_max_p is inconsistent with elems_in_me before push",
+            ));
+        }
+        if min_id.is_none() != (self.elems_in_me == 0) {
+            return Err(WisErr::critical(
+                "of_min_p is inconsistent with elems_in_me before push",
+            ));
+        }
+        if let Some(max_id) = max_id
+            && !self.data_map.contains_key(&max_id)
+        {
+            return Err(WisErr::critical(
+                "of_max_p points to an element that is not in the table",
+            ));
+        }
+
+        let new_elems_in_me = self
+            .elems_in_me
+            .checked_add(1)
+            .ok_or_else(|| WisErr::critical("err 1+ self.elems_in_me"))?;
+
         let mut p_order = p_order;
         if let Some(mp) = &mut self.of_max_p
             && mp.1 > p_order
@@ -885,7 +976,7 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
 
         match self.data_map.entry(id) {
             std::collections::hash_map::Entry::Occupied(_) => {
-                return Err("this id elem is already in".to_string());
+                return Err(WisErr::warning("this id elem is already in"));
             },
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(ElemMy {
@@ -894,28 +985,21 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
                     data: elem,
                     p_order: p_order.clone(),
                 });
-                self.elems_in_me =
-                    EXPCP!(self.elems_in_me.checked_add(1), "err 1+ self.elems_in_me");
             },
         };
+        self.elems_in_me = new_elems_in_me;
 
         if let Some(lei) = self.of_max_p.as_ref().map(|x| x.0) {
-            let last_elem = EXPCP!(
-                self.data_map.get_mut(&lei),
-                "a critical condition that shouldn't exist, an element is missing, but it's \
-                     impossible"
-            );
+            let last_elem = self.data_map.get_mut(&lei).ok_or_else(|| {
+                WisErr::critical(
+                    "critical condition: of_max_p points to a missing element after push",
+                )
+            })?;
             last_elem.cl = Some(id);
         }
         self.of_max_p = Some((id, p_order.clone()));
 
         if self.of_min_p.is_none() {
-            if self.elems_in_me == 0 {
-                panic!(
-                    "Critically incorrect algorithm behavior! There are elements in data_map, \
-                         but the value of id_of_min_p is undefined!"
-                );
-            }
             self.of_min_p = Some((id, p_order.clone()));
         }
 
@@ -923,16 +1007,18 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
     }
 
     ///take an element by its id value and delete it from the table
-    fn get_removed_elem(&mut self, id: u64) -> Result<Option<ElemMy<T, P>>, String> {
+    fn get_removed_elem(
+        &mut self,
+        id: u64,
+    ) -> Result<Option<ElemMy<T, P>>, WisErr<String, String>> {
         let removed_elem = self.data_map.remove(&id);
 
         match removed_elem {
             None => Ok(None),
             Some(elem) => {
-                self.elems_in_me = self
-                    .elems_in_me
-                    .checked_sub(1)
-                    .ok_or_else(|| "impossible situation: elems_in_me underflow".to_string())?;
+                self.elems_in_me = self.elems_in_me.checked_sub(1).ok_or_else(|| {
+                    WisErr::critical("impossible situation: elems_in_me underflow")
+                })?;
                 Ok(Some(elem))
             },
         }
@@ -944,7 +1030,7 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
     ///cb -> means the previous element
     ///Returns Ok(None) if the id is not in the queue. Returns Err if the internal
     ///links are inconsistent; in that case the queue is not modified.
-    pub fn remove(&mut self, id: u64) -> Result<Option<(T, P)>, String> {
+    pub fn remove(&mut self, id: u64) -> Result<Option<(T, P)>, WisErr<String, String>> {
         //validate links before changing anything, so an inconsistent queue
         //is reported without being modified
         let (cb, cl) = match self.data_map.get(&id) {
@@ -953,56 +1039,50 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
         };
 
         if self.elems_in_me == 0 {
-            return Err(
-                "critical condition: elems_in_me is 0 but data_map is not empty".to_string(),
-            );
+            return Err(WisErr::critical(
+                "critical condition: elems_in_me is 0 but data_map is not empty",
+            ));
         }
         if self.of_max_p.is_none() {
-            return Err(
+            return Err(WisErr::critical(
                 "Critically incorrect algorithm behavior! There are elements in data_map, but \
-                 the value of id_of_max_p is undefined!"
-                    .to_string(),
-            );
+                 the value of id_of_max_p is undefined!",
+            ));
         }
         if self.of_min_p.is_none() {
-            return Err(
+            return Err(WisErr::critical(
                 "Critically incorrect algorithm behavior! There are elements in data_map, but \
-                 the value of id_of_min_p is undefined!"
-                    .to_string(),
-            );
+                 the value of id_of_min_p is undefined!",
+            ));
         }
 
         if let Some(x_cb) = cb
             && !self.data_map.contains_key(&x_cb)
         {
-            return Err(
-                "critical condition, the .cb counter points to an element that is not in the table"
-                    .to_string(),
-            );
+            return Err(WisErr::critical(
+                "critical condition, the .cb counter points to an element that is not in the table",
+            ));
         }
         if let Some(x_cl) = cl
             && !self.data_map.contains_key(&x_cl)
         {
-            return Err(
-                "critical condition, the .cl counter points to an element that is not in the table"
-                    .to_string(),
-            );
+            return Err(WisErr::critical(
+                "critical condition, the .cl counter points to an element that is not in the table",
+            ));
         }
         if let Some((max_id, _)) = self.of_max_p.as_ref()
             && !self.data_map.contains_key(max_id)
         {
-            return Err(
-                "critical condition, id_of_max_p points to an element that is not in the table"
-                    .to_string(),
-            );
+            return Err(WisErr::critical(
+                "critical condition, id_of_max_p points to an element that is not in the table",
+            ));
         }
         if let Some((min_id, _)) = self.of_min_p.as_ref()
             && !self.data_map.contains_key(min_id)
         {
-            return Err(
-                "critical condition, id_of_min_p points to an element that is not in the table"
-                    .to_string(),
-            );
+            return Err(WisErr::critical(
+                "critical condition, id_of_min_p points to an element that is not in the table",
+            ));
         }
 
         //take an element by its id value and delete it from the table
@@ -1028,16 +1108,20 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
 
         if let Some(x_cb) = removed_elem.cb {
             let cb_elem = self.data_map.get_mut(&x_cb).ok_or_else(|| {
-                "critical condition, the .cb counter points to an element that is not in the table"
-                    .to_string()
+                WisErr::critical(
+                    "critical condition, the .cb counter points to an element that is not in the \
+                     table",
+                )
             })?;
             cb_elem.cl = removed_elem.cl
         }
 
         if let Some(x_cl) = removed_elem.cl {
             let cl_elem = self.data_map.get_mut(&x_cl).ok_or_else(|| {
-                "critical condition, the .cl counter points to an element that is not in the table"
-                    .to_string()
+                WisErr::critical(
+                    "critical condition, the .cl counter points to an element that is not in the \
+                     table",
+                )
             })?;
             cl_elem.cb = removed_elem.cb
         }
@@ -1052,9 +1136,10 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
                         .data_map
                         .get(cb_id)
                         .ok_or_else(|| {
-                            "Critical error: incorrect logic, link to previous element exists, \
-                             but it is missing from the table."
-                                .to_string()
+                            WisErr::critical(
+                                "Critical error: incorrect logic, link to previous element \
+                                 exists, but it is missing from the table.",
+                            )
                         })?
                         .p_order
                         .clone();
@@ -1064,11 +1149,10 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
                 }
             }
         } else {
-            return Err(
+            return Err(WisErr::critical(
                 "Critically incorrect algorithm behavior! There are elements in data_map, but \
-                 the value of id_of_max_p is undefined!"
-                    .to_string(),
-            );
+                 the value of id_of_max_p is undefined!",
+            ));
         }
         //If the deleted element was the element with the smallest P,
         //then the global pointer to the smallest element is updated to the one that was next
@@ -1080,9 +1164,10 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
                         .data_map
                         .get(cl_id)
                         .ok_or_else(|| {
-                            "Critical error: incorrect logic, link does not exist, but it is \
-                             missing from the table."
-                                .to_string()
+                            WisErr::critical(
+                                "Critical error: incorrect logic, link does not exist, but it \
+                                 is missing from the table.",
+                            )
                         })?
                         .p_order
                         .clone();
@@ -1092,11 +1177,10 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
                 }
             }
         } else {
-            return Err(
+            return Err(WisErr::critical(
                 "Critically incorrect algorithm behavior! There are elements in data_map, but \
-                 the value of id_of_min_p is undefined!"
-                    .to_string(),
-            );
+                 the value of id_of_min_p is undefined!",
+            ));
         }
 
         Ok(Some((removed_elem.data, removed_elem.p_order)))
@@ -1116,23 +1200,25 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
         &mut self,
         p_order_limit: P,
         mut pre_created_vec: Option<&mut Vec<(u64, P, T)>>,
-    ) -> Option<Vec<(u64, P, T)>> {
+    ) -> Result<Option<Vec<(u64, P, T)>>, WisErr<String, String>> {
         if let Some(x) = pre_created_vec.as_deref_mut() {
             x.clear(); //Be sure to clean before use!
         }
 
         if self.elems_in_me == 0 {
-            return None;
+            return Ok(None);
         }
 
-        let first = if let Some(ret) = self.of_min_p.as_ref() {
-            ret.0
-        } else {
-            panic!(
-                "Critically incorrect algorithm behavior! There are elements in data_map, but \
-                     the value of id_of_min_p is undefined!"
-            );
-        };
+        let first = self
+            .of_min_p
+            .as_ref()
+            .ok_or_else(|| {
+                WisErr::critical(
+                    "Critically incorrect algorithm behavior! There are elements in data_map, \
+                     but the value of id_of_min_p is undefined!",
+                )
+            })?
+            .0;
 
         //self.elems_in_me / 3 is the optimal value,
         //as it is assumed that the queue will wait for packets, and the packets can be in
@@ -1141,41 +1227,56 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
         //3 the recipient sends confirmation packets to the network
         //Therefore, in the vast majority of cases, the queue of unconfirmed packets will not
         // exceed 1/3 of the total number of packets.
-        let mut local_backup_vec = None;
+        let mut local_backup_vec = if pre_created_vec.is_none() {
+            let mut vec = Vec::new();
+            vec.try_reserve(self.elems_in_me.checked_div(3).unwrap_or(0))
+                .map_err(|e| {
+                    WisErr::critical(format!(
+                        "failed to reserve memory for get_elements_to result: {e}"
+                    ))
+                })?;
+            Some(vec)
+        } else {
+            None
+        };
 
         let reta_vec = if let Some(pre_vec) = pre_created_vec {
             pre_vec
         } else {
-            local_backup_vec = Some(Vec::with_capacity(
-                self.elems_in_me
-                    .checked_div(3)
-                    .expect("division by zero or overflow"),
-            ));
-            local_backup_vec
-                .as_mut()
-                .expect("unreal state, there should be Some here if the code is at this point")
+            local_backup_vec.as_mut().ok_or_else(|| {
+                WisErr::critical("internal error: missing get_elements_to result buffer")
+            })?
         };
 
         let mut temp_id = first;
 
         for x in 0..self.elems_in_me {
-            let temp = EXPCP!(
-                self.data_map.get(&temp_id),
-                "critical condition, there is a gap in the queue "
-            );
+            let temp = self.data_map.get(&temp_id).ok_or_else(|| {
+                WisErr::critical("critical condition, there is a gap in the queue")
+            })?;
             if p_order_limit >= temp.p_order {
+                reta_vec.try_reserve(1).map_err(|e| {
+                    WisErr::critical(format!(
+                        "failed to reserve memory for get_elements_to element: {e}"
+                    ))
+                })?;
                 reta_vec.push((temp_id, temp.p_order.clone(), temp.data.clone()));
             }
             //The last element in the sequence does not have a reference to the next element,
             //so if x + 1 ==self.elems_in_me,
             //then this element is the last one and there is no need to take cl from it, since
             // it is None.
-            if EXPCP!(x.checked_add(1), "err x + 1") == self.elems_in_me {
+            let next_x = x
+                .checked_add(1)
+                .ok_or_else(|| WisErr::critical("err x + 1"))?;
+            if next_x == self.elems_in_me {
                 break;
             }
-            temp_id = EXPCP!(temp.cl, "critical condition, there is a gap in the queue ");
+            temp_id = temp.cl.ok_or_else(|| {
+                WisErr::critical("critical condition, there is a gap in the queue")
+            })?;
         }
-        local_backup_vec
+        Ok(local_backup_vec)
     }
     ///How many meters are in the queue?
     pub fn elems_in_me(&self) -> usize {
@@ -1299,9 +1400,9 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
     /// to the last added packet. ; if ctr_elem turns out to be
     /// larger than the current one,  then when writing, the old value of <P>
     /// will be replaced with the <P> belonging to the new ctr_elem
-    pub fn push(&mut self, ctr_elem: u64, max_p_in_queue: P) -> Result<(), String> {
+    pub fn push(&mut self, ctr_elem: u64, max_p_in_queue: P) -> Result<(), WisErr<String, String>> {
         if self.ptr >= self.data.len() {
-            return Err("the queue is full".to_string());
+            return Err(WisErr::warning("the queue is full"));
         }
         //It is very important, because for the correct separation of important data
         // from the tail in copy_ctrs_pack_to_slice,
@@ -1310,49 +1411,56 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
             return Ok(());
         }
 
-        self.max = if self.max > ctr_elem && 0 < self.ptr {
+        let new_max = if self.max > ctr_elem && 0 < self.ptr {
             self.max
         } else {
             ctr_elem
         };
 
-        self.min = if self.min < ctr_elem && 0 < self.ptr {
-            self.min
+        let (new_min, new_ptr_of_min) = if self.min < ctr_elem && 0 < self.ptr {
+            (self.min, self.ptr_of_min)
         } else {
-            self.ptr_of_min = self.ptr;
-            ctr_elem
+            (ctr_elem, self.ptr)
         };
 
-        let diff = self.max.checked_sub(self.min).ok_or(
-            "wtf broo. what the fuck is the minimum number MORE than the maximum fucking?",
-        )?;
+        let diff = new_max.checked_sub(new_min).ok_or_else(|| {
+            WisErr::critical(
+                "queue state is inconsistent: the minimum counter is greater than the maximum",
+            )
+        })?;
 
         if diff > w1utils::len_byte_maximal_capacity_check(self.ctr_slice_len).0 {
-            return Err(
+            return Err(WisErr::warning(
                 "The difference between the maximum and minimum counters is greater than the \
-                     counter_slice field can hold."
-                    .to_string(),
-            );
+                 counter_slice field can hold.",
+            ));
         }
 
         let slot = self
             .data
             .get_mut(self.ptr)
-            .ok_or("queue index out of bounds")?;
+            .ok_or_else(|| WisErr::critical("queue index out of bounds after free-space check"))?;
         *slot = ctr_elem;
 
-        self.ptr = self.ptr.checked_add(1).ok_or("counter overflow")?;
+        let new_ptr = self
+            .ptr
+            .checked_add(1)
+            .ok_or_else(|| WisErr::critical("counter overflow"))?;
 
+        self.max = new_max;
+        self.min = new_min;
+        self.ptr_of_min = new_ptr_of_min;
+        self.ptr = new_ptr;
         self.last_p_in_queue = Some(max_p_in_queue);
         Ok(())
     }
     ///calculates how many more times counters can be push()
-    pub fn free_space(&self) -> usize {
-        EXPCP!(
-            self.data.len().checked_sub(self.ptr),
-            "obvious algorithm error The pointer counter is always no longer than the length \
-                 of the Box."
-        )
+    pub fn free_space(&self) -> Result<usize, WisErr<String, String>> {
+        self.data.len().checked_sub(self.ptr).ok_or_else(|| {
+            WisErr::critical(
+                "obvious algorithm error: the pointer counter is longer than the Box length",
+            )
+        })
     }
 
     ///returns the length of the entire queue in bytes
@@ -1362,19 +1470,21 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
     /// |--------------|--------------------|-----|-----|-----|----|-----|
     ///
     /// ctr len = len_ctr_field
-    pub fn payload_len_in_bytes(&self) -> usize {
+    pub fn payload_len_in_bytes(&self) -> Result<usize, WisErr<String, String>> {
         //P as bytes+ U64_LEN_IN_BYTES + (self.ptr * self.ctr_slice_len)
-        EXPCP!(
-            Self::P_SIZE.checked_add(EXPCP!(
-                EXPCP!(
-                    self.ptr.checked_mul(self.ctr_slice_len),
-                    "self.payload_len()* self.ctr_slice_len overflow"
-                )
-                .checked_add(U64_LEN_IN_BYTES),
-                "(self.payload_len()* self.ctr_slice_len) + U64_LEN_IN_BYTES overflow"
-            )),
-            "(self.payload_len()* self.ctr_slice_len) + U64_LEN_IN_BYTES + P as bytes -> overflow"
-        )
+        let ctrs_len = self
+            .ptr
+            .checked_mul(self.ctr_slice_len)
+            .ok_or_else(|| WisErr::critical("self.payload_len()* self.ctr_slice_len overflow"))?;
+        let with_main = ctrs_len.checked_add(U64_LEN_IN_BYTES).ok_or_else(|| {
+            WisErr::critical("(self.payload_len()* self.ctr_slice_len) + U64_LEN_IN_BYTES overflow")
+        })?;
+        Self::P_SIZE.checked_add(with_main).ok_or_else(|| {
+            WisErr::critical(
+                "(self.payload_len()* self.ctr_slice_len) + U64_LEN_IN_BYTES + P as bytes -> \
+                 overflow",
+            )
+        })
     }
     ///How many meters are in the queue?
     pub fn elems_in_me(&self) -> usize {
@@ -1419,40 +1529,31 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
     pub fn get_ctrs_as_byte_pack_vec(
         &mut self,
         current_time: P,
-    ) -> Result<(Box<[u8]>, Option<P>), String> {
+    ) -> Result<(Box<[u8]>, Option<P>), WisErr<String, String>> {
         if 0 == self.ptr {
             return Ok((vec![].into_boxed_slice(), None));
         }
 
-        let mut ret_vec = vec![0; self.payload_len_in_bytes()].into_boxed_slice();
-
-        let err =
-            self.copy_ctrs_pack_to_slice_priv(self.get_my_p(current_time)?, &mut ret_vec, false);
-
-        //This part remains as is, since errors in `copy_ctrs_pack_to_slice_priv` should not occur.
-        let ret = EXPCP!(
-            err,
-            &format!(
-                "algorithm error; if the code has been tested, there should be no errors ret_vec len {} state(no data) {:#?}",
-                ret_vec.len(),
-                {
-                    // in debug
-                    let mut x = self.clone();
-                    x.data = Vec::new().into_boxed_slice();
-                    x
-                }
-            )
-        );
+        let payload_len = self.payload_len_in_bytes()?;
+        let mut ret_vec = Vec::new();
+        ret_vec.try_reserve_exact(payload_len).map_err(|e| {
+            WisErr::critical(format!(
+                "failed to allocate fback payload buffer of {payload_len} bytes: {e}"
+            ))
+        })?;
+        ret_vec.resize(payload_len, 0);
+        let ret =
+            self.copy_ctrs_pack_to_slice_priv(self.get_my_p(current_time)?, &mut ret_vec, false)?;
 
         debug_assert!(self.ptr == 0);
         debug_assert!(self.min == 0);
         debug_assert!(self.max == 0);
         debug_assert!(self.last_p_in_queue.is_none());
 
-        Ok((ret_vec, ret.1))
+        Ok((ret_vec.into_boxed_slice(), ret.1))
     }
 
-    fn get_my_p(&self, current_time: P) -> Result<P, String> {
+    fn get_my_p(&self, current_time: P) -> Result<P, WisErr<String, String>> {
         let p_my = if let Some(x) = self.last_p_in_queue.as_ref() {
             debug_assert!(
                 self.ptr != 0,
@@ -1460,12 +1561,14 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
             );
 
             if x.clone() > current_time {
-                return Err(format!(
+                return Err(WisErr::warning(format!(
                     "err last P > current_time ; current_time: {:?}  last_p {:?}",
                     current_time, x,
-                ));
+                )));
             }
-            current_time.sub(x.clone())?
+            current_time
+                .sub(x.clone())
+                .map_err(|e| WisErr::critical(format!("failed to subtract P values: {e}")))?
         } else {
             debug_assert!(
                 self.ptr == 0,
@@ -1519,7 +1622,7 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
         current_time: P,
         pack_payload_slice: &mut [u8],
         fill_tail_zeros: bool,
-    ) -> Result<(usize, Option<P>), String> {
+    ) -> Result<(usize, Option<P>), WisErr<String, String>> {
         self.copy_ctrs_pack_to_slice_priv(
             self.get_my_p(current_time)?,
             pack_payload_slice,
@@ -1532,32 +1635,34 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
         p_my: P,
         pack_payload_slice: &mut [u8],
         fill_tail_zeros: bool,
-    ) -> Result<(usize, Option<P>), String> {
-        let payload_len_in_bytes = self.payload_len_in_bytes();
+    ) -> Result<(usize, Option<P>), WisErr<String, String>> {
+        let payload_len_in_bytes = self.payload_len_in_bytes()?;
 
         {
             //add P as bytes
             let main_p_slice = pack_payload_slice
                 .get_mut(..Self::P_SIZE)
-                .ok_or("invalid main p size counter slice")?;
+                .ok_or_else(|| WisErr::critical("invalid main p size counter slice"))?;
 
             debug_assert_eq!(main_p_slice.len(), Self::P_SIZE);
 
-            p_my.write_be_bytes(main_p_slice)
-                .expect("Buffer size is always sufficient for safe primitive types");
+            p_my.write_be_bytes(main_p_slice).map_err(|e| {
+                WisErr::critical(format!("failed to serialize P into the packet: {e}"))
+            })?;
         }
 
         {
             //add u64 as bytes
             let main_ctr_slice = pack_payload_slice
                 .get_mut(
-                    Self::P_SIZE
-                        ..U64_LEN_IN_BYTES
-                            .checked_add(Self::P_SIZE)
-                            .ok_or("invalid main counter slice in P as bytes + u64 as bytes")?,
+                    Self::P_SIZE..U64_LEN_IN_BYTES.checked_add(Self::P_SIZE).ok_or_else(|| {
+                        WisErr::critical("invalid main counter slice in P as bytes + u64 as bytes")
+                    })?,
                 )
-                .ok_or("invalid main counter slice")?;
-            w1utils::u64_to_1_8bytes(self.min, main_ctr_slice)?;
+                .ok_or_else(|| WisErr::critical("invalid main counter slice"))?;
+            w1utils::u64_to_1_8bytes(self.min, main_ctr_slice).map_err(|e| {
+                WisErr::critical(format!("failed to serialize the minimum counter: {e}"))
+            })?;
         }
 
         if 0 == self.ptr {
@@ -1570,7 +1675,7 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
         let pack_payload_real = {
             let temp = pack_payload_slice
                 .split_at_mut_checked(payload_len_in_bytes)
-                .ok_or("self.payload_len() > pack_payload_slice.len()")?;
+                .ok_or_else(|| WisErr::critical("self.payload_len() > pack_payload_slice.len()"))?;
             if fill_tail_zeros {
                 temp.1.fill(0); // temp.1 is tail
             }
@@ -1580,38 +1685,56 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
         let last_idx = self
             .ptr
             .checked_sub(1)
-            .ok_or("impossible state overflow when subtracting")?;
+            .ok_or_else(|| WisErr::critical("impossible state overflow when subtracting"))?;
 
         // Read values first using safe indexing to avoid overlapping mutable borrows
-        let min_val = *self.data.get(self.ptr_of_min).ok_or("invalid min index")?;
-        let last_val = *self.data.get(last_idx).ok_or("invalid last index")?;
+        let min_val = *self
+            .data
+            .get(self.ptr_of_min)
+            .ok_or_else(|| WisErr::critical("invalid min index"))?;
+        let last_val = *self
+            .data
+            .get(last_idx)
+            .ok_or_else(|| WisErr::critical("invalid last index"))?;
 
         // Write back using separate mutable borrows to satisfy borrow checker
         if self.ptr_of_min != last_idx {
             *self
                 .data
                 .get_mut(self.ptr_of_min)
-                .ok_or("invalid min index")? = last_val;
-            *self.data.get_mut(last_idx).ok_or("invalid last index")? = min_val;
+                .ok_or_else(|| WisErr::critical("invalid min index"))? = last_val;
+            *self
+                .data
+                .get_mut(last_idx)
+                .ok_or_else(|| WisErr::critical("invalid last index"))? = min_val;
         }
 
         let payload_rest = pack_payload_real
             .get_mut(
-                U64_LEN_IN_BYTES.checked_add(Self::P_SIZE).ok_or(
-                    "invalid main counter slice in P as bytes + u64 as bytes in payload_rest",
-                )?..,
+                U64_LEN_IN_BYTES.checked_add(Self::P_SIZE).ok_or_else(|| {
+                    WisErr::critical(
+                        "invalid main counter slice in P as bytes + u64 as bytes in \
+                             payload_rest",
+                    )
+                })?..,
             )
-            .ok_or("invalid payload rest slice")?;
+            .ok_or_else(|| WisErr::critical("invalid payload rest slice"))?;
 
         // Use iterator with take() instead of slicing [..] to avoid direct indexing
         for (sls, ctr_val) in payload_rest
             .chunks_exact_mut(self.ctr_slice_len)
             .zip(self.data.iter().take(self.ptr))
         {
-            let diff = (*ctr_val).checked_sub(self.min).ok_or(
-                "algorithm error, the minimum value must be less than any value in the array",
-            )?;
-            w1utils::u64_to_1_8bytes(diff, sls).map_err(|_| "unreal state")?;
+            let diff = (*ctr_val).checked_sub(self.min).ok_or_else(|| {
+                WisErr::critical(
+                    "algorithm error, the minimum value must be less than any value in the array",
+                )
+            })?;
+            w1utils::u64_to_1_8bytes(diff, sls).map_err(|e| {
+                WisErr::critical(format!(
+                    "failed to serialize a counter in fback payload: {e}"
+                ))
+            })?;
         }
 
         self.ptr = 0;
@@ -1624,54 +1747,59 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
     fn len_check<'a>(
         payload: &'a [u8],
         len_ctr_field: usize,
-    ) -> Result<(P, u64, usize, std::slice::ChunksExact<'a, u8>), String> {
+    ) -> Result<(P, u64, usize, std::slice::ChunksExact<'a, u8>), WisErr<String, String>> {
         let ret_len_ctrs = payload
             .len()
             .checked_sub(U64_LEN_IN_BYTES)
-            .ok_or(
-                "The packet length is less than the reference counter length(-U64_LEN_IN_BYTES), which is an invalid \
-                 packet.",
-            )?
+            .ok_or_else(|| {
+                WisErr::warning(
+                    "The packet length is less than the reference counter length \
+                     (-U64_LEN_IN_BYTES), which is an invalid packet.",
+                )
+            })?
             .checked_sub(Self::P_SIZE)
-            .ok_or(
-                "The packet length is less than the reference counter length(-(U64_LEN_IN_BYTES + Self::P_SIZE)), which is an invalid \
-                 packet.",
-            )?;
+            .ok_or_else(|| {
+                WisErr::warning(
+                    "The packet length is less than the reference counter length \
+                     (-(U64_LEN_IN_BYTES + Self::P_SIZE)), which is an invalid packet.",
+                )
+            })?;
 
         if 0 == len_ctr_field {
-            return Err("its unreal state 0 == len_ctr_field".to_string());
+            return Err(WisErr::critical("its unreal state 0 == len_ctr_field"));
         }
 
         let my_p: P = P::from_bytes(
             payload
                 .get(..Self::P_SIZE)
-                .ok_or("invalid p counter slice")?,
+                .ok_or_else(|| WisErr::warning("invalid p counter slice"))?,
         )
-        .expect("P::from_bytes2 impossible state");
+        .ok_or_else(|| WisErr::critical("P::from_bytes2 impossible state"))?;
 
         let main_ctr_slice = payload
             .get(
                 Self::P_SIZE
                     ..Self::P_SIZE
                         .checked_add(U64_LEN_IN_BYTES)
-                        .ok_or("invalid P_SIZE +U64_LEN_IN_BYTES")?,
+                        .ok_or_else(|| WisErr::critical("invalid P_SIZE +U64_LEN_IN_BYTES"))?,
             )
-            .ok_or("invalid main counter slice")?;
+            .ok_or_else(|| WisErr::warning("invalid main counter slice"))?;
 
         let payload_rest = payload
             .get(
-                Self::P_SIZE
-                    .checked_add(U64_LEN_IN_BYTES)
-                    .ok_or("invalid P_SIZE +U64_LEN_IN_BYTES in payload_rest")?..,
+                Self::P_SIZE.checked_add(U64_LEN_IN_BYTES).ok_or_else(|| {
+                    WisErr::critical("invalid P_SIZE +U64_LEN_IN_BYTES in payload_rest")
+                })?..,
             )
-            .ok_or("invalid ctrs rest slice")?;
+            .ok_or_else(|| WisErr::warning("invalid ctrs rest slice"))?;
 
         Ok((
             my_p,
-            w1utils::bytes_to_u64(main_ctr_slice)?,
+            w1utils::bytes_to_u64(main_ctr_slice)
+                .map_err(|e| WisErr::warning(format!("invalid main counter bytes: {e}")))?,
             ret_len_ctrs
                 .checked_div(len_ctr_field)
-                .expect("division by zero or overflow"),
+                .ok_or_else(|| WisErr::critical("division by zero or overflow"))?,
             payload_rest.chunks_exact(len_ctr_field),
         ))
     }
@@ -1691,32 +1819,53 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
         payload_bytes: &[u8],
         len_ctr_field: usize,
         mut pre_created_vec: Option<&mut Vec<u64>>,
-    ) -> Result<(P, Option<Vec<u64>>), String> {
+    ) -> Result<(P, Option<Vec<u64>>), WisErr<String, String>> {
         if let Some(x) = pre_created_vec.as_deref_mut() {
             x.clear(); //Be sure to clean before use!
         }
 
         let pre_pross = Self::len_check(payload_bytes, len_ctr_field)?;
 
-        let mut local_vec = None;
+        let mut local_vec = if pre_created_vec.is_none() {
+            let mut vec = Vec::new();
+            vec.try_reserve(pre_pross.2).map_err(|e| {
+                WisErr::critical(format!(
+                    "failed to reserve memory for the fback counter list: {e}"
+                ))
+            })?;
+            Some(vec)
+        } else {
+            None
+        };
 
         let ret = if let Some(xs) = pre_created_vec {
             debug_assert!(xs.is_empty());
             xs
         } else {
-            local_vec = Some(Vec::with_capacity(pre_pross.2));
-            local_vec.as_mut(). ok_or("this is an unrealistic state, since the vector is defined above in the adjacent line")?
+            local_vec.as_mut().ok_or_else(|| {
+                WisErr::critical(
+                    "this is an unrealistic state, since the vector is defined above in the \
+                     adjacent line",
+                )
+            })?
         };
 
         for ctr_chank in pre_pross.3 {
-            let r_ctr = pre_pross
-                .1
-                .checked_add(w1utils::bytes_to_u64(ctr_chank)?)
-                .ok_or(
+            let delta = w1utils::bytes_to_u64(ctr_chank).map_err(|e| {
+                WisErr::warning(format!("invalid delta counter bytes in fback packet: {e}"))
+            })?;
+            let r_ctr = pre_pross.1.checked_add(delta).ok_or_else(|| {
+                WisErr::warning(
                     "The reference counter + one of the delta counters caused overflow \
-                         operations; most likely, the packet has an error.",
-                )?;
+                     operations; most likely, the packet has an error.",
+                )
+            })?;
 
+            ret.try_reserve(1).map_err(|e| {
+                WisErr::critical(format!(
+                    "failed to reserve memory for an fback counter: {e}"
+                ))
+            })?;
             ret.push(r_ctr);
             if r_ctr == pre_pross.1 {
                 //if this is the final element, then the payload is complete
@@ -1726,13 +1875,11 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
         }
 
         debug_assert_eq!(
-            (payload_bytes
+            payload_bytes
                 .len()
-                .checked_sub(Self::P_SIZE)
-                .expect("in test")
-                .checked_sub(U64_LEN_IN_BYTES)
-                .expect("in test")
-                < len_ctr_field),
+                .saturating_sub(Self::P_SIZE)
+                .saturating_sub(U64_LEN_IN_BYTES)
+                < len_ctr_field,
             ret.is_empty()
         );
 
@@ -1768,23 +1915,41 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
         payload_ctrs: &[u8],
         len_ctr_field: usize,
         wait_queue: &mut WSWaitQueue<T, P>,
-    ) -> Result<(usize, Option<P>, Option<P>, P), String>
+    ) -> Result<(usize, Option<P>, Option<P>, P), WisErr<String, String>>
     where
         T: Clone + Debug,
         P: PartialEq + PartialOrd + Clone + Debug,
     {
         let pre_pross = Self::len_check(payload_ctrs, len_ctr_field)?;
+
+        // Validate every delta before removing anything. A malformed fback packet
+        // must be a warning that leaves the wait queue untouched, not a partial
+        // removal followed by an error.
+        for ctr_chank in pre_pross.3.clone() {
+            let delta = w1utils::bytes_to_u64(ctr_chank).map_err(|e| {
+                WisErr::warning(format!("invalid delta counter bytes in fback packet: {e}"))
+            })?;
+            pre_pross.1.checked_add(delta).ok_or_else(|| {
+                WisErr::warning(
+                    "The reference counter + one of the delta counters caused overflow \
+                     operations; most likely, the packet has an error.",
+                )
+            })?;
+        }
+
         let mut how_was_deleted: usize = 0;
         let mut min_del = None;
         let mut max_del = None;
         for ctr_chank in pre_pross.3 {
-            let ret_el = pre_pross
-                .1
-                .checked_add(w1utils::bytes_to_u64(ctr_chank)?)
-                .ok_or(
+            let delta = w1utils::bytes_to_u64(ctr_chank).map_err(|e| {
+                WisErr::warning(format!("invalid delta counter bytes in fback packet: {e}"))
+            })?;
+            let ret_el = pre_pross.1.checked_add(delta).ok_or_else(|| {
+                WisErr::warning(
                     "The reference counter + one of the delta counters caused overflow \
-                         operations; most likely, the packet has an error.",
-                )?;
+                     operations; most likely, the packet has an error.",
+                )
+            })?;
 
             if let Some(ref del_elem) = wait_queue.remove(ret_el)? {
                 if let Some(min_xax) = &mut min_del {
@@ -1805,7 +1970,7 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
 
                 how_was_deleted = how_was_deleted
                     .checked_add(1)
-                    .ok_or_else(|| "err 1 + how_was_deleted".to_string())?;
+                    .ok_or_else(|| WisErr::critical("err 1 + how_was_deleted"))?;
             }
 
             if pre_pross.1 == ret_el {

@@ -1,3 +1,4 @@
+mod hardening_test;
 mod t0grouper_test;
 mod t0parsel_test;
 mod t0pology_test;

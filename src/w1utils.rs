@@ -100,7 +100,7 @@ pub fn bytes_to_u64(bytes: &[u8]) -> Result<u64, String> {
     }
     let padding = 8usize
         .checked_sub(bytes.len())
-        .expect("subtraction underflow: bytes.len() > 8");
+        .ok_or("bytes.len() must not be greater than 8")?;
     let mut buffer = [0u8; 8];
     let dst = buffer
         .get_mut(padding..)
@@ -119,7 +119,7 @@ pub fn u64_to_1_8bytes(num: u64, bytes: &mut [u8]) -> Result<(), String> {
     let remaining = buffer
         .len()
         .checked_sub(bytes.len())
-        .expect("subtraction underflow: buffer.len() < bytes.len()");
+        .ok_or("bytes.len() must not be greater than 8")?;
     let src = buffer
         .get(remaining..)
         .ok_or("failed to get source range")?;

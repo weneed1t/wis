@@ -284,8 +284,6 @@ impl_ws_connection! {
 
         let _pt = sp.what_should_send;
 
-
-
         init_all_pack_to_send_wrapper(
             buffer_operating_range,
             tp,
@@ -328,11 +326,15 @@ impl_ws_connection! {
         ctr_p: f32,
         data_pack: Rc<[u8]>,
     ) -> Result<PackAddedStatus, WisErr<String, String>> {
-        if self.fback_queue.free_space() > 0 {
+        if self.fback_queue.free_space()? > 0 {
             if WSQueueState::ElemIdIsBig != self.udp_queue.insert(ctr, &data_pack) {
-                self.fback_queue.push(ctr, ctr_p).map_err(|err_msg| {
-                    let detailed_msg = format!("Critiacl fback_queue err: {}", err_msg);
-                    WisErr::Critical(detailed_msg)
+                self.fback_queue.push(ctr, ctr_p).map_err(|err| match err {
+                    WisErr::Warning(message) => {
+                        WisErr::Warning(format!("fback_queue err: {message}"))
+                    }
+                    WisErr::Critical(message) => {
+                        WisErr::Critical(format!("critical fback_queue err: {message}"))
+                    }
                 })?;
 
                 return Ok(PackAddedStatus::WasAdded);

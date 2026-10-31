@@ -35,10 +35,12 @@ mod test_wait {
                 println!(" id: {} cb:{:?} cl {:?}", x.0, x.1.cb, x.1.cl);
             }
 
-            let temp = waa.get_elements_to(
-                waa.max_elem_id_and_p().unwrap().1,
-                if pre_vec { Some(&mut prevec) } else { None },
-            );
+            let temp = waa
+                .get_elements_to(
+                    waa.max_elem_id_and_p().unwrap().1,
+                    if pre_vec { Some(&mut prevec) } else { None },
+                )
+                .unwrap();
 
             let final_vec = if pre_vec {
                 assert!(temp.is_none());
@@ -82,10 +84,12 @@ mod test_wait {
                     assert_eq!(waa.elems_in_me(), (1 + x) as usize);
                 }
                 //====================================
-                let temp = waa.get_elements_to(
-                    waa.max_elem_id_and_p().unwrap().1,
-                    if pre_vec { Some(&mut prevec) } else { None },
-                );
+                let temp = waa
+                    .get_elements_to(
+                        waa.max_elem_id_and_p().unwrap().1,
+                        if pre_vec { Some(&mut prevec) } else { None },
+                    )
+                    .unwrap();
 
                 let final_vec = if pre_vec {
                     assert!(temp.is_none());
@@ -113,7 +117,8 @@ mod test_wait {
                     }
 
                     let temp = waa
-                        .get_elements_to(999999999, if pre_vec { Some(&mut prevec) } else { None });
+                        .get_elements_to(999999999, if pre_vec { Some(&mut prevec) } else { None })
+                        .unwrap();
 
                     assert!(temp.is_none());
                     //println!("{}", waa.elems_in_me);
@@ -123,10 +128,12 @@ mod test_wait {
                 }
                 waa.remove(4).unwrap().unwrap();
                 //====================================
-                let temp = waa.get_elements_to(
-                    waa.max_elem_id_and_p().unwrap().1,
-                    if pre_vec { Some(&mut prevec) } else { None },
-                );
+                let temp = waa
+                    .get_elements_to(
+                        waa.max_elem_id_and_p().unwrap().1,
+                        if pre_vec { Some(&mut prevec) } else { None },
+                    )
+                    .unwrap();
 
                 let final_vec = if pre_vec {
                     assert!(temp.is_none());
@@ -145,10 +152,12 @@ mod test_wait {
                 waa.remove(1).unwrap().unwrap();
 
                 //====================================
-                let temp = waa.get_elements_to(
-                    waa.max_elem_id_and_p().unwrap().1,
-                    if pre_vec { Some(&mut prevec) } else { None },
-                );
+                let temp = waa
+                    .get_elements_to(
+                        waa.max_elem_id_and_p().unwrap().1,
+                        if pre_vec { Some(&mut prevec) } else { None },
+                    )
+                    .unwrap();
                 let final_vec = if pre_vec {
                     assert!(temp.is_none());
                     prevec.clone()
@@ -196,10 +205,12 @@ mod test_wait {
                 assert!(waa.push(52, 6, true).is_ok());
                 //====================================
 
-                let temp = waa.get_elements_to(
-                    waa.max_elem_id_and_p().unwrap().1,
-                    if pre_vec { Some(&mut prevec) } else { None },
-                );
+                let temp = waa
+                    .get_elements_to(
+                        waa.max_elem_id_and_p().unwrap().1,
+                        if pre_vec { Some(&mut prevec) } else { None },
+                    )
+                    .unwrap();
                 let final_vec = if pre_vec {
                     assert!(temp.is_none());
                     prevec.clone()
@@ -212,10 +223,12 @@ mod test_wait {
                     vec![3, 30, 31, 50, 51, 52]
                 );
                 //====================================
-                let temp = waa.get_elements_to(
-                    waa.max_elem_id_and_p().unwrap().1,
-                    if pre_vec { Some(&mut prevec) } else { None },
-                );
+                let temp = waa
+                    .get_elements_to(
+                        waa.max_elem_id_and_p().unwrap().1,
+                        if pre_vec { Some(&mut prevec) } else { None },
+                    )
+                    .unwrap();
                 let final_vec = if pre_vec {
                     assert!(temp.is_none());
                     prevec.clone()
@@ -271,6 +284,7 @@ mod tests_wtcp {
     use crate::t1fields;
     use crate::t1queues::*;
     use crate::w1types::{Crcser, PackScheme, PackTypeGroup as PTG, WisErr};
+    use crate::w1utils;
     fn datas() -> (Vec<Vec<u8>>, Vec<u8>, Vec<usize>, Box<[u8]>, PackTopology) {
         let packet_specs = (0..100_000u64)
             .map(|x| {
@@ -529,6 +543,35 @@ mod tests_wtcp {
     }
 
     #[test]
+    fn test_bufpack_zero_len_is_rejected() {
+        // A packet with a valid CRC but a declared length of zero used to keep
+        // the parser pointer unchanged and loop forever, growing the result
+        // vector until OOM. It must now be rejected deterministically.
+        let datas_x = datas();
+        let topology = datas_x.4.clone();
+
+        let mut pack = datas_x.0.first().unwrap().clone();
+        let (len_start, len_end, _) = topology.len_slice().unwrap();
+        w1utils::u64_to_1_8bytes(0, pack.get_mut(len_start..len_end).unwrap()).unwrap();
+
+        let mut d_crc = DumpCrcser::new(&[0]).unwrap();
+        let mut lbo = |data: &[u8], out: &mut [u8]| -> Result<(), String> {
+            d_crc.gen_crc(data, out)?;
+            Ok(())
+        };
+        t1fields::set_get_head_crc(true, &mut pack, &topology, &mut lbo).unwrap();
+
+        let mut w_tcp: WSTcpLike<DumpCrcser> =
+            WSTcpLike::new(39, PackScheme::OnePack(topology), Some(&[0])).unwrap();
+        assert_eq!(
+            w_tcp.split_byte_stream_into_packages(&pack),
+            Err(WisErr::Critical(
+                "declared packet length is less than topology overhead".to_string()
+            ))
+        );
+    }
+
+    #[test]
     fn test_bufpack_grooup() {
         let mut datas_x = datas_multi();
 
@@ -628,13 +671,13 @@ mod tests_wudp {
 
         xx.k_mod = 100;
 
-        xx.k_add(70);
+        xx.k_add(70).unwrap();
         assert_eq!(xx.k_mod, (100 + 70) % 123);
 
-        xx.k_add(1000);
+        xx.k_add(1000).unwrap();
         assert_eq!(xx.k_mod, (100 + 70 + 1000) % 123);
 
-        xx.k_add(3);
+        xx.k_add(3).unwrap();
         assert_eq!(xx.k_mod, (100 + 70 + 1000 + 3) % 123);
     }
 
@@ -675,7 +718,7 @@ mod tests_wudp {
                 {
                     assert_eq!(xx.last_ctr_get(), None);
                     assert_eq!(xx.how_items_in_me(), 0);
-                    assert_eq!(xx.free_space(), xx.capacity());
+                    assert_eq!(xx.free_space().unwrap(), xx.capacity());
                     assert!(xx.is_empty());
                     assert_eq!(xx.get_largest_ctr(), None);
                     //
@@ -685,7 +728,7 @@ mod tests_wudp {
                     //
                     assert_eq!(xx.last_ctr_get(), None);
                     assert_eq!(xx.how_items_in_me(), 2);
-                    assert_eq!(xx.free_space(), xx.capacity() - 2);
+                    assert_eq!(xx.free_space().unwrap(), xx.capacity() - 2);
                     assert!(!xx.is_empty());
                     assert_eq!(xx.get_largest_ctr(), Some(4));
                     //
@@ -707,7 +750,7 @@ mod tests_wudp {
                 assert_eq!(xx.insert(1, &eleme), WSQueueState::SuccessfulInsertion); //10
                 assert!(!xx.gap_in_queue());
                 assert_eq!(xx.in_queue, 8);
-                assert_eq!(xx.free_space(), xx.capacity() - 8);
+                assert_eq!(xx.free_space().unwrap(), xx.capacity() - 8);
                 //
                 assert_eq!(xx.last_ctr_get(), None);
                 assert_eq!(xx.how_items_in_me(), 8);
@@ -773,7 +816,7 @@ mod tests_wudp {
                 //
                 assert_eq!(xx.last_ctr_get(), Some(13));
                 assert_eq!(xx.how_items_in_me(), 1);
-                assert_eq!(xx.free_space(), xx.capacity() - 1);
+                assert_eq!(xx.free_space().unwrap(), xx.capacity() - 1);
                 assert_eq!(xx.get_largest_ctr(), Some(21));
                 //
                 assert_eq!(xx.insert(14, &eleme), WSQueueState::SuccessfulInsertion);
@@ -938,6 +981,7 @@ mod test_recv_queue_ctrs {
     use crate::t0pology::{PackFields, PackTopology};
     use crate::t1queues::U64_LEN_IN_BYTES;
     use crate::t1queues::{WSFbackQueue, WSWaitQueue};
+    use crate::w1types::WisErr;
     #[test]
     fn test_base() {
         let fields = vec![PackFields::Counter(2)];
@@ -1063,7 +1107,7 @@ mod test_recv_queue_ctrs {
                 for x in (iterata_ma..iterata_ma + 256).enumerate() {
                     hm.insert(x.1, x.1);
                     test_me.push(x.1, 0.2 * x.1 as f64).unwrap();
-                    assert_eq!(test_me.free_space(), 500 - 1 - x.0, "assert №9");
+                    assert_eq!(test_me.free_space().unwrap(), 500 - 1 - x.0, "assert №9");
                     assert_eq!(
                         test_me.get_min_max_and_max_p(),
                         (iterata_ma, x.1, Some(0.2 * x.1 as f64)),
@@ -1110,7 +1154,7 @@ mod test_recv_queue_ctrs {
                 assert_eq!(test_me.get_min_max_and_max_p(), (0, 0, None), "assert №15");
 
                 assert_eq!(
-                    test_me_old.payload_len_in_bytes(),
+                    test_me_old.payload_len_in_bytes().unwrap(),
                     8 + U64_LEN_IN_BYTES + test_me_old.elems_in_me(), //f64 as bytes is 8 bytes
                     "assert №16"
                 );
@@ -1204,7 +1248,7 @@ mod test_recv_queue_ctrs {
 
                 let mut tc4 = tc2.clone();
 
-                let p_len_before_get = tc3.payload_len_in_bytes();
+                let p_len_before_get = tc3.payload_len_in_bytes().unwrap();
 
                 let my_cur_p = tc2.get_min_max_and_max_p().2.unwrap();
 
@@ -1247,7 +1291,11 @@ mod test_recv_queue_ctrs {
 
                     assert_eq!(
                         temp1.err().unwrap(),
-                        "The packet length is less than the reference counter length(-U64_LEN_IN_BYTES), which is an invalid packet."
+                        WisErr::Warning(
+                            "The packet length is less than the reference counter length \
+                             (-U64_LEN_IN_BYTES), which is an invalid packet."
+                                .to_string()
+                        )
                     );
                     if *pre_aloo {
                         assert!(vee_pre.is_empty());
@@ -1367,10 +1415,10 @@ mod test_recv_queue_ctrs {
             assert_eq!(
                 test_me.push(x, 0.23),
                 if x < 500 {
-                    assert_eq!(499 - x as usize, test_me.free_space());
+                    assert_eq!(499 - x as usize, test_me.free_space().unwrap());
                     Ok(())
                 } else {
-                    Err("the queue is full".to_string())
+                    Err(WisErr::Warning("the queue is full".to_string()))
                 }
             );
         }
@@ -1381,11 +1429,11 @@ mod test_recv_queue_ctrs {
         test_me1.push(1 << ((8 * 2) + 1), 0.2121).unwrap();
         assert_eq!(
             test_me1.push(1, 0.32321),
-            Err(
+            Err(WisErr::Warning(
                 "The difference between the maximum and minimum counters is greater than the \
-                     counter_slice field can hold."
+                 counter_slice field can hold."
                     .to_string()
-            )
+            ))
         );
 
         let mut test_me1 =
@@ -1394,11 +1442,11 @@ mod test_recv_queue_ctrs {
         test_me1.push(1, 0.12).unwrap();
         assert_eq!(
             test_me1.push(1 << ((8 * 2) + 1), 0.3),
-            Err(
+            Err(WisErr::Warning(
                 "The difference between the maximum and minimum counters is greater than the \
-                     counter_slice field can hold."
+                 counter_slice field can hold."
                     .to_string()
-            )
+            ))
         );
     }
 }
@@ -1479,7 +1527,9 @@ mod test_collab {
             if coof(0.7, randr(time_soon)) {
                 {
                     //resending packets
-                    let get_non_proff_ctr = wait_que.get_elements_to(time_soon as f32 * 1.1, None);
+                    let get_non_proff_ctr = wait_que
+                        .get_elements_to(time_soon as f32 * 1.1, None)
+                        .unwrap();
 
                     let get_non_proff_ctr = if let Some(x) = get_non_proff_ctr {
                         x
@@ -1567,7 +1617,7 @@ mod test_collab {
                 }
 
                 if ctrs_que.elems_in_me() > 6 + randr(time_soon.rotate_left(8)) as usize % 10 {
-                    let mut ret = vec![0; ctrs_que.payload_len_in_bytes()];
+                    let mut ret = vec![0; ctrs_que.payload_len_in_bytes().unwrap()];
 
                     let my_cur_p = ctrs_que.get_min_max_and_max_p().2.unwrap();
 
@@ -1591,7 +1641,12 @@ mod test_collab {
             net_steak = Vec::new();
         }
 
-        println!("{:?}", wait_que.get_elements_to(999999999999999999.0, None));
+        println!(
+            "{:?}",
+            wait_que
+                .get_elements_to(999999999999999999.0, None)
+                .unwrap()
+        );
     }
 }
 

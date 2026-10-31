@@ -348,6 +348,10 @@ impl WsConnectParam {
             return Err("length_trimming_range must be in the range from 1 to mtu".to_string());
         }
 
+        if max_len_file == Some(0) {
+            return Err("max_len_file must be greater than zero".to_string());
+        }
+
         if let Some(xxx) = intermediate_questionable_packages_queue {
             if xxx == 0 {
                 return Err(
@@ -870,6 +874,9 @@ impl WsConnectParamBuilder {
         let ttl = self.ttl_max_start_cost;
 
         let max_len_file = self.max_len_file.unwrap_or(Some(10 * 1024 * 1024)); // final fallback
+        if max_len_file == Some(0) {
+            return Err("max_len_file must be greater than zero".to_string());
+        }
 
         let intermediate_questionable_packages_queue =
             self.intermediate_questionable_packages_queue;

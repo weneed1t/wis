@@ -422,7 +422,7 @@ pub enum WTypeErr {
     WorkTimeErr(String),
 }
 
-#[cfg_attr(test, derive(Debug))]
+#[derive(Debug)]
 ///
 pub enum WisErr<WarT, CritT> {
     ///#### An error that does not lead to irreparable situations and is mitigated by the program's
@@ -447,6 +447,34 @@ impl<WarT, CritT> WisErr<WarT, CritT> {
         !self.is_critical()
     }
 }
+
+impl WisErr<String, String> {
+    /// A recoverable error: the operation was rejected, but the caller may continue.
+    pub fn warning(message: impl Into<String>) -> Self {
+        Self::Warning(message.into())
+    }
+    /// A critical error: the associated state is inconsistent and must be dropped.
+    pub fn critical(message: impl Into<String>) -> Self {
+        Self::Critical(message.into())
+    }
+    /// Message without the severity prefix.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Warning(message) | Self::Critical(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for WisErr<String, String> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Warning(message) => write!(f, "warning: {message}"),
+            Self::Critical(message) => write!(f, "critical: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for WisErr<String, String> {}
 impl<WarT: PartialEq, CritT: PartialEq> PartialEq for WisErr<WarT, CritT> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {

@@ -15,8 +15,6 @@ const FILE_HEAD_LEN: usize = 9;
 
 use std::cmp::min;
 
-use crate::EXPCP;
-
 #[derive(Debug, PartialEq, Clone)]
 ///no cm
 pub struct DataDrain {
@@ -46,10 +44,24 @@ pub struct WSFileSplitter {
 }
 
 impl WSFileSplitter {
+    /// Fallback file-size limit used by [`WSFileSplitter::new_for_network`] when
+    /// the connection parameters leave `max_len_file` unset.
+    pub const DEFAULT_MAX_RECV_FILE_SIZE: usize = 10 * 1024 * 1024;
+
+    /// Creates a splitter for a network connection.
+    ///
+    /// Unlike [`WSFileSplitter::new`], `None` does not disable the limit: the
+    /// connection gets [`Self::DEFAULT_MAX_RECV_FILE_SIZE`] instead. This keeps a
+    /// peer from growing reassembly memory without bound.
+    pub fn new_for_network(max_len_of_file: Option<usize>) -> Result<Self, String> {
+        Self::new(max_len_of_file.or(Some(Self::DEFAULT_MAX_RECV_FILE_SIZE)))
+    }
+
     ///max_len_of_file is a variable that limits the maximum size of incoming and
     /// outgoing files.  This is necessary to prevent systems with
     ///  limited resources from allocating memory for very large files.
     ///  If the limitation is not needed, leave the value as None.
+    ///  For network connections, use [`Self::new_for_network`].
     pub fn new(max_len_of_file: Option<usize>) -> Result<Self, String> {
         if let Some(x) = max_len_of_file
             && x == 0
@@ -143,7 +155,10 @@ impl WSFileSplitter {
     /// next file in write_new_rc_file(). This function returns -> Option<usize>
     /// because it involves remaining_len_of_rc_file($self) internally, so if
     /// file_to_slices() == None, it means the file is finished.
-    pub fn file_to_slices(&mut self, slice: &mut [u8]) -> Option<usize> {
+    ///
+    /// An `Err` means the send-side bookkeeping is inconsistent. The splitter
+    /// must not be reused after such an error.
+    pub fn file_to_slices(&mut self, slice: &mut [u8]) -> Result<Option<usize>, String> {
         let mut how_much_left = 0;
 
         if let Some(rfile) = &mut self.send_file {
@@ -152,30 +167,29 @@ impl WSFileSplitter {
                     .0
                     .len_of_head
                     .checked_sub(rfile.0.ptr_in_head)
-                    .expect("subtraction underflow: ptr_in_head > len_of_head");
+                    .ok_or("subtraction underflow: ptr_in_head > len_of_head")?;
                 let min_len = min(slice.len(), remaining_head);
 
                 let end = rfile
                     .0
                     .ptr_in_head
                     .checked_add(min_len)
-                    .expect("overflow in ptr_in_head + min_len");
+                    .ok_or("overflow in ptr_in_head + min_len")?;
                 let range = rfile.0.ptr_in_head..end;
 
                 match (slice.get_mut(..min_len), rfile.0.head.get(range)) {
                     (Some(dest), Some(src)) => dest.copy_from_slice(src),
-                    _ => panic!("invalid slice or head range for header copy"),
+                    _ => return Err("invalid slice or head range for header copy".to_string()),
                 }
 
                 rfile.0.ptr_in_head = rfile
                     .0
                     .ptr_in_head
                     .checked_add(min_len)
-                    .expect("overflow in ptr_in_head addition");
-                match slice.get_mut(min_len..) {
-                    Some(s) => s,
-                    None => panic!("invalid slice range after header copy"),
-                }
+                    .ok_or("overflow in ptr_in_head addition")?;
+                slice
+                    .get_mut(min_len..)
+                    .ok_or("invalid slice range after header copy")?
             } else {
                 slice
             };
@@ -185,47 +199,51 @@ impl WSFileSplitter {
                     .1
                     .len()
                     .checked_sub(rfile.0.ptr_in_body)
-                    .expect("subtraction underflow: ptr_in_body > body length");
+                    .ok_or("subtraction underflow: ptr_in_body > body length")?;
                 let min_len = min(slice_after_head.len(), remaining_body);
 
                 if min_len < slice_after_head.len() {
-                    match slice_after_head.get_mut(min_len..) {
-                        Some(rest) => rest.fill(0),
-                        None => panic!("invalid slice range for zero fill"),
-                    }
+                    slice_after_head
+                        .get_mut(min_len..)
+                        .ok_or("invalid slice range for zero fill")?
+                        .fill(0);
                 }
                 let end = rfile
                     .0
                     .ptr_in_body
                     .checked_add(min_len)
-                    .expect("overflow in ptr_in_body + min_len");
+                    .ok_or("overflow in ptr_in_body + min_len")?;
                 let range = rfile.0.ptr_in_body..end;
                 match (slice_after_head.get_mut(..min_len), rfile.1.get(range)) {
                     (Some(dest), Some(src)) => dest.copy_from_slice(src),
-                    _ => panic!("invalid slice or body range for body copy"),
+                    _ => return Err("invalid slice or body range for body copy".to_string()),
                 }
                 rfile.0.ptr_in_body = rfile
                     .0
                     .ptr_in_body
                     .checked_add(min_len)
-                    .expect("overflow in ptr_in_body addition");
+                    .ok_or("overflow in ptr_in_body addition")?;
             }
 
-            how_much_left = EXPCP!(
-                self.remaining_len_of_send_file(),
-                "impossible state, if &mut self.send_file == Some() then \
-                 self.remaining_len_of_rc_file() must also return Some(usize)"
-            );
+            let head_remaining = rfile.0.len_of_head.checked_sub(rfile.0.ptr_in_head).ok_or(
+                "impossible state: len_of_head must be greater than or equal to ptr_in_head",
+            )?;
+            let body_remaining = rfile.1.len().checked_sub(rfile.0.ptr_in_body).ok_or(
+                "impossible state: body length must be greater than or equal to ptr_in_body",
+            )?;
+            how_much_left = head_remaining
+                .checked_add(body_remaining)
+                .ok_or("usize overflow while calculating the remaining file length")?;
         } else {
             slice.fill(0);
         }
 
         if 0 == how_much_left {
             self.send_file = None;
-            return None;
+            return Ok(None);
         }
 
-        Some(how_much_left)
+        Ok(Some(how_much_left))
     }
 
     fn start_proc_file<'a>(&mut self, slice: &'a [u8]) -> Result<Option<&'a [u8]>, String> {
@@ -296,6 +314,12 @@ impl WSFileSplitter {
     ///  the word "file" refers to a continuous byte array that can be divided
     ///  into any number of chunks of arbitrary length); the method concatenates
     ///  the files from a set of slices and returns them in Ok(files)
+    ///
+    /// # Error contract
+    ///
+    /// Any `Err` means the stream position and the partially received file can no
+    /// longer be trusted. A network caller must close the connection and drop the
+    /// associated connection state instead of continuing with this splitter.
     pub fn slices_to_files(&mut self, slice: &[u8]) -> Result<Box<[Box<[u8]>]>, String> {
         let mut slice = slice;
         let mut old_slice_len = slice.len();
@@ -508,6 +532,9 @@ impl WSFileSplitter {
                      than 0",
                 )?;
 
+                reta.try_reserve(1).map_err(|e| {
+                    format!("failed to reserve memory for the completed file list: {e}")
+                })?;
                 reta.push(completed_file.into_boxed_slice());
 
                 self.recv_data = None;
@@ -557,25 +584,24 @@ impl WSFileSplitter {
     ///Returns the remaining length of the file send by the structure.
     ///
     ///the remaining length in bytes will be returned.
-    pub fn remaining_len_of_send_file(&self) -> Option<usize> {
-        self.send_file.as_ref().map(|sfile| {
-            let head_remaining = EXPCP!(
-                sfile.0.len_of_head.checked_sub(sfile.0.ptr_in_head),
-                "panic an impossible state The pointer len_of_head must always be less than or \
-                 equal to ptr_in_head."
-            );
+    pub fn remaining_len_of_send_file(&self) -> Result<Option<usize>, String> {
+        let Some(sfile) = self.send_file.as_ref() else {
+            return Ok(None);
+        };
 
-            let body_remaining = EXPCP!(
-                sfile.1.len().checked_sub(sfile.0.ptr_in_body),
-                "panic an impossible state The pointer sfile.1.len() must always be less than or \
-                 equal to sfile.0.ptr_in_body."
-            );
+        let head_remaining =
+            sfile.0.len_of_head.checked_sub(sfile.0.ptr_in_head).ok_or(
+                "impossible state: len_of_head must be greater than or equal to ptr_in_head",
+            )?;
+        let body_remaining =
+            sfile.1.len().checked_sub(sfile.0.ptr_in_body).ok_or(
+                "impossible state: body length must be greater than or equal to ptr_in_body",
+            )?;
 
-            EXPCP!(
-                head_remaining.checked_add(body_remaining),
-                "usize type is overflow"
-            )
-        })
+        head_remaining
+            .checked_add(body_remaining)
+            .map(Some)
+            .ok_or_else(|| "usize overflow while calculating the remaining file length".to_string())
     }
     ///Returns the remaining length of the file received by the structure.
     ///
@@ -583,16 +609,22 @@ impl WSFileSplitter {
     /// the length field is incomplete, the method will return None;
     /// if the header was transferred completely,
     /// then the remaining length will be returned.
-    pub fn remaining_len_of_recv_file(&self) -> Option<usize> {
-        if let Some(ref hea) = self.recv_data {
-            hea.1.as_ref()?;
-            let declared_len = self.recv_body_len?;
-            Some(EXPCP!(
-                declared_len.checked_sub(hea.0.ptr_in_body),
-                "impossible condition, hea.0.ptr_in_bod must always be less than dataa.len()"
-            ))
-        } else {
-            None
+    pub fn remaining_len_of_recv_file(&self) -> Result<Option<usize>, String> {
+        let Some(hea) = self.recv_data.as_ref() else {
+            return Ok(None);
+        };
+        if hea.1.is_none() {
+            return Ok(None);
         }
+        let Some(declared_len) = self.recv_body_len else {
+            return Ok(None);
+        };
+        declared_len
+            .checked_sub(hea.0.ptr_in_body)
+            .map(Some)
+            .ok_or_else(|| {
+                "impossible condition: ptr_in_body is greater than the declared file length"
+                    .to_string()
+            })
     }
 }

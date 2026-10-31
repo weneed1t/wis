@@ -71,7 +71,7 @@ pub mod w1types;
 pub mod w1utils; //utils //topology
 
 pub mod t5conn_new;
-pub mod t5connector;
+pub mod t5connecta;
 
 #[cfg(test)]
 mod tests;

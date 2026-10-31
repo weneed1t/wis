@@ -33,6 +33,21 @@ mod tests_file {
     }
 
     #[test]
+    fn test_network_limit_applies_when_none_is_configured() {
+        let mut splitter = WSFileSplitter::new_for_network(None).unwrap();
+        let declared_too_big = WSFileSplitter::DEFAULT_MAX_RECV_FILE_SIZE + 1;
+        let header = [
+            3,
+            u8::try_from(declared_too_big >> 16).unwrap(),
+            u8::try_from((declared_too_big >> 8) & 0xFF).unwrap(),
+            u8::try_from(declared_too_big & 0xFF).unwrap(),
+        ];
+
+        let err = splitter.slices_to_files(&header).unwrap_err();
+        assert!(err.contains("exceeds the maximum max_len_of_file"));
+    }
+
+    #[test]
     fn test_simple_err() {
         let mut tw_s = WSFileSplitter::new(Some(50)).unwrap();
 
@@ -113,7 +128,7 @@ mod tests_file {
 
                 if !tw_s.i_have_some_send() {
                     assert_eq!(tw_s.len_of_send_file(), None);
-                    assert_eq!(tw_s.remaining_len_of_send_file(), None);
+                    assert_eq!(tw_s.remaining_len_of_send_file().unwrap(), None);
 
                     break;
                 }
@@ -129,11 +144,11 @@ mod tests_file {
                 }
 
                 assert_eq!(tw_s.len_of_send_file(), Some(curent_file_len));
-                assert_eq!(tw_s.remaining_len_of_send_file(), is_remaing);
+                assert_eq!(tw_s.remaining_len_of_send_file().unwrap(), is_remaing);
 
                 ctr_check += 1;
 
-                temp_remianing = tw_s.file_to_slices(&mut tempo_ve);
+                temp_remianing = tw_s.file_to_slices(&mut tempo_ve).unwrap();
 
                 all_vecs_slices.append(&mut tempo_ve);
 
@@ -222,7 +237,10 @@ mod tests_file {
         let mut reta4 = vec![1; 11];
         let mut reta5 = vec![1; 19];
 
-        assert_eq!(tw_s.file_to_slices(&mut reta1).unwrap(), 50 + 1 + 1 - 20);
+        assert_eq!(
+            tw_s.file_to_slices(&mut reta1).unwrap().unwrap(),
+            50 + 1 + 1 - 20
+        );
         assert_eq!(
             tw_s.clone().send_file.unwrap().0,
             DataDrain {
@@ -233,7 +251,10 @@ mod tests_file {
             }
         );
 
-        assert_eq!(tw_s.file_to_slices(&mut reta2).unwrap(), (50 + 1 + 1 - 20));
+        assert_eq!(
+            tw_s.file_to_slices(&mut reta2).unwrap().unwrap(),
+            (50 + 1 + 1 - 20)
+        );
         assert_eq!(
             tw_s.clone().send_file.unwrap().0,
             DataDrain {
@@ -245,7 +266,7 @@ mod tests_file {
         );
 
         assert_eq!(
-            tw_s.file_to_slices(&mut reta3).unwrap(),
+            tw_s.file_to_slices(&mut reta3).unwrap().unwrap(),
             (50 + 1 + 1 - 20) - 7
         );
         assert_eq!(
@@ -259,7 +280,7 @@ mod tests_file {
         );
 
         assert_eq!(
-            tw_s.file_to_slices(&mut reta4).unwrap(),
+            tw_s.file_to_slices(&mut reta4).unwrap().unwrap(),
             (50 + 1 + 1 - 20) - 7 - 11
         );
         assert_eq!(
@@ -272,7 +293,7 @@ mod tests_file {
             }
         );
 
-        assert_eq!(tw_s.file_to_slices(&mut reta5), None);
+        assert_eq!(tw_s.file_to_slices(&mut reta5).unwrap(), None);
         assert!(tw_s.clone().send_file.is_none());
 
         assert_eq!(
@@ -306,11 +327,11 @@ mod tests_file {
         let mut reta1 = vec![0; 95];
         //let mut reta5 = vec![0; 19];
 
-        tw_s.file_to_slices(&mut reta1[10..]);
+        tw_s.file_to_slices(&mut reta1[10..]).unwrap();
 
         assert_eq!(tw_s.write_new_rc_file(rc2.clone()), Ok(()));
 
-        tw_s.file_to_slices(&mut reta1[71..]);
+        tw_s.file_to_slices(&mut reta1[71..]).unwrap();
 
         tw_s.slices_to_files(&reta1).unwrap();
     }
@@ -351,8 +372,8 @@ mod tests_file {
                 let mut nw = vec![ /*trash bytes*/ trash_noise ; *chunk_size];
 
                 assert_eq!(
-                    tw_s.file_to_slices(&mut nw),
-                    tw_s.remaining_len_of_send_file()
+                    tw_s.file_to_slices(&mut nw).unwrap(),
+                    tw_s.remaining_len_of_send_file().unwrap()
                 );
 
                 if let Some(xxx) = tw_s.len_of_recv_file() {
@@ -376,15 +397,15 @@ mod tests_file {
                 //checking that remaining_len_of_recv_file() returns the correct number of bytes
                 // remaining in the file it does not take into account the length of
                 // the head
-                max_me = if max_me < tw_s.remaining_len_of_recv_file().unwrap_or(0) {
+                max_me = if max_me < tw_s.remaining_len_of_recv_file().unwrap().unwrap_or(0) {
                     assert_eq!(
-                        tw_s.remaining_len_of_recv_file().unwrap_or(0) + chunk_size,
+                        tw_s.remaining_len_of_recv_file().unwrap().unwrap_or(0) + chunk_size,
                         file_size_in_iter as usize
                             + w1utils::len_u64_as_bytes(file_size_in_iter)
                             + 1
                     );
 
-                    tw_s.remaining_len_of_recv_file().unwrap_or(0)
+                    tw_s.remaining_len_of_recv_file().unwrap().unwrap_or(0)
                 } else {
                     max_me
                 };
