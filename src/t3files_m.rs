@@ -40,6 +40,9 @@ pub struct WSFileSplitter {
     pub(crate) max_len_of_file: Option<usize>,
     pub(crate) send_file: Option<(DataDrain, Rcc<Box<[u8]>>)>,
     pub(crate) recv_data: Option<(DataDrain, Option<Vec<u8>>)>,
+    /// Declared size of the file currently being received. It is known once
+    /// the header is complete, while `recv_data.1` grows only as bytes arrive.
+    pub(crate) recv_body_len: Option<usize>,
 }
 
 impl WSFileSplitter {
@@ -58,6 +61,7 @@ impl WSFileSplitter {
             max_len_of_file,
             send_file: None,
             recv_data: None,
+            recv_body_len: None,
         })
     }
     /// Write a new file get a file, Rc<Vec<u8>> Rc is used to minimize the overhead of
@@ -82,23 +86,20 @@ impl WSFileSplitter {
             checked_cast!(rc_file.len() => u64, err "rc_file.len() conversion to u64 failed")?,
         );
 
-        if cap_head_of_rc
+        let head_len_with_marker = cap_head_of_rc
             .checked_add(1)
-            .expect("overflow in cap_head_of_rc + 1")
-            > FILE_HEAD_LEN
-        {
-            panic!(
-                "Panic because the file header (u64 as bytes len + 1 byte length) is larger than \
-                 FILE_HEAD_LEN"
+            .ok_or("overflow in cap_head_of_rc + 1")?;
+        if head_len_with_marker > FILE_HEAD_LEN {
+            return Err(
+                "file header (u64 as bytes len + 1 byte length) is larger than FILE_HEAD_LEN"
+                    .to_string(),
             );
         }
 
         let mut new_file = DataDrain {
             ptr_in_head: 0,
             ptr_in_body: 0,
-            len_of_head: cap_head_of_rc
-                .checked_add(1)
-                .expect("overflow in cap_head_of_rc + 1"),
+            len_of_head: head_len_with_marker,
             head: [0; FILE_HEAD_LEN],
         };
         //The structure of the slice contained in WSFileSplitter is as follows:
@@ -278,6 +279,7 @@ impl WSFileSplitter {
                 },
                 None,
             ));
+            self.recv_body_len = None;
 
             if 1 == slice.len() {
                 Ok(None)
@@ -305,6 +307,10 @@ impl WSFileSplitter {
             } else {
                 return Ok(reta.into_boxed_slice());
             };
+            // Declared body size is known after the header is complete. The
+            // actual Vec grows only as bytes arrive, so a malicious header
+            // cannot force a large upfront allocation.
+            let mut declared_body_len = self.recv_body_len;
             // IF(if the file is full and completely filled) IF(is there a head )
             if if let Some(recv_me) = &mut self.recv_data {
                 // (1 byte of len) + (1-8bytes of u64)
@@ -391,35 +397,64 @@ impl WSFileSplitter {
                                 .to_string(),
                         );
                     }
+                    let len_vec_usize = checked_cast!(
+                        len_vec => usize,
+                        err "len_vec conversion to usize failed"
+                    )?;
                     if let Some(m_len) = self.max_len_of_file
-                        && checked_cast!(len_vec => usize, err "len_vec conversion to usize failed")?
-                            > m_len
+                        && len_vec_usize > m_len
                     {
                         return Err(
                             "The size of the received file exceeds the maximum max_len_of_file."
                                 .to_string(),
                         );
                     }
+                    // Vec cannot be larger than isize::MAX bytes. Reject such a
+                    // declared size early: it cannot be represented by Vec.
+                    let max_vec_len = checked_cast!(
+                        isize::MAX => usize,
+                        err "isize::MAX conversion to usize failed"
+                    )?;
+                    if len_vec_usize > max_vec_len {
+                        return Err(
+                            "The declared file size is too large to be represented by Vec."
+                                .to_string(),
+                        );
+                    }
 
-                    recv_me.1 = Some(vec![
-                        0;
-                        checked_cast!(len_vec => usize, err "len_vec conversion to usize failed")?
-                    ]);
+                    // Do not allocate the whole declared size here: the buffer
+                    // grows as the body actually arrives. This preserves the
+                    // reassembly logic while preventing a header-only OOM.
+                    declared_body_len = Some(len_vec_usize);
+                    self.recv_body_len = declared_body_len;
+                    recv_me.1 = Some(Vec::new());
                 }
                 //if the load vector has already been allocated
                 if let Some(file_recv) = &mut recv_me.1 {
+                    let declared_len = declared_body_len.ok_or(
+                        "impossible state: body buffer exists but its declared length is unknown",
+                    )?;
                     //find the minimum that is shorter than the length
                     //of the slice or the length of the unfilled space in the body
-                    let available = file_recv
-                        .len()
+                    let available = declared_len
                         .checked_sub(recv_me.0.ptr_in_body)
-                        .ok_or("subtraction underflow: file_recv.len() < ptr_in_body")?;
+                        .ok_or("subtraction underflow: declared_len < ptr_in_body")?;
                     let min_len = std::cmp::min(slice.len(), available);
 
                     let dest_start = recv_me.0.ptr_in_body;
                     let dest_end = (dest_start)
                         .checked_add(min_len)
                         .ok_or("overflow in dest_start + min_len")?;
+                    // Grow the buffer only by the bytes that actually arrived.
+                    if dest_end > file_recv.len() {
+                        let additional = dest_end
+                            .checked_sub(file_recv.len())
+                            .ok_or("overflow while growing the received file buffer")?;
+                        file_recv.try_reserve(additional).map_err(|e| {
+                            format!("failed to grow buffer for the received file: {e}")
+                        })?;
+                        file_recv.resize(dest_end, 0);
+                    }
                     let dest_slice = file_recv
                         .get_mut(dest_start..dest_end)
                         .ok_or("invalid destination range for body copy")?;
@@ -440,18 +475,24 @@ impl WSFileSplitter {
                         .ok_or("invalid slice range after body copy")?; //new slice
                     //
                     if recv_me.0.ptr_in_body > file_recv.len() {
-                        panic!(
-                            "impossible condition, according to the logic of the program, the \
-                             pointer should not be longer than the length of the massva file"
+                        return Err(
+                            "impossible condition: ptr_in_body is greater than the received \
+                             buffer length"
+                                .to_string(),
                         );
                     }
                     //if the file is full and completely filled
-                    recv_me.0.ptr_in_body == file_recv.len() //bool
+                    recv_me.0.ptr_in_body == declared_len //bool
                 } else {
-                    panic!("impossible state, Some is created above");
+                    return Err(
+                        "impossible state: body buffer was not created for the received file"
+                            .to_string(),
+                    );
                 }
             } else {
-                panic!("impossible state, Some is created above");
+                return Err(
+                    "impossible state: recv_data is None while processing a file".to_string(),
+                );
             } {
                 //if the file is full and completely filled
 
@@ -469,7 +510,8 @@ impl WSFileSplitter {
 
                 reta.push(completed_file.into_boxed_slice());
 
-                self.recv_data = None
+                self.recv_data = None;
+                self.recv_body_len = None;
             }
 
             if slice.is_empty() {
@@ -479,9 +521,9 @@ impl WSFileSplitter {
             //it is necessary to verify that
             //the loop will not repeat indefinitely and will exit the loop 100% of the time.
             if old_slice_len == slice.len() {
-                panic!(
-                    "Error in algorithm development: in each iteration of the loop, the value of \
-                     slice.len() should decrease!"
+                return Err(
+                    "algorithm error: slice length did not decrease during file reassembly"
+                        .to_string(),
                 );
             }
             old_slice_len = slice.len()
@@ -493,7 +535,8 @@ impl WSFileSplitter {
     /// if the file header is not fully transmitted, returns None
     pub fn len_of_recv_file(&self) -> Option<usize> {
         if let Some(ref hea) = self.recv_data {
-            hea.1.as_ref().map(|dataa| dataa.len())
+            hea.1.as_ref()?;
+            self.recv_body_len
         } else {
             None
         }
@@ -542,12 +585,12 @@ impl WSFileSplitter {
     /// then the remaining length will be returned.
     pub fn remaining_len_of_recv_file(&self) -> Option<usize> {
         if let Some(ref hea) = self.recv_data {
-            hea.1.as_ref().map(|dataa| {
-                EXPCP!(
-                    dataa.len().checked_sub(hea.0.ptr_in_body),
-                    "impossible condition, hea.0.ptr_in_bod must always be less than dataa.len()"
-                )
-            })
+            hea.1.as_ref()?;
+            let declared_len = self.recv_body_len?;
+            Some(EXPCP!(
+                declared_len.checked_sub(hea.0.ptr_in_body),
+                "impossible condition, hea.0.ptr_in_bod must always be less than dataa.len()"
+            ))
         } else {
             None
         }

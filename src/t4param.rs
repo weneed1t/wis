@@ -609,23 +609,7 @@ impl WsConnectParamBuilder {
         self.instant_feedback_on_packet_loss = value;
         self
     }
-    //
-    ///# deprecated !
-    ///### The entire description of packages_measurement_window_size_determining_latency is correct,
-    ///### but now packages_measurement_window_size_determining_latency is always equal to 1,
-    ///###  since the Fback parcel only transmits the delay of the last packet, in order to save space and reduce the Fback packet size.
-    ///The connection dynamically changes the latency time.</br>
-    ///  To do this, it calculates the average latency of</br>
-    ///  the last packages_measurement_window_size_determining_latency packets.</br>
-    ///  The smaller this number is,</br>
-    ///  the faster the algorithm will respond to changes in latency.</br>
-    ///not related to other parameters, the lower the value, the more the adjustment will
-    /// occur while waiting for confirmation
-    pub fn packages1_measurement_window_size_determining_latency(self, _value: usize) -> Self {
-        panic!("packages_measurement_window_size_determining_latency # deprecated ! read  doc");
-        //self.packages_measurement_window_size_determining_latency = value;
-        //self
-    }
+
     //
     ///After sending the packet, the sender waits for a certain amount of time X.</br>
     ///  If no confirmation is received within the specified time X,</br>

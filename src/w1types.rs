@@ -244,14 +244,11 @@ impl<T: EndCryptStuctor + Clone> AtomHandFile<T> {
     }
     /// Returns the inner `usize` value for the size variants.
     ///
-    /// # Panics
-    /// Panics if called on `EndOfHandMake`, which does not carry a size.
+
     pub fn size(&self) -> usize {
         match self {
             Self::InitiatorFileSize(s) | Self::PassiveFileSize(s) => *s,
-            Self::EndOfHandMake(_) => {
-                panic!("AtomHandFile::size() called on EndOfHandMake, which has no size")
-            },
+            Self::EndOfHandMake(_) => 0,
         }
     }
 }

@@ -26,7 +26,7 @@ pub fn murmurhash3_x64_128(key: &[u8], seed: u32) -> [u64; 2] {
 
     // Body: process 16‑byte blocks in little‑endian order
     let blocks = data.get(..nblocks << 4).expect("'this is not a real state");
-    for chunk in blocks.chunks_exact(16) {
+    for chunk in blocks.as_chunks::<16>().0 {
         let k1 = u64::from_le_bytes([
             *chunk.first().expect("'this is not a real state"),
             *chunk.get(1).expect("'this is not a real state"),

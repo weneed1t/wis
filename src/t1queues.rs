@@ -483,7 +483,9 @@ impl<Tcrcser: Crcser> WSTcpLike<Tcrcser> {
                 })?
                 .len()
         {
-            panic!("is critical logic error: self.elems_in_buf > self.u_buf.len()")
+            return Err(WisErr::Critical(
+                "is critical logic error: self.elems_in_buf > self.u_buf.len()".to_string(),
+            ));
         }
 
         if *ptr_to_start > 0 && self.elems_in_buf > *ptr_to_start {
@@ -545,17 +547,22 @@ impl<T: Clone> WSUdpLike<T> {
     ///  in the sequence, and must be unique. T is its data.
     pub fn insert(&mut self, item_ctr: u64, item: &T) -> WSQueueState {
         if item_ctr == u64::MAX {
-            panic!("item_ctr == u64 MAX ")
+            return WSQueueState::ElemIdIsBig;
         }
 
         let minimal_ctr = match self.last_give_ctr {
-            Some(x) => x.checked_add(1).expect("err x +1"),
+            Some(x) => match x.checked_add(1) {
+                Some(v) => v,
+                None => return WSQueueState::ElemIdIsBig,
+            },
             None => 0,
         };
 
         let pos = match item_ctr.checked_sub(minimal_ctr) {
-            Some(diff) => {
-                checked_cast!(diff => usize, expect "diff conversion to usize failed")
+            Some(diff) => match checked_cast!(diff => usize, err "diff conversion to usize failed")
+            {
+                Ok(v) => v,
+                Err(_) => return WSQueueState::ElemIdIsBig,
             },
             None => return WSQueueState::ElemIdIsSmall,
         };
@@ -564,15 +571,27 @@ impl<T: Clone> WSUdpLike<T> {
             return WSQueueState::ElemIdIsBig;
         }
 
-        let idx = (pos.checked_add(self.k_mod).expect("err pos + self.k_mod"))
-            .checked_rem(self.data.len())
-            .expect("modulo by zero: data.len() is 0");
+        let idx = match pos.checked_add(self.k_mod) {
+            Some(sum) => match sum.checked_rem(self.data.len()) {
+                Some(v) => v,
+                None => return WSQueueState::ElemIdIsBig,
+            },
+            None => return WSQueueState::ElemIdIsBig,
+        };
 
-        let elem_url = self.data.get_mut(idx).expect("invalid data index");
+        let elem_url = match self.data.get_mut(idx) {
+            Some(v) => v,
+            None => return WSQueueState::ElemIdIsBig,
+        };
 
         if elem_url.is_some() {
             return WSQueueState::ElemIsAlreadyIn;
         }
+
+        let new_in_queue = match self.in_queue.checked_add(1) {
+            Some(v) => v,
+            None => return WSQueueState::ElemIdIsBig,
+        };
 
         if let Some(ref mut lar) = self.largest_ctr {
             if item_ctr > *lar {
@@ -584,7 +603,7 @@ impl<T: Clone> WSUdpLike<T> {
 
         *elem_url = Some((item_ctr, item.clone()));
 
-        self.in_queue = self.in_queue.checked_add(1).expect("err self.in_queue + 1");
+        self.in_queue = new_in_queue;
 
         WSQueueState::SuccessfulInsertion
     }
