@@ -15,7 +15,7 @@ use crate::t1queues::WSFbackQueue;
 use crate::w1types::{PackScheme, Ttl};
 use crate::w1utils::float_to_u32_scaled;
 
-use crate::{EXPCP, checked_cast, w1utils};
+use crate::{checked_cast, w1utils};
 
 /// for WsConnectParam
 #[derive(Debug, PartialEq, Clone)]
@@ -226,12 +226,13 @@ impl WsConnectParam {
                 w1utils::len_byte_maximal_capacity_check(needy_param.counter_slice_len);
             //See the description of the pub fn set_counter function in the pub mod t1fields file
             // to understand why this logic for obtaining maximum capacity is used here.
-            let ctr_max_capacity_real = EXPCP!(
-                (ctr_max_capacity.0 >> 1).checked_sub(1),
-                "(ctr_max_capacity.0 >> 1) - 1 < 0 error, impossible behavior, since the minimum \
-                 length of counter_slice() is 1, 1 byte is 255 maximum value, 255 >>1 - 127, 127 \
-                 is greater than 1."
-            );
+            let ctr_max_capacity_real =
+                (ctr_max_capacity.0 >> 1).checked_sub(1).ok_or_else(|| {
+                    "(ctr_max_capacity.0 >> 1) - 1 < 0 error, impossible behavior, since the \
+                     minimum length of counter_slice() is 1, 1 byte is 255 maximum value, \
+                     255 >>1 - 127, 127 is greater than 1."
+                        .to_string()
+                })?;
 
             let ctr_max_capacity_real_usize = checked_cast!(ctr_max_capacity_real => usize, err "ctr_max_capacity_real conversion to usize failed")?;
 

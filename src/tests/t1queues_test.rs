@@ -629,6 +629,172 @@ mod tests_wtcp {
             }
         }
     }
+
+    fn split_as_iter_collect(
+        splitter: &mut WSTcpLike<DumpCrcser>,
+        data: &[u8],
+    ) -> Result<Vec<Vec<u8>>, WisErr<String, String>> {
+        let mut packets = Vec::new();
+        splitter.split_byte_stream_as_iter(data, |packet| {
+            packets.push(packet.to_vec());
+            Ok(())
+        })?;
+        Ok(packets)
+    }
+
+    fn assert_chunked_api_consistency(
+        scheme: PackScheme,
+        mtu: usize,
+        stream: &[u8],
+        chunks: &[usize],
+        expected_packets: usize,
+    ) {
+        let mut collecting = WSTcpLike::<DumpCrcser>::new(mtu, scheme.clone(), Some(&[0])).unwrap();
+        let mut incremental = WSTcpLike::<DumpCrcser>::new(mtu, scheme, Some(&[0])).unwrap();
+
+        let mut chunk_iter = chunks.iter().cycle();
+        let mut index = 0;
+        let mut total_packets = 0;
+
+        while index < stream.len() {
+            let chunk_len = *chunk_iter.next().unwrap();
+            let end = index.saturating_add(chunk_len).min(stream.len());
+            let data = &stream[index..end];
+
+            let collecting_packets = collecting.split_byte_stream_into_packages(data).unwrap();
+            let incremental_packets = split_as_iter_collect(&mut incremental, data).unwrap();
+
+            assert_eq!(collecting_packets.len(), incremental_packets.len());
+            for (collecting_packet, incremental_packet) in
+                collecting_packets.iter().zip(incremental_packets.iter())
+            {
+                assert_eq!(&collecting_packet[..], &incremental_packet[..]);
+            }
+
+            total_packets += incremental_packets.len();
+            index = end;
+        }
+
+        assert_eq!(total_packets, expected_packets);
+    }
+
+    #[test]
+    fn test_split_as_iter_matches_collecting_api_one_pack() {
+        let datas_x = datas();
+        let expected_packets = 1_000;
+        let stream_len = datas_x
+            .0
+            .iter()
+            .take(expected_packets)
+            .map(|packet| packet.len())
+            .sum::<usize>();
+        let stream = &datas_x.1[..stream_len];
+
+        assert_chunked_api_consistency(
+            PackScheme::OnePack(datas_x.4),
+            41,
+            stream,
+            &datas_x.2,
+            expected_packets,
+        );
+    }
+
+    #[test]
+    fn test_split_as_iter_matches_collecting_api_group_pack() {
+        let datas_x = datas_multi();
+        let expected_packets = 1_000;
+        let stream_len = datas_x
+            .0
+            .iter()
+            .take(expected_packets)
+            .map(|packet| packet.len())
+            .sum::<usize>();
+        let stream = &datas_x.1[..stream_len];
+
+        assert_chunked_api_consistency(
+            PackScheme::GroupPack(datas_x.3),
+            311,
+            stream,
+            &datas_x.2,
+            expected_packets,
+        );
+    }
+
+    #[test]
+    fn test_split_as_iter_handles_partial_packet_and_empty_input() {
+        let datas_x = datas();
+        let packet = datas_x.0.first().unwrap().clone();
+        let split_pos = packet.len().saturating_sub(1);
+
+        let mut splitter =
+            WSTcpLike::<DumpCrcser>::new(41, PackScheme::OnePack(datas_x.4), Some(&[0])).unwrap();
+        let mut packets = Vec::new();
+
+        splitter
+            .split_byte_stream_as_iter(&[], |packet| {
+                packets.push(packet.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert!(packets.is_empty());
+
+        splitter
+            .split_byte_stream_as_iter(&packet[..split_pos], |packet| {
+                packets.push(packet.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert!(packets.is_empty());
+
+        splitter
+            .split_byte_stream_as_iter(&packet[split_pos..], |packet| {
+                packets.push(packet.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(packets, vec![packet]);
+    }
+
+    #[test]
+    fn test_split_as_iter_propagates_callback_error() {
+        let datas_x = datas();
+        let packet = datas_x.0.first().unwrap().clone();
+        let mut splitter =
+            WSTcpLike::<DumpCrcser>::new(41, PackScheme::OnePack(datas_x.4), Some(&[0])).unwrap();
+        let mut seen_packets = 0;
+
+        let err = splitter
+            .split_byte_stream_as_iter(&packet, |_| {
+                seen_packets += 1;
+                Err(WisErr::Warning("callback stop".to_string()))
+            })
+            .unwrap_err();
+
+        assert_eq!(seen_packets, 1);
+        assert_eq!(err, WisErr::Warning("callback stop".to_string()));
+    }
+
+    #[test]
+    fn test_split_as_iter_matches_collecting_api_on_damaged_packet() {
+        let datas_x = datas();
+        let mut damaged = datas_x.0.first().unwrap().clone();
+        damaged[0] ^= 0xff;
+
+        let mut collecting =
+            WSTcpLike::<DumpCrcser>::new(41, PackScheme::OnePack(datas_x.4.clone()), Some(&[0]))
+                .unwrap();
+        let mut incremental =
+            WSTcpLike::<DumpCrcser>::new(41, PackScheme::OnePack(datas_x.4), Some(&[0])).unwrap();
+
+        let collecting_err = collecting
+            .split_byte_stream_into_packages(&damaged)
+            .unwrap_err();
+        let incremental_err = incremental
+            .split_byte_stream_as_iter(&damaged, |_| Ok(()))
+            .unwrap_err();
+
+        assert_eq!(collecting_err, incremental_err);
+    }
 }
 
 mod tests_wudp {

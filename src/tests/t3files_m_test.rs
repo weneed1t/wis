@@ -34,7 +34,7 @@ mod tests_file {
 
     #[test]
     fn test_network_limit_applies_when_none_is_configured() {
-        let mut splitter = WSFileSplitter::new_for_network(None).unwrap();
+        let mut splitter = WSFileSplitter::new(None).unwrap();
         let declared_too_big = WSFileSplitter::DEFAULT_MAX_RECV_FILE_SIZE + 1;
         let header = [
             3,

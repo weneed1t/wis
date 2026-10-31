@@ -11,8 +11,8 @@
 // specific imports for clarity and to avoid namespace pollution
 use crate::t0pology::{PackFields as PF, PackTopology};
 
+use crate::checked_cast;
 use crate::w1types::PackTypeGroup;
-use crate::{EXPCP, checked_cast};
 
 const PRIMES: &[u16] = &[
     1, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89,
@@ -137,11 +137,11 @@ impl GroupTopology {
                     PackTopology::new(tag_len, fields, data_save, tcp_mode)?,
                     *my_type,
                 ));
-                EXPCP!(
-                    &temp.as_ref(),
+                temp.as_ref().ok_or_else(|| {
                     "this is an impossible state since the assignment of this element was on the \
                      line above"
-                )
+                        .to_string()
+                })?
             };
             let topology = &topology.0;
 

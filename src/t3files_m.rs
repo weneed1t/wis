@@ -53,8 +53,8 @@ impl WSFileSplitter {
     /// Unlike [`WSFileSplitter::new`], `None` does not disable the limit: the
     /// connection gets [`Self::DEFAULT_MAX_RECV_FILE_SIZE`] instead. This keeps a
     /// peer from growing reassembly memory without bound.
-    pub fn new_for_network(max_len_of_file: Option<usize>) -> Result<Self, String> {
-        Self::new(max_len_of_file.or(Some(Self::DEFAULT_MAX_RECV_FILE_SIZE)))
+    pub fn new(max_len_of_file: Option<usize>) -> Result<Self, String> {
+        Self::new_hidden(max_len_of_file.or(Some(Self::DEFAULT_MAX_RECV_FILE_SIZE)))
     }
 
     ///max_len_of_file is a variable that limits the maximum size of incoming and
@@ -62,7 +62,7 @@ impl WSFileSplitter {
     ///  limited resources from allocating memory for very large files.
     ///  If the limitation is not needed, leave the value as None.
     ///  For network connections, use [`Self::new_for_network`].
-    pub fn new(max_len_of_file: Option<usize>) -> Result<Self, String> {
+    fn new_hidden(max_len_of_file: Option<usize>) -> Result<Self, String> {
         if let Some(x) = max_len_of_file
             && x == 0
         {

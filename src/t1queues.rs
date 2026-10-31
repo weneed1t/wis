@@ -163,17 +163,62 @@ impl<Tcrcser: Crcser> WSTcpLike<Tcrcser> {
     ///receives a continuous stream of data,
     /// such as that carried by the TCP protocol, and divides the received continuous
     /// sequence into individual packets
+    ///
+    /// This method collects every packet into a `Box<[Box<[u8]>]>`. Use
+    /// [`Self::split_byte_stream_as_iter`] to process packets incrementally
+    /// without keeping all of them in memory.
     pub fn split_byte_stream_into_packages(
         &mut self,
         data: &[u8],
     ) -> Result<Box<[Box<[u8]>]>, WisErr<String, String>> {
-        //let min_len1 = self.pack_topology.total_minimal_len();
         let mut ret_paks: Vec<Box<[u8]>> = Vec::new();
         ret_paks.try_reserve(10).map_err(|e| {
             WisErr::Critical(format!(
                 "failed to reserve memory for the split packet list: {e}"
             ))
         })?;
+
+        self.split_byte_stream_as_iter(data, |packet| {
+            let mut boxed = Vec::new();
+            boxed.try_reserve_exact(packet.len()).map_err(|e| {
+                WisErr::Critical(format!(
+                    "failed to allocate packet buffer of {} bytes: {e}",
+                    packet.len()
+                ))
+            })?;
+            boxed.resize(packet.len(), 0);
+            boxed.copy_from_slice(packet);
+
+            ret_paks.try_reserve(1).map_err(|e| {
+                WisErr::Critical(format!(
+                    "failed to reserve memory for a split packet handle: {e}"
+                ))
+            })?;
+            ret_paks.push(boxed.into_boxed_slice());
+            Ok(())
+        })?;
+
+        Ok(ret_paks.into_boxed_slice())
+    }
+
+    /// Incremental variant of [`Self::split_byte_stream_into_packages`].
+    ///
+    /// Calls `on_packet` for every complete packet in stream order. The slice
+    /// passed to the callback is valid only for the duration of the callback;
+    /// it points into the internal reassembly buffer and must not be stored.
+    ///
+    /// An error returned by `on_packet` is propagated unchanged. At that point
+    /// the parser may already have advanced over the packet, so a failed
+    /// callback should be treated like any other parser error: the caller must
+    /// either know how to resynchronize or discard the splitter.
+    pub fn split_byte_stream_as_iter<F>(
+        &mut self,
+        data: &[u8],
+        mut on_packet: F,
+    ) -> Result<(), WisErr<String, String>>
+    where
+        F: FnMut(&[u8]) -> Result<(), WisErr<String, String>>,
+    {
         let mut pos_in_data = 0;
 
         while pos_in_data < data.len() {
@@ -200,7 +245,7 @@ impl<Tcrcser: Crcser> WSTcpLike<Tcrcser> {
 
                 //if let Some(go_topol_read) = self.read_or_not(&elem_in_buf_quque)? {
                 //if the package has a crc signature of the head data,
-                // then it must be checked. if the data is intact, add it to ret_paks
+                // then it must be checked. if the data is intact, pass it to the callback
 
                 if !self.read_or_not(
                     &elem_in_buf_quque,
@@ -211,7 +256,7 @@ impl<Tcrcser: Crcser> WSTcpLike<Tcrcser> {
                             pt_to_s,
                             &elem_in_buf_quque,
                             &mut old_ret_pos,
-                            &mut ret_paks,
+                            &mut on_packet,
                         )
                     },
                 )? {
@@ -221,7 +266,7 @@ impl<Tcrcser: Crcser> WSTcpLike<Tcrcser> {
             self.ender(&ptr_to_start)?;
         }
 
-        Ok(ret_paks.into_boxed_slice())
+        Ok(())
     }
 
     fn read_or_not<F>(
@@ -344,15 +389,18 @@ impl<Tcrcser: Crcser> WSTcpLike<Tcrcser> {
     }
 
     ///if the package has a crc signature of the head data,
-    /// then it must be checked. if the data is intact, add it to ret_paks
-    fn read_fields(
+    /// then it must be checked. if the data is intact, pass it to the callback
+    fn read_fields<F>(
         &self,
         pack_topology: &PackTopology,
         ptr_to_start: &mut usize,
         elem_in_buf_quque: &usize,
         old_ret_pos: &mut usize,
-        ret_paks: &mut Vec<Box<[u8]>>,
-    ) -> Result<bool, WisErr<String, String>> {
+        on_packet: &mut F,
+    ) -> Result<bool, WisErr<String, String>>
+    where
+        F: FnMut(&[u8]) -> Result<(), WisErr<String, String>>,
+    {
         if pack_topology.head_crc_slice().is_some() {
             let mut lbo = |da1ta: &[u8], out: &mut [u8]| -> Result<(), String> {
                 let mut borrow = self.crc_gener.try_borrow_mut().map_err(|e| e.to_string())?;
@@ -420,41 +468,20 @@ impl<Tcrcser: Crcser> WSTcpLike<Tcrcser> {
             return Ok(false);
         }
 
-        let copy_len = ptr_to_start
-            .checked_sub(*old_ret_pos)
-            .ok_or(WisErr::Critical(
-                "err ptr_to_start - old_ret_pos".to_string(),
-            ))?;
-
-        let mut boxed = Vec::new();
-        boxed.try_reserve_exact(copy_len).map_err(|e| {
-            WisErr::Critical(format!(
-                "failed to allocate packet buffer of {copy_len} bytes: {e}"
-            ))
-        })?;
-        boxed.resize(copy_len, 0);
-        let mut boxed_slice = boxed.into_boxed_slice();
-
         {
             let buf_ref = self.u_buf.try_borrow().map_err(|e| {
                 WisErr::Critical(format!("buf_ref Buffer is already borrowed: {}", e))
             })?;
 
-            let src_slice = buf_ref
+            let packet_slice = buf_ref
                 .get(*old_ret_pos..*ptr_to_start)
                 .ok_or(WisErr::Critical(
-                    "invalid buffer range for copy".to_string(),
+                    "invalid buffer range for packet callback".to_string(),
                 ))?;
 
-            boxed_slice.copy_from_slice(src_slice);
+            on_packet(packet_slice)?;
         }
 
-        ret_paks.try_reserve(1).map_err(|e| {
-            WisErr::Critical(format!(
-                "failed to reserve memory for a split packet handle: {e}"
-            ))
-        })?;
-        ret_paks.push(boxed_slice);
         *old_ret_pos = *ptr_to_start;
 
         Ok(true)

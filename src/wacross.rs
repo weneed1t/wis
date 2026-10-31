@@ -9,14 +9,6 @@
 //#![deny(clippy::float_cmp)]
 //#![forbid(unsafe_code)]
 
-///exept
-#[macro_export]
-macro_rules! EXPCP {
-    ($expr:expr, $msg:expr) => {
-        $expr.expect($msg)
-    };
-}
-
 /// SAFE INTEGER CONVERSION MACRO
 ///
 /// This macro safely converts between integer types using TryFrom,

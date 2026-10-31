@@ -8,7 +8,6 @@
 #![deny(clippy::todo)]
 #![deny(clippy::float_cmp)]
 #![forbid(unsafe_code)]
-use crate::EXPCP;
 #[cfg(test)]
 const PRINT_TOPOLOGY_IN_TEST: bool = false;
 //using in other files
@@ -177,11 +176,11 @@ impl PackTopology {
             shift = shift
                 .checked_add(match *x {
                     PackFields::UserField(le) => {
-                        if EXPCP!(
-                            trash_content_slices_vec.len().checked_add(1),
-                            "overwlow err"
-                        ) > MAXIMAL_NUMS_USER_FIELDS
-                        {
+                        let user_fields_len = trash_content_slices_vec
+                            .len()
+                            .checked_add(1)
+                            .ok_or_else(|| "overflow while counting user fields".to_string())?;
+                        if user_fields_len > MAXIMAL_NUMS_USER_FIELDS {
                             return Err("userfield nums > MAXIMAL_NUMS_USER_FIELDS".to_string());
                         }
 

@@ -9,7 +9,7 @@
 #![deny(clippy::float_cmp)]
 #![forbid(unsafe_code)]
 
-use crate::{EXPCP, checked_cast};
+use crate::checked_cast;
 
 /// a fixed-size buffer that stores only the last written data.
 /// when writing a new block, old data becomes inaccessible, even if the new block is
@@ -32,18 +32,12 @@ impl SafeBuffer {
     /// writes new data, completely replacing the content.
     /// panics if `input` is longer than n.
     pub fn write(&mut self, input: &[u8]) {
-        EXPCP!(
-            if input.len() <= self.data.len() {
-                Some(())
-            } else {
-                None
-            },
-            "input too large for buffer"
-        );
-        let dst = EXPCP!(
-            self.data.get_mut(..input.len()),
-            "failed to get input range"
-        );
+        if input.len() > self.data.len() {
+            panic!("input too large for buffer");
+        }
+        let Some(dst) = self.data.get_mut(..input.len()) else {
+            panic!("failed to get input range");
+        };
         dst.copy_from_slice(input);
         self.len = input.len();
     }
@@ -54,29 +48,33 @@ impl SafeBuffer {
 
     /// returns a slice with the actual data (exactly `len` bytes).
     pub fn get(&self) -> &[u8] {
-        EXPCP!(self.data.get(..self.len), "failed to get data range")
+        let Some(data) = self.data.get(..self.len) else {
+            panic!("failed to get data range");
+        };
+        data
     }
 
     /// modifies a part of the already written data.
     /// panics if the range `offset..offset+new_data.len()` exceeds `self.len`.
     pub fn modify(&mut self, offset: usize, new_data: &[u8]) {
-        let end = offset
-            .checked_add(new_data.len())
-            .expect("overflow in offset + new_data.len()");
-        EXPCP!(
-            if end <= self.len { Some(()) } else { None },
-            "modify range out of bounds"
-        );
-        let dst = EXPCP!(self.data.get_mut(offset..end), "failed to get modify range");
+        let Some(end) = offset.checked_add(new_data.len()) else {
+            panic!("overflow in offset + new_data.len()");
+        };
+        if end > self.len {
+            panic!("modify range out of bounds");
+        }
+        let Some(dst) = self.data.get_mut(offset..end) else {
+            panic!("failed to get modify range");
+        };
         dst.copy_from_slice(new_data);
     }
 
     /// returns a mutable slice for modifying data (only within the written length).
     pub fn get_mut(&mut self) -> &mut [u8] {
-        EXPCP!(
-            self.data.get_mut(..self.len),
-            "failed to get mutable data range"
-        )
+        let Some(data) = self.data.get_mut(..self.len) else {
+            panic!("failed to get mutable data range");
+        };
+        data
     }
 
     /// returns the current length of written data.
