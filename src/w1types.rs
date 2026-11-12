@@ -257,8 +257,10 @@ impl<T: EndCryptStuctor + Clone> AtomHandFile<T> {
 ///
 /// Each flag occupies a fixed bit position:
 /// - bit 0 → `is_fake`
-/// - bit 1 → `is_kill`
-/// - bits 2..=7 → reserved fields `reserve_2` … `reserve_7`
+/// - bit 1 → `need_trim` / padding marker (`NEDT`)
+/// - bit 2 → `is_kill`
+/// - bit 3 → `last_packet_before_close`
+/// - bits 4..=7 → reserved fields `reserve_4` … `reserve_7`
 ///
 /// This representation minimises memory footprint and enables fast bitwise operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -271,7 +273,7 @@ impl HeadByteStruct {
     const MASK_FAKE: u8 = 0b0000_0001;
     const MASK_NEDT: u8 = 0b0000_0010; //need triim
     const MASK_KILL: u8 = 0b0000_0100;
-    const MASK_RES3: u8 = 0b0000_1000;
+    const MASK_LAST_PACKET_BEFORE_CLOSE: u8 = 0b0000_1000;
     const MASK_RES4: u8 = 0b0001_0000;
     const MASK_RES5: u8 = 0b0010_0000;
     const MASK_RES6: u8 = 0b0100_0000;
@@ -308,12 +310,12 @@ impl HeadByteStruct {
         }
     }
 
-    /// Returns the `is_kill` flag (bit 1).
+    /// Returns the `is_kill` flag (bit 2).
     pub fn is_kill(&self) -> bool {
         (self.state & Self::MASK_KILL) != 0
     }
 
-    /// Sets the `is_kill` flag (bit 1).
+    /// Sets the `is_kill` flag (bit 2).
     pub fn set_is_kill(&mut self, value: bool) {
         if value {
             self.state |= Self::MASK_KILL;
@@ -322,12 +324,12 @@ impl HeadByteStruct {
         }
     }
 
-    /// Returns the reserved bit 2.
+    /// Returns the `need_trim` / padding marker (bit 1).
     pub fn need_trim(&self) -> bool {
         (self.state & Self::MASK_NEDT) != 0
     }
 
-    /// Sets the reserved bit 2.
+    /// Sets the `need_trim` / padding marker (bit 1).
     pub fn set_need_trim_is_pad(&mut self, value: bool) {
         if value {
             self.state |= Self::MASK_NEDT;
@@ -336,18 +338,28 @@ impl HeadByteStruct {
         }
     }
 
-    /// Returns the reserved bit 3.
-    pub fn reserve_3(&self) -> bool {
-        (self.state & Self::MASK_RES3) != 0
+    /// Returns the `last_packet_before_close` flag (bit 3).
+    pub fn is_last_packet_before_close(&self) -> bool {
+        (self.state & Self::MASK_LAST_PACKET_BEFORE_CLOSE) != 0
     }
 
-    /// Sets the reserved bit 3.
-    pub fn set_reserve_3(&mut self, value: bool) {
+    /// Sets the `last_packet_before_close` flag (bit 3).
+    pub fn set_last_packet_before_close(&mut self, value: bool) {
         if value {
-            self.state |= Self::MASK_RES3;
+            self.state |= Self::MASK_LAST_PACKET_BEFORE_CLOSE;
         } else {
-            self.state &= !Self::MASK_RES3;
+            self.state &= !Self::MASK_LAST_PACKET_BEFORE_CLOSE;
         }
+    }
+
+    /// Compatibility alias for `is_last_packet_before_close` (bit 3).
+    pub fn reserve_3(&self) -> bool {
+        self.is_last_packet_before_close()
+    }
+
+    /// Compatibility alias for `set_last_packet_before_close` (bit 3).
+    pub fn set_reserve_3(&mut self, value: bool) {
+        self.set_last_packet_before_close(value);
     }
 
     /// Returns the reserved bit 4.
@@ -964,4 +976,126 @@ where
     }
 
     Ok(())
+}
+
+/// Write-once, bounded queue for packets that cannot be decrypted yet.
+///
+/// Packets are pushed one by one (a packet is a separate element, not one byte
+/// buffer) until the queue is full. At any moment the whole content can be taken
+/// out with [`IntermediatePackets::take_all`], which consumes the queue. After
+/// that the queue cannot be refilled: this is intended to be used as
+/// `Option<IntermediatePackets<T>>`, where `Option::take` leaves `None` and the
+/// feature is never re-enabled for the same connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntermediatePackets<T> {
+    packets: Vec<T>,
+    capacity: usize,
+}
+
+impl<T> IntermediatePackets<T> {
+    /// Creates a queue that can hold at most `capacity` packets.
+    ///
+    /// The internal vector is pre-allocated with room for at least `capacity` packets.
+    ///
+    /// # Errors
+    /// Returns an error if `capacity` is zero.
+    pub fn new(capacity: usize) -> Result<Self, String> {
+        if capacity == 0 {
+            return Err("IntermediatePackets capacity must be greater than zero".to_string());
+        }
+
+        Ok(Self {
+            packets: Vec::with_capacity(capacity),
+            capacity,
+        })
+    }
+
+    /// Appends a packet to the queue.
+    ///
+    /// Returns the packet back if the queue is already full, so the caller decides
+    /// whether to drop it or to retry later.
+    pub fn push(&mut self, packet: T) -> Result<(), T> {
+        if self.packets.len() >= self.capacity {
+            return Err(packet);
+        }
+
+        self.packets.push(packet);
+        Ok(())
+    }
+
+    /// Removes and returns all stored packets, consuming the queue.
+    ///
+    /// The insertion order is preserved.
+    pub fn take_all(self) -> Vec<T> {
+        self.packets
+    }
+
+    /// Number of packets currently stored.
+    pub fn len(&self) -> usize {
+        self.packets.len()
+    }
+
+    /// Returns `true` when no packets are stored.
+    pub fn is_empty(&self) -> bool {
+        self.packets.is_empty()
+    }
+
+    /// Maximum number of packets this queue can hold.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Number of packets that can still be added.
+    pub fn free_space(&self) -> usize {
+        self.capacity.saturating_sub(self.packets.len())
+    }
+}
+
+/// Holds a single value that may be replaced exactly once.
+///
+/// This is used for the encryption object: `new` stores the initial (default) key,
+/// and the handshake may swap it for the newly generated key once. Only a shared
+/// reference to the stored value is exposed, so the "replace only once" rule
+/// cannot be bypassed through mutable access.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplaceOnce<T> {
+    value: T,
+    replaced: bool,
+}
+
+impl<T> ReplaceOnce<T> {
+    /// Creates the holder with `value` and marks it as not replaced yet.
+    pub fn new(value: T) -> Self {
+        Self {
+            value,
+            replaced: false,
+        }
+    }
+
+    /// Returns a shared reference to the stored value.
+    ///
+    /// [`EncWis`](crate::w1types::EncWis) methods take `&self`, so this shared
+    /// reference is enough for encryption and decryption.
+    pub fn get(&self) -> &T {
+        &self.value
+    }
+
+    /// Replaces the stored value, but only the first time.
+    ///
+    /// Returns `Err(new_value)` if the value has already been replaced; the
+    /// current value and the "replaced" flag are left unchanged in that case.
+    pub fn replace(&mut self, new_value: T) -> Result<(), T> {
+        if self.replaced {
+            return Err(new_value);
+        }
+
+        self.value = new_value;
+        self.replaced = true;
+        Ok(())
+    }
+
+    /// Returns `true` after a successful [`ReplaceOnce::replace`].
+    pub fn is_replaced(&self) -> bool {
+        self.replaced
+    }
 }

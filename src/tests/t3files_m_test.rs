@@ -444,4 +444,122 @@ mod tests_file {
 
         assert_eq!(tw_s.slices_to_files(&vecca).unwrap().len(), fs_vec.len());
     }
+
+    fn make_stream(files: &[Vec<u8>], chunk_sizes: &[usize]) -> Vec<u8> {
+        let max_len = files.iter().map(Vec::len).max().unwrap();
+        let mut sender = WSFileSplitter::new(Some(max_len)).unwrap();
+        let mut chunk_iter = chunk_sizes.iter().cycle();
+        let mut stream = Vec::new();
+
+        for file in files {
+            sender
+                .write_new_rc_file(Rcc::new(file.clone().into_boxed_slice()))
+                .unwrap();
+
+            loop {
+                let chunk_size = *chunk_iter.next().unwrap();
+                assert!(chunk_size > 0, "test chunk size must be positive");
+                let mut chunk = vec![0u8; chunk_size];
+                let remaining = sender.file_to_slices(&mut chunk).unwrap();
+                stream.extend_from_slice(&chunk);
+                if remaining.is_none() {
+                    break;
+                }
+            }
+        }
+
+        stream
+    }
+
+    #[test]
+    fn test_slices_to_files_as_iter_matches_collecting_api() {
+        let files = vec![
+            b"first".to_vec(),
+            (0..=255).collect::<Vec<u8>>(),
+            b"third file".to_vec(),
+        ];
+        let max_len = files.iter().map(Vec::len).max().unwrap();
+        let stream = make_stream(&files, &[1, 2, 3, 5, 7, 11]);
+
+        let mut collecting = WSFileSplitter::new(Some(max_len)).unwrap();
+        let mut incremental = WSFileSplitter::new(Some(max_len)).unwrap();
+        let mut collecting_files = Vec::new();
+        let mut incremental_files = Vec::new();
+
+        for chunk in stream.chunks(13) {
+            let files_from_old_api = collecting.slices_to_files(chunk).unwrap();
+            collecting_files.extend(files_from_old_api.iter().map(|file| file.to_vec()));
+
+            incremental
+                .slices_to_files_as_iter(chunk, |file| {
+                    incremental_files.push(file.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        assert_eq!(collecting_files, files);
+        assert_eq!(incremental_files, files);
+    }
+
+    #[test]
+    fn test_slices_to_files_as_iter_handles_partial_file_and_empty_input() {
+        let file = (0..100).map(|x| x as u8).collect::<Vec<u8>>();
+        let stream = make_stream(std::slice::from_ref(&file), &[17]);
+        let mut splitter = WSFileSplitter::new(Some(file.len())).unwrap();
+        let mut received = Vec::new();
+
+        splitter
+            .slices_to_files_as_iter(&[], |file| {
+                received.push(file.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert!(received.is_empty());
+
+        let split_at = 1;
+        splitter
+            .slices_to_files_as_iter(&stream[..split_at], |file| {
+                received.push(file.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert!(received.is_empty());
+
+        splitter
+            .slices_to_files_as_iter(&stream[split_at..], |file| {
+                received.push(file.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(received, vec![file]);
+    }
+
+    #[test]
+    fn test_slices_to_files_as_iter_propagates_callback_error() {
+        let file = (0..50).map(|x| x as u8).collect::<Vec<u8>>();
+        let stream = make_stream(std::slice::from_ref(&file), &[7]);
+        let mut splitter = WSFileSplitter::new(Some(file.len())).unwrap();
+
+        let err = splitter
+            .slices_to_files_as_iter(&stream, |_| Err("callback stop".to_string()))
+            .unwrap_err();
+
+        assert_eq!(err, "callback stop");
+        assert!(!splitter.i_have_some_recv());
+    }
+
+    #[test]
+    fn test_slices_to_files_as_iter_matches_collecting_api_on_error() {
+        let bad_stream = [9, 1, 1, 1, 1];
+        let mut collecting = WSFileSplitter::new(Some(50)).unwrap();
+        let mut incremental = WSFileSplitter::new(Some(50)).unwrap();
+
+        let collecting_err = collecting.slices_to_files(&bad_stream).unwrap_err();
+        let incremental_err = incremental
+            .slices_to_files_as_iter(&bad_stream, |_| Ok(()))
+            .unwrap_err();
+
+        assert_eq!(collecting_err, incremental_err);
+    }
 }

@@ -599,7 +599,7 @@ mod test_new {
                 .v,
             vec![5, 5, 5, 5]
         );
-        assert_eq!(ty2.enrypaaa._private_seed, [9, 9, 9, 9u8].into());
+        assert_eq!(ty2.handshake._private_seed, [9, 9, 9, 9u8].into());
     }
 
     #[test]
@@ -1025,16 +1025,16 @@ mod test_api {
 
         assert_eq!(MyRole::Passive, te1.my_role());
 
-        assert_eq!(te1.handshake_is_end(), te1.handshake_is_end);
-
         assert!(!te1.handshake_is_end());
 
-        te1.handshake_is_end = true;
+        te1.encrypt
+            .replace(<DumpEnc as EncWis<DumpEndCrypt>>::new(&[], None).unwrap())
+            .unwrap();
 
         assert!(te1.handshake_is_end());
         //===========
         assert_eq!(te1.network_latency, te1.network_latency());
-        assert_eq!(te1.network_latency, 0.0);
+        assert_eq!(te1.network_latency, te1.connect_param().start_ms_latency());
         te1.network_latency = 1234567.1;
         assert_eq!(1234567.1, te1.network_latency());
 
@@ -1045,15 +1045,16 @@ mod test_api {
         te1.network_unstability = 98765.0;
         assert_eq!(98765.0, te1.network_unstability());
 
-        //===========
-
-        assert_eq!(
-            te1.measurement_window_latency,
-            te1.measurement_window_latency()
-        );
-        te1.measurement_window_latency = 11198765.0;
-        assert_eq!(11198765.0, te1.measurement_window_latency());
-
+        /*
+                //===========
+                deprecated
+                assert_eq!(
+                    te1.measurement_window_latency,
+                    te1.measurement_window_latency()
+                );
+                te1.measurement_window_latency = 11198765.0;
+                assert_eq!(11198765.0, te1.measurement_window_latency());
+        */
         //===========
 
         assert_eq!(te1.identified().clone(), te1.identified.clone());
@@ -1457,18 +1458,77 @@ mod tests {
         fast_wconn_maker()
     }
 
+    /// Marks the handshake as completed by installing the generated (new) key.
+    fn finish_handshake(conn: &mut TestConn) {
+        conn.encrypt
+            .replace(<DumpEnc as EncWis<DumpEndCrypt>>::new(&[], None).unwrap())
+            .unwrap();
+    }
+
+    /// Builds a connection with `intermediate_questionable_packages_queue` enabled.
+    /// The queue capacity must come from `maximum_length_udp_queue_packages`, so the
+    /// builder hint is intentionally different from `udp_capacity`.
+    fn make_test_conn_with_intermediate_queue(udp_capacity: usize) -> TestConn {
+        let fields = vec![
+            t0pology::PackFields::Counter(7),
+            t0pology::PackFields::IdConnect(6),
+            t0pology::PackFields::UserField(10),
+            t0pology::PackFields::HeadCRC(4),
+            t0pology::PackFields::TTL(4),
+        ];
+        let po = t0pology::PackTopology::new(5, &fields, true, false).unwrap();
+        let ttl = Ttl::new(100, -1, 20, false).unwrap();
+
+        let connect_param = t4param::base_builder_pub(po)
+            .ttl_max_start_cost(ttl)
+            .maximum_length_udp_queue_packages(udp_capacity)
+            .intermediate_questionable_packages_queue(true)
+            .build()
+            .unwrap();
+
+        let seeds = Seeds {
+            nonce: Some(Box::new([2, 2, 2, 2])),
+            random: Some(Box::new([3, 3, 3, 3])),
+            user_field: Some(Box::new([5, 5, 5, 5u8])),
+            crc: Some(Box::new([6, 4, 4, 4])),
+            handmaker: Box::new([9, 9, 9, 9u8]),
+            tricky: Some(Box::new([7, 7, 7, 7u8])),
+        };
+
+        <Dumdwcn>::new(
+            &connect_param,
+            &[1, 1, 1, 1],
+            MyRole::Initiator,
+            &seeds,
+            &Identified {
+                my_metall_id: 999,
+                my_s_r_id: None,
+                id_conn: Some((999, MyRole::Initiator)),
+            },
+        )
+        .unwrap()
+    }
+
     fn rc_bytes(bytes: &[u8]) -> Rcc<Box<[u8]>> {
         Rcc::new(bytes.to_vec().into_boxed_slice())
     }
 
     #[test]
-    fn paste_file_errors_if_connection_killed() {
+    fn paste_file_requires_handshake_and_alive_connection() {
+        // Before the handshake a new file cannot be queued.
         let mut conn = make_test_conn();
-        conn.handshake_is_end = true;
-        conn.was_killed = true;
-
         let err = conn.paste_file(rc_bytes(b"abc")).unwrap_err();
+        assert!(matches!(
+            err,
+            WTypeErr::WorkTimeErr(ref s)
+                if s == "connection during the key installation process"
+        ));
 
+        // A killed connection is reported before the handshake state is checked.
+        let mut conn = make_test_conn();
+        finish_handshake(&mut conn);
+        conn.was_killed = true;
+        let err = conn.paste_file(rc_bytes(b"abc")).unwrap_err();
         assert!(matches!(
             err,
             WTypeErr::WorkTimeErr(ref s) if s == "connect_is kill"
@@ -1476,113 +1536,95 @@ mod tests {
     }
 
     #[test]
-    fn paste_file_errors_before_handshake() {
+    fn paste_file_validates_payload_and_rejects_second_pending_file() {
         let mut conn = make_test_conn();
-        conn.handshake_is_end = false;
-        conn.was_killed = false;
+        finish_handshake(&mut conn);
 
-        let err = conn.paste_file(rc_bytes(b"abc")).unwrap_err();
-
-        assert!(matches!(
-            err,
-            WTypeErr::WorkTimeErr(ref s)
-                if s == "connection during the key installation process"
-        ));
-    }
-
-    #[test]
-    fn paste_file_maps_file_splitter_error() {
-        let mut conn = make_test_conn();
-        conn.handshake_is_end = true;
-        conn.was_killed = false;
-
+        // Empty payload is rejected by the file splitter.
         let err = conn.paste_file(rc_bytes(b"")).unwrap_err();
-
         assert!(matches!(
             err,
             WTypeErr::WorkTimeErr(ref s) if s.contains("greater than zero")
         ));
-    }
 
-    #[test]
-    fn paste_file_ok_after_handshake() {
-        let mut conn = make_test_conn();
-        conn.handshake_is_end = true;
-        conn.was_killed = false;
-
+        // A valid payload is accepted and becomes a pending file.
         conn.paste_file(rc_bytes(b"abc")).unwrap();
-
         assert!(conn.file_splitter.i_have_some_send());
-    }
 
-    #[test]
-    fn paste_file_errors_if_file_already_exists() {
-        let mut conn = make_test_conn();
-        conn.handshake_is_end = true;
-        conn.was_killed = false;
-
-        conn.paste_file(rc_bytes(b"abc")).unwrap();
-
+        // A second file is rejected while the first one is still pending.
         let err = conn.paste_file(rc_bytes(b"def")).unwrap_err();
-
         assert!(matches!(err, WTypeErr::WorkTimeErr(_)));
     }
 
     #[test]
-    fn check_paste_file_false_if_killed() {
-        let mut conn = make_test_conn();
-        conn.handshake_is_end = true;
-        conn.was_killed = true;
-
+    fn check_paste_file_requires_handshake_alive_connection_and_free_splitter() {
+        // No handshake yet -> cannot queue a file.
+        let conn = make_test_conn();
         assert!(!conn.check_paste_file());
-    }
 
-    #[test]
-    fn check_paste_file_false_before_handshake() {
+        // Handshake done and no pending file -> allowed; pending file -> refused.
         let mut conn = make_test_conn();
-        conn.handshake_is_end = false;
-        conn.was_killed = false;
-
-        assert!(!conn.check_paste_file());
-    }
-
-    #[test]
-    fn check_paste_file_false_if_killed_even_when_file_exists() {
-        let mut conn = make_test_conn();
-        conn.file_splitter
-            .write_new_rc_file(rc_bytes(b"abc"))
-            .unwrap();
-
-        conn.handshake_is_end = true;
-        conn.was_killed = true;
-
-        assert!(!conn.check_paste_file());
-    }
-
-    #[test]
-    fn check_paste_file_false_before_handshake_even_when_file_exists() {
-        let mut conn = make_test_conn();
-        conn.file_splitter
-            .write_new_rc_file(rc_bytes(b"abc"))
-            .unwrap();
-
-        conn.handshake_is_end = false;
-        conn.was_killed = false;
-
-        assert!(!conn.check_paste_file());
-    }
-
-    #[test]
-    fn check_paste_file_current_behavior_is_true_when_file_exists() {
-        let mut conn = make_test_conn();
-
-        conn.handshake_is_end = true;
-        conn.was_killed = false;
-
+        finish_handshake(&mut conn);
         assert!(conn.check_paste_file());
-
         conn.paste_file(rc_bytes(b"abc")).unwrap();
-
         assert!(!conn.check_paste_file());
+
+        // A killed connection refuses even after a successful handshake.
+        let mut conn = make_test_conn();
+        finish_handshake(&mut conn);
+        conn.was_killed = true;
+        assert!(!conn.check_paste_file());
+
+        // A pending file refuses before the handshake...
+        let mut conn = make_test_conn();
+        conn.file_splitter
+            .write_new_rc_file(rc_bytes(b"abc"))
+            .unwrap();
+        assert!(!conn.check_paste_file());
+
+        // ...and also when the connection is killed.
+        let mut conn = make_test_conn();
+        conn.file_splitter
+            .write_new_rc_file(rc_bytes(b"abc"))
+            .unwrap();
+        finish_handshake(&mut conn);
+        conn.was_killed = true;
+        assert!(!conn.check_paste_file());
+    }
+
+    #[test]
+    fn intermediate_questionable_packages_queue_is_disabled_by_default() {
+        let conn = make_test_conn();
+
+        assert!(conn.intermediate_questionable_packages_queue.is_none());
+    }
+
+    #[test]
+    fn intermediate_questionable_packages_queue_capacity_is_bounded_by_udp_queue_size() {
+        let udp_capacity = 64;
+        let mut conn = make_test_conn_with_intermediate_queue(udp_capacity);
+
+        let mut queue = conn
+            .intermediate_questionable_packages_queue
+            .take()
+            .expect("intermediate_questionable_packages_queue must be enabled");
+
+        // Capacity is taken from maximum_length_udp_queue_packages (64),
+        // not from the builder hint (2).
+        assert_eq!(udp_capacity, queue.capacity());
+
+        let packet: Rc<[u8]> = Rc::from([0u8; 4].as_slice());
+        for _ in 0..udp_capacity {
+            assert!(queue.push(packet.clone()).is_ok());
+        }
+        assert_eq!(udp_capacity, queue.len());
+        assert_eq!(0, queue.free_space());
+
+        // One packet beyond the capacity must be rejected and returned back.
+        assert_eq!(Err(packet.clone()), queue.push(packet.clone()));
+        assert_eq!(udp_capacity, queue.len());
+
+        // Taking everything consumes the queue.
+        assert_eq!(udp_capacity, queue.take_all().len());
     }
 }

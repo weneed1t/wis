@@ -838,7 +838,7 @@ pub fn crypt<Tencrer, Tnoncer, Tend>(
     pack: &mut [u8],
     topology: &PackTopology,
     enc_mode: Cryptlag,
-    enc_struct: &mut Tencrer,
+    enc_struct: &Tencrer,
     countr: Option<&u64>,
     nonce_gener: Option<&mut Tnoncer>,
 ) -> Result<(), WTypeErr>

@@ -68,12 +68,10 @@ mod all_test {
                 .max_len_file(None)
                 // The following fields match the defaults, but are set explicitly for readability
                 .mtu(1500)
-                //.packages_measurement_window_size_determining_latency(10)
                 .max_ms_latency(100.0)
                 .min_ms_latency(10.0)
                 .start_ms_latency(50.0)
                 .latency_increase_coefficient(0.5)
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(0.8)
                 .maximum_packet_delay_absolute_fback(80.0)
                 .build();
@@ -642,12 +640,10 @@ mod all_test {
                 .min_ms_latency(10.0)
                 .start_ms_latency(50.0)
                 .latency_increase_coefficient(0.5)
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(0.8)
                 .maximum_packet_delay_absolute_fback(80.0)
                 .max_len_file(None)
                 .instant_feedback_on_packet_loss(false)
-            //.packages_measurement_window_size_determining_latency(10)
         }
 
         // ┌────────────────────────────────────────────────────────────────────────────┐
@@ -950,7 +946,6 @@ mod all_test {
                 .start_ms_latency(50.0)
                 .latency_increase_coefficient(0.5)
                 .max_num_attempts_resend_package(3)
-                // .packages_measurement_window_size_determining_latency(10)
                 .maximum_length_udp_queue_packages(100)
                 .maximum_length_fback_queue_packages(20)
                 .maximum_length_queue_unconfirmed_packages(60)
@@ -967,7 +962,6 @@ mod all_test {
 
             // mid-range
             let p = base_builder(topo.clone())
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(0.5)
                 .maximum_packet_delay_absolute_fback(50.0)
                 .build()
@@ -978,7 +972,6 @@ mod all_test {
 
             // minimum positive
             let p = base_builder(topo.clone())
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(0.0001)
                 .maximum_packet_delay_absolute_fback(0.0001)
                 .build()
@@ -987,7 +980,6 @@ mod all_test {
 
             // maximum = 1.0
             let p = base_builder(topo.clone())
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(1.0)
                 .maximum_packet_delay_absolute_fback(100.0)
                 .build()
@@ -999,7 +991,6 @@ mod all_test {
         fn fback_coefficient_rejects_zero() {
             let topo = __warning_get_topol(Some(1), 50, None);
             let err = base_builder(topo.clone())
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(0.0)
                 .maximum_packet_delay_absolute_fback(50.0)
                 .build()
@@ -1011,7 +1002,6 @@ mod all_test {
         fn fback_coefficient_rejects_negative() {
             let topo = __warning_get_topol(Some(1), 50, None);
             let err = base_builder(topo.clone())
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(-0.5)
                 .maximum_packet_delay_absolute_fback(50.0)
                 .build()
@@ -1023,12 +1013,15 @@ mod all_test {
         fn fback_coefficient_rejects_above_one() {
             let topo = __warning_get_topol(Some(1), 50, None);
             let err = base_builder(topo.clone())
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(1.1)
                 .maximum_packet_delay_absolute_fback(50.0)
                 .build()
                 .unwrap_err();
-            assert!(err.contains("must be greater than zero") || err.contains("is_normal"));
+            assert_eq!(
+                err,
+                "latency_increase_coefficient and maximum_packet_delay_fback_coefficient must \
+                 be less than or equal to 1.0"
+            );
         }
 
         #[test]
@@ -1036,7 +1029,6 @@ mod all_test {
             let topo = __warning_get_topol(Some(1), 50, None);
 
             let err_nan = base_builder(topo.clone())
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(f32::NAN)
                 .maximum_packet_delay_absolute_fback(50.0)
                 .build()
@@ -1044,7 +1036,6 @@ mod all_test {
             assert_eq!(err_nan, "all f32 variables must be is_normal()");
 
             let err_inf = base_builder(topo.clone())
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(f32::INFINITY)
                 .maximum_packet_delay_absolute_fback(50.0)
                 .build()
@@ -1060,7 +1051,6 @@ mod all_test {
             let topo = __warning_get_topol(Some(1), 50, None);
             // zero is allowed? test says it should be valid
             let p = base_builder(topo.clone())
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(0.5)
                 .maximum_packet_delay_absolute_fback(0.1)
                 .build()
@@ -1075,7 +1065,6 @@ mod all_test {
             // exactly max_latency
             let p = base_builder(topo.clone())
                 .max_ms_latency(100.0)
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(0.5)
                 .maximum_packet_delay_absolute_fback(100.0)
                 .build()
@@ -1088,7 +1077,6 @@ mod all_test {
             let topo = __warning_get_topol(Some(1), 50, None);
             let err = base_builder(topo.clone())
                 .max_ms_latency(100.0)
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(0.5)
                 .maximum_packet_delay_absolute_fback(100.1)
                 .build()
@@ -1106,7 +1094,6 @@ mod all_test {
             let topo = __warning_get_topol(Some(1), 50, None);
             let err = base_builder(topo.clone())
                 .max_ms_latency(100.0)
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(0.5)
                 .maximum_packet_delay_absolute_fback(-0.1)
                 .build()
@@ -1120,7 +1107,6 @@ mod all_test {
 
             let err_nan = base_builder(topo.clone())
                 .max_ms_latency(100.0)
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(0.5)
                 .maximum_packet_delay_absolute_fback(f32::NAN)
                 .build()
@@ -1129,7 +1115,6 @@ mod all_test {
 
             let err_inf = base_builder(topo.clone())
                 .max_ms_latency(100.0)
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(0.5)
                 .maximum_packet_delay_absolute_fback(f32::INFINITY)
                 .build()
@@ -1145,7 +1130,6 @@ mod all_test {
             let topo = __warning_get_topol(Some(1), 50, None);
             let p = base_builder(topo.clone())
                 .max_ms_latency(100.0)
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(1.0)
                 .maximum_packet_delay_absolute_fback(100.0)
                 .build()
@@ -1161,7 +1145,6 @@ mod all_test {
 
             let p = base_builder(topo.clone())
                 .max_ms_latency(small_max)
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(0.8)
                 .maximum_packet_delay_absolute_fback(8.0)
                 .build()
@@ -1184,7 +1167,6 @@ mod all_test {
                 .min_ms_latency(10.0)
                 .start_ms_latency(50.0)
                 .max_num_attempts_resend_package(3)
-                //.packages_measurement_window_size_determining_latency(10)
                 .maximum_packet_delay_absolute_fback(80.0)
                 .maximum_length_udp_queue_packages(100)
                 .maximum_length_fback_queue_packages(20)
@@ -1249,9 +1231,8 @@ mod all_test {
                 .unwrap_err();
             assert_eq!(
                 err,
-                "latency_increase_coefficient \
-                 overhead_network_latency_relative_window_coefficient \
-                 maximum_packet_delay_fback_coefficient must be greater than zero"
+                "latency_increase_coefficient and maximum_packet_delay_fback_coefficient must \
+                 be less than or equal to 1.0"
             );
         }
 
@@ -1275,68 +1256,7 @@ mod all_test {
         }
 
         // ┌────────────────────────────────────────────────────────────────────────────┐
-        // │ overhead_network_latency_relative_window_coefficient – range [ε,1]        │
-        // └────────────────────────────────────────────────────────────────────────────┘
-        #[test]
-        fn overhead_coefficient_valid_range() {
-            let topo = __warning_get_topol(Some(2), 50, None);
-
-            // very small positive
-            let p = base_builder(topo.clone())
-                .latency_increase_coefficient(0.5)
-                .maximum_packet_delay_fback_coefficient(0.8)
-                .overhead_network_latency_relative_window_coefficient(0.00001)
-                .build()
-                .unwrap();
-            assert_eq!(
-                p.overhead_network_latency_relative_window_coefficient(),
-                0.00001
-            );
-
-            // max = 1.0
-            let p = base_builder(topo.clone())
-                .latency_increase_coefficient(0.5)
-                .maximum_packet_delay_fback_coefficient(0.8)
-                .overhead_network_latency_relative_window_coefficient(1.0)
-                .build()
-                .unwrap();
-            assert_eq!(
-                p.overhead_network_latency_relative_window_coefficient(),
-                1.0
-            );
-        }
-
-        #[test]
-        fn overhead_coefficient_rejects_negative() {
-            let topo = __warning_get_topol(Some(2), 50, None);
-            let err = base_builder(topo.clone())
-                .latency_increase_coefficient(0.5)
-                .maximum_packet_delay_fback_coefficient(0.8)
-                .overhead_network_latency_relative_window_coefficient(-0.1)
-                .build()
-                .unwrap_err();
-            assert_eq!(err, "all f32 variables must be greater than zero");
-        }
-
-        #[test]
-        fn overhead_coefficient_rejects_above_one() {
-            let topo = __warning_get_topol(Some(2), 50, None);
-            let err = base_builder(topo.clone())
-                .latency_increase_coefficient(0.5)
-                .maximum_packet_delay_fback_coefficient(0.8)
-                .overhead_network_latency_relative_window_coefficient(1.1)
-                .build()
-                .unwrap_err();
-            assert_eq!(
-                err,
-                "latency_increase_coefficient \
-                 overhead_network_latency_relative_window_coefficient \
-                 maximum_packet_delay_fback_coefficient must be greater than zero"
-            );
-        }
-
-        // ┌────────────────────────────────────────────────────────────────────────────┐
-        // │ combination tests – verify multiple coefficients together                 │
+        // │ combination test – verify both latency-related coefficients together      │
         // └────────────────────────────────────────────────────────────────────────────┘
         #[test]
         fn multiple_coefficients_work_together() {
@@ -1344,28 +1264,19 @@ mod all_test {
 
             let p = base_builder(topo.clone())
                 .latency_increase_coefficient(0.3)
-                .overhead_network_latency_relative_window_coefficient(0.7)
                 .maximum_packet_delay_fback_coefficient(0.8)
                 .build()
                 .unwrap();
             assert_eq!(p.latency_increase_coefficient(), 0.3);
-            assert_eq!(
-                p.overhead_network_latency_relative_window_coefficient(),
-                0.7
-            );
             assert_eq!(p.maximum_packet_delay_fback_coefficient(), 0.8);
 
             let p = base_builder(topo.clone())
                 .latency_increase_coefficient(1.0)
-                .overhead_network_latency_relative_window_coefficient(0.0000001)
-                .maximum_packet_delay_fback_coefficient(0.8)
+                .maximum_packet_delay_fback_coefficient(0.5)
                 .build()
                 .unwrap();
             assert_eq!(p.latency_increase_coefficient(), 1.0);
-            assert_eq!(
-                p.overhead_network_latency_relative_window_coefficient(),
-                0.0000001
-            );
+            assert_eq!(p.maximum_packet_delay_fback_coefficient(), 0.5);
         }
     }
 
@@ -1527,8 +1438,6 @@ mod all_test {
                 .start_ms_latency(50.0)
                 .latency_increase_coefficient(0.5)
                 .max_num_attempts_resend_package(3)
-                //.packages_measurement_window_size_determining_latency(10)
-                .overhead_network_latency_relative_window_coefficient(0.2)
                 .maximum_packet_delay_fback_coefficient(0.8)
                 .maximum_packet_delay_absolute_fback(80.0)
                 .maximum_length_udp_queue_packages(100)
@@ -1751,14 +1660,13 @@ mod all_test {
                 .instant_feedback_on_packet_loss(true)
                 .ttl_max_start_cost(ttl255_128_i1)
                 .max_len_file(Some(2048))
-                .intermediate_questionable_packages_queue(Some(120))
+                .intermediate_questionable_packages_queue(true)
                 .build()
                 .unwrap();
 
             assert!(param.instant_feedback_on_packet_loss());
             assert_eq!(param.ttl_max_start_cost(), Some(ttl255_128_i1));
             assert_eq!(param.max_len_file(), Some(2048));
-            assert_eq!(param.intermediate_questionable_packages_queue(), Some(120));
         }
 
         #[test]
@@ -1771,28 +1679,15 @@ mod all_test {
                 .ttl_max_start_cost(ttl255_128_i1)
                 .max_len_file(Some(2048));
 
-            let param = param_normal
+            let _param = param_normal
                 .clone()
-                .intermediate_questionable_packages_queue(Some(0))
+                .intermediate_questionable_packages_queue(false)
                 .build();
 
-            assert_eq!(
-                param.err().unwrap(),
-                "intermediate_questionable_packages_queue is Some(0), but Some(the value must be \
-                 greater than zero) "
-            );
-
-            let param = param_normal
+            let _param = param_normal
                 .clone()
-                .intermediate_questionable_packages_queue(Some(111110))
+                .intermediate_questionable_packages_queue(true)
                 .build();
-
-            assert_eq!(
-                param.err().unwrap(),
-                "Some(intermediate_questionable_packages_queue) > ctr_max_capacity_real, The \
-                 maximum value that the counter field in the packet topology can hold must be \
-                 GREATER than intermediate_questionable_packages_queue."
-            );
 
             let param = param_normal
                 .clone()
@@ -1833,17 +1728,10 @@ mod all_test {
                  max_num_attempts_resend_package must be less than the maximum possible capacity \
                  in pack_topology.counter_slice()."
             );
-            let param = param_normal
+            let _param = param_normal
                 .clone()
-                .intermediate_questionable_packages_queue(Some(10110000))
+                .intermediate_questionable_packages_queue(true)
                 .build();
-
-            assert_eq!(
-                param.err().unwrap(),
-                "Some(intermediate_questionable_packages_queue) > ctr_max_capacity_real, The \
-                 maximum value that the counter field in the packet topology can hold must be \
-                 GREATER than intermediate_questionable_packages_queue."
-            );
         }
 
         #[test]
@@ -2303,8 +2191,6 @@ pub fn base_builder_pub(topo: PackTopology) -> WsConnectParamBuilder {
         .start_ms_latency(50.0)
         .latency_increase_coefficient(0.5)
         .max_num_attempts_resend_package(3)
-        //.packages_measurement_window_size_determining_latency(10)
-        .overhead_network_latency_relative_window_coefficient(0.2)
         .maximum_packet_delay_fback_coefficient(0.8)
         .maximum_packet_delay_absolute_fback(80.0)
         .maximum_length_udp_queue_packages(100)

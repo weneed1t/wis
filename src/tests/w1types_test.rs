@@ -683,3 +683,122 @@ mod test_pack_sheme {
         assert_eq!(t3, 3);
     }
 }
+
+mod tests_intermediate_packets {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn new_rejects_zero_capacity() {
+        assert!(IntermediatePackets::<u8>::new(0).is_err());
+    }
+
+    #[test]
+    fn push_accepts_packets_up_to_capacity() {
+        let mut queue = IntermediatePackets::new(3).unwrap();
+
+        assert!(queue.is_empty());
+        assert_eq!(3, queue.capacity());
+        assert_eq!(3, queue.free_space());
+
+        assert!(queue.push(10u8).is_ok());
+        assert!(queue.push(20u8).is_ok());
+        assert!(queue.push(30u8).is_ok());
+
+        assert_eq!(3, queue.len());
+        assert_eq!(0, queue.free_space());
+        assert!(!queue.is_empty());
+
+        // The packet that does not fit is returned back to the caller.
+        assert_eq!(Err(40u8), queue.push(40u8));
+        assert_eq!(3, queue.len());
+        assert_eq!(0, queue.free_space());
+    }
+
+    #[test]
+    fn take_all_preserves_insertion_order_and_consumes_queue() {
+        let mut queue = IntermediatePackets::new(4).unwrap();
+        queue.push("first").unwrap();
+        queue.push("second").unwrap();
+        queue.push("third").unwrap();
+
+        assert_eq!(vec!["first", "second", "third"], queue.take_all());
+    }
+
+    #[test]
+    fn option_take_leaves_none_and_queue_cannot_be_refilled() {
+        let mut slot: Option<IntermediatePackets<u8>> = Some(IntermediatePackets::new(2).unwrap());
+        slot.as_mut().unwrap().push(7).unwrap();
+        slot.as_mut().unwrap().push(8).unwrap();
+
+        let queue = slot.take().unwrap();
+        assert!(slot.is_none());
+        assert_eq!(vec![7, 8], queue.take_all());
+
+        // `queue` was consumed by `take_all`, so it cannot be refilled,
+        // and `slot` stays `None`.
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn state_stays_consistent_after_overflow_attempts() {
+        let mut queue = IntermediatePackets::new(1).unwrap();
+        assert!(queue.push(1).is_ok());
+
+        for packet in 2..5 {
+            assert_eq!(Err(packet), queue.push(packet));
+        }
+
+        assert_eq!(1, queue.len());
+        assert_eq!(0, queue.free_space());
+        assert_eq!(vec![1], queue.take_all());
+    }
+}
+
+mod tests_replace_once {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn new_starts_not_replaced_and_exposes_the_initial_value() {
+        let holder = ReplaceOnce::new(10u8);
+
+        assert!(!holder.is_replaced());
+        assert_eq!(&10, holder.get());
+    }
+
+    #[test]
+    fn replace_succeeds_exactly_once() {
+        let mut holder = ReplaceOnce::new("old");
+
+        assert!(holder.replace("new").is_ok());
+        assert!(holder.is_replaced());
+        assert_eq!(&"new", holder.get());
+
+        // The second replacement is rejected and the current value is preserved.
+        assert_eq!(Err("newest"), holder.replace("newest"));
+        assert!(holder.is_replaced());
+        assert_eq!(&"new", holder.get());
+    }
+
+    #[test]
+    fn rejected_replacement_returns_the_new_value() {
+        let mut holder = ReplaceOnce::new(1u8);
+        holder.replace(2).unwrap();
+
+        let rejected = holder.replace(3);
+        assert_eq!(Err(3), rejected);
+        assert_eq!(&2, holder.get());
+    }
+
+    #[test]
+    fn get_allows_shared_access_only() {
+        let mut holder = ReplaceOnce::new(String::from("key"));
+        holder.replace(String::from("new_key")).unwrap();
+
+        // `get` returns `&T`, so the caller cannot mutate the stored value
+        // and bypass the one-time replacement.
+        let current: &String = holder.get();
+        assert_eq!("new_key", current);
+    }
+}

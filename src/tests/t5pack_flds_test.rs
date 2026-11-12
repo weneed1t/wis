@@ -609,7 +609,7 @@ mod test_get_all_pub_info_of_package {
             }
         }
         let crcer = DumpCrcser::new(&[0]).unwrap();
-        let mut encer = <DumpEnc as EncWis<DumpEndCrypt>>::new(&[0], None).unwrap();
+        let encer = <DumpEnc as EncWis<DumpEndCrypt>>::new(&[0], None).unwrap();
         let user_fieldser = DumpThrasher::new(&[0]).unwrap();
 
         let nanoser = DumpNonser::new(&[0]).unwrap();
@@ -664,7 +664,7 @@ mod test_get_all_pub_info_of_package {
                 Some(123),
                 Some((ttl_struct, false)),
                 &50000,
-                &mut encer,
+                &encer,
                 &mut fuck_mut,
             )
             .unwrap();

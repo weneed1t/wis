@@ -4,8 +4,8 @@ use crate::t3files_m::WSFileSplitter;
 use crate::t4param::WsConnectParam;
 use crate::t5pack_flds::MutCockSuck;
 use crate::w1types::{
-    Crcser, EncWis, EndCryptStuctor, HandMaker, Identified, MyRole, Noncer, PackScheme, Randomer,
-    Rcc, Thrasher, TrickyBMaker, WisErr,
+    Crcser, EncWis, EndCryptStuctor, HandMaker, Identified, IntermediatePackets, MyRole, Noncer,
+    PackScheme, Randomer, Rcc, ReplaceOnce, Thrasher, TrickyBMaker, WisErr,
 };
 use std::marker::PhantomData;
 //#[cfg(test)]
@@ -73,7 +73,6 @@ pub(crate) fn get_needy_pack_param(connect_param: &PackScheme) -> Result<NeedyPa
         },
     })
 }
-
 /// see method new
 #[derive(Clone, Debug)]
 pub struct WsConnection<
@@ -91,28 +90,66 @@ pub struct WsConnection<
     pub(crate) tricky_byter: Option<Ttricker>,
     pub(crate) file_splitter: WSFileSplitter,  //-
     pub(crate) udp_queue: WSUdpLike<Rc<[u8]>>, //-
+    /// Pre-allocated buffer for draining `udp_queue` without heap allocations.
+    ///
+    /// `WSUdpLike::get_queue` either allocates a new `Vec` (when passed `None`) or fills a
+    /// caller-provided one (when passed `Some(&mut vec)`). Always pass this buffer as
+    /// `Some(&mut self.prealoc_buf_udp_queue)`: the queue clears it before filling and
+    /// keeps its capacity, so repeated drains reuse the same allocation. Its capacity is
+    /// initialized to `udp_queue.capacity()`
+    /// (`connect_param.maximum_length_udp_queue_packages()`).
     pub(crate) prealoc_buf_udp_queue: Vec<(u64, Rc<[u8]>)>,
-    ///(u64, P, T)
-    pub(crate) wait_queue: WSWaitQueue<(usize, Rc<[u8]>), f32>,
-    ///`Option<usize>` is a pointer indicating where in the vector to take the data from.
-    pub(crate) prealoc_buf_wait_queue: (Option<usize>, Vec<(u64, f32, (usize, Rc<[u8]>))>), //prealoc_buff
+    /// Queue element tuple `(usize, Rc<[u8]>, bool)`:
+    /// - `usize` — how many times the packet has already been re-sent; if it exceeds the
+    ///   limit from `connect_param`, the protocol will be closed.
+    /// - `Rc<[u8]>` — the actual payload data.
+    /// - `bool` — which key to encrypt with: `false` = the old key,
+    ///   `true` = the new key.
+    ///  u64 = ctr of pack
+    /// the counter in each package
+    /// DOES NOT CHANGE! AND IT HAPPENS ONLY WHEN SENDING IN send_data
+    pub(crate) wait_queue: WSWaitQueue<(usize, u64, Rc<[u8]>, bool), f32>,
+    /// Pre-allocated buffer for scanning `wait_queue` without heap allocations.
+    ///
+    /// `WSWaitQueue::get_elements_to` either allocates a new `Vec` (when passed `None`)
+    /// or fills a caller-provided one (when passed `Some(&mut vec)`). Always pass this
+    /// buffer as `Some(&mut self.prealoc_buf_wait_queue)`: the queue clears it before
+    /// filling and keeps its capacity, so repeated scans reuse the same allocation. Its
+    /// capacity is initialized to `wait_queue.capacity()`
+    /// (`connect_param.maximum_length_queue_unconfirmed_packages()`), and its element
+    /// type matches the elements stored in `wait_queue`.
+    pub(crate) prealoc_buf_wait_queue: Vec<(u64, f32, (usize, Rc<[u8]>, bool))>,
     pub(crate) fback_queue: WSFbackQueue<f32>,
-    pub(crate) intermediate_questionable_packages_queue: Option<Box<[u8]>>,
+    /// Holds packets that cannot be decrypted yet because they were already encrypted
+    /// with the new key while this connection still uses the old (default) key.
+    ///
+    /// During a key handshake the sender may start sending payload encrypted with the
+    /// freshly generated key immediately after the last handshake packet, without waiting
+    /// for confirmation. The network may also reorder packets, so `5, 6, 7, 8, 9` can
+    /// arrive as `8, 7, 5, 6, 9`. With the queue set to `None`, packets `8` and `7` fail
+    /// decryption and are dropped; after packet `5` switches the key, `6` and `9` are
+    /// accepted and the peer has to re-send `7` and `8`.
+    ///
+    /// With the queue set to `Some`, packets that fail decryption before the key switch
+    /// are kept here instead of being dropped. As soon as the new key is installed, all
+    /// queued packets are taken out at once with [`IntermediatePackets::take_all`],
+    /// processed, and the field is reset to `None` (it stays `None` afterwards).
+    ///
+    /// The queue capacity is `connect_param.maximum_length_udp_queue_packages()`.
+    pub(crate) intermediate_questionable_packages_queue: Option<IntermediatePackets<Rc<[u8]>>>,
 
     pub(crate) non_alloc_buf: Box<[u8]>,
     pub(crate) ctrs: Countrs,
     pub(crate) network_unstability: f32,
     pub(crate) network_latency: f32,
-    pub(crate) handshake_is_end: bool,
-    pub(crate) measurement_window_latency: f32,
     pub(crate) my_role: MyRole,
     pub(crate) identified: Identified,
     pub(crate) was_killed: bool,
     pub(crate) fuck_mut_struct:
         RefCell<MutCockSuck<Tnoncer, Tcrcser, Tthrasher, FuserLogicBuf, EndCpt>>,
-    pub(crate) encrypt: RefCell<Tenc>,
+    pub(crate) encrypt: ReplaceOnce<Tenc>,
     pub(crate) random_gener: Option<Trander>, //+
-    pub(crate) enrypaaa: Thmaker,
+    pub(crate) handshake: Thmaker,
     pub(crate) _end_cpt: PhantomData<EndCpt>,
 }
 
@@ -262,32 +299,44 @@ impl_ws_connection! {
         let file_splitter = WSFileSplitter::new(connect_param.max_len_file())
             .map_err(WisErr::Critical)?;
 
-        let intermediate_questionable_packages_queue = connect_param
-            .intermediate_questionable_packages_queue()
-            .map(|vec_q| vec![0; vec_q].into_boxed_slice());
+        let intermediate_questionable_packages_queue =
+            if connect_param.intermediate_questionable_packages_queue() {
+                Some(
+                    IntermediatePackets::new(
+                        connect_param.maximum_length_udp_queue_packages(),
+                    )
+                    .map_err(WisErr::Critical)?,
+                )
+            } else {
+                None
+            };
+
+        let tenk: Tencrer = Tencrer::new(default_enc_key, None).map_err(WisErr::Critical)?;
         Ok(Self {
             tricky_byter,
 
             file_splitter,
             udp_queue: WSUdpLike::new(connect_param.maximum_length_udp_queue_packages())?,
-            prealoc_buf_udp_queue: vec![],
+            prealoc_buf_udp_queue: Vec::with_capacity(
+                connect_param.maximum_length_udp_queue_packages(),
+            ),
             wait_queue: WSWaitQueue::new(
                 connect_param.maximum_length_queue_unconfirmed_packages(),
             )?,
 
-            prealoc_buf_wait_queue: (None, vec![]),
+            prealoc_buf_wait_queue: Vec::with_capacity(
+                connect_param.maximum_length_queue_unconfirmed_packages(),
+            ),
             fback_queue,
             ctrs,
             network_unstability: 0.0,
-            network_latency: 0.0,
-            encrypt: RefCell::new(Tencrer::new(default_enc_key, None).map_err(WisErr::Critical)?),
+            network_latency: connect_param.start_ms_latency(),
+            encrypt: ReplaceOnce::new(tenk),
             connect_param: Rcc::new(connect_param.clone()),
-            enrypaaa: Thmaker::new(my_role, &seeds.handmaker).map_err(WisErr::Critical)?, /* in progress */
-            handshake_is_end: false,
+            handshake: Thmaker::new(my_role, &seeds.handmaker).map_err(WisErr::Critical)?, /* in progress */
             intermediate_questionable_packages_queue,
             random_gener,
             my_role,
-            measurement_window_latency: connect_param.start_ms_latency(),
             identified: *identified,
             non_alloc_buf: vec![0; connect_param.mtu()].into_boxed_slice(),
             was_killed: false,
@@ -310,7 +359,7 @@ impl_ws_connection! {
     ///Check whether the connection is active or has received a close signal;
     ///  if it is not active, no more data will be transmitted over this connection.
     pub fn handshake_is_end(&self) -> bool {
-        self.handshake_is_end
+        self.encrypt.is_replaced()
     }
     ///the person who initiated the connection or the person who responded to the
     /// connection
@@ -356,9 +405,5 @@ impl_ws_connection! {
     pub fn identified(&self) -> &Identified {
         &self.identified
     }
-    ///get the corresponding value
 
-    pub fn measurement_window_latency(&self) -> f32 {
-        self.measurement_window_latency
-    }
 }

@@ -1247,22 +1247,8 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
             })?
             .0;
 
-        //self.elems_in_me / 3 is the optimal value,
-        //as it is assumed that the queue will wait for packets, and the packets can be in
-        // three places: 1 place is in the network awaiting receipt
-        //2 packets are received by the recipient and await transmission
-        //3 the recipient sends confirmation packets to the network
-        //Therefore, in the vast majority of cases, the queue of unconfirmed packets will not
-        // exceed 1/3 of the total number of packets.
         let mut local_backup_vec = if pre_created_vec.is_none() {
-            let mut vec = Vec::new();
-            vec.try_reserve(self.elems_in_me.checked_div(3).unwrap_or(0))
-                .map_err(|e| {
-                    WisErr::critical(format!(
-                        "failed to reserve memory for get_elements_to result: {e}"
-                    ))
-                })?;
-            Some(vec)
+            Some(Vec::new())
         } else {
             None
         };
@@ -1275,6 +1261,16 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
             })?
         };
 
+        // Reserve once for the worst case (`elems_in_me` matching elements) instead of
+        // calling `try_reserve(1)` for every element inside the loop. When a
+        // pre-allocated buffer is supplied, this is a no-op as long as its capacity is
+        // at least `elems_in_me`.
+        reta_vec.try_reserve(self.elems_in_me).map_err(|e| {
+            WisErr::critical(format!(
+                "failed to reserve memory for get_elements_to result: {e}"
+            ))
+        })?;
+
         let mut temp_id = first;
 
         for x in 0..self.elems_in_me {
@@ -1282,11 +1278,6 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
                 WisErr::critical("critical condition, there is a gap in the queue")
             })?;
             if p_order_limit >= temp.p_order {
-                reta_vec.try_reserve(1).map_err(|e| {
-                    WisErr::critical(format!(
-                        "failed to reserve memory for get_elements_to element: {e}"
-                    ))
-                })?;
                 reta_vec.push((temp_id, temp.p_order.clone(), temp.data.clone()));
             }
             //The last element in the sequence does not have a reference to the next element,

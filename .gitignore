@@ -10,3 +10,8 @@ rustfmt.toml
 /.for_agents_medeps
 /.for_agents
 /.for_agents_me
+plan
+project_notes
+.plan
+.project_notes
+ford.txt

@@ -136,6 +136,7 @@ pub struct MutCockSuck<
     pub crc_gener: Option<Tcrc>,
     /// user_buf
     pub user_buf: Option<FuserLogicBuf>,
+    ///
     pub end_key: Option<Endcpt>,
 }
 
@@ -158,7 +159,7 @@ pub fn init_all_pack_to_send<
     tricky_byte: Option<u8>,
     ttl: Option<(Ttl, bool)>,
     mtu: &usize,
-    encrypt: &mut Tenc,
+    encrypt: &Tenc,
     fuck_mut: &mut MutCockSuck<Tnoncer, Tcrc, Trshr, FuserLogicBuf, Endcpt>,
 ) -> Result<(), WTypeErr>
 where

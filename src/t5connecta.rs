@@ -16,6 +16,129 @@ use crate::w1types::{
 use std::cell::RefCell;
 use std::rc::Rc;
 
+/// Error returned by the payload filler used by send paths.
+///
+/// The filler is called only for real packets, receives only useful payload bytes
+/// (never padding), must fill the whole gate, and must leave its source unchanged
+/// when it returns an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PayloadErr {
+    /// The selected source has no useful payload to provide.
+    NoData,
+    /// The requested gate is larger than the bytes available in the source.
+    GateTooLong {
+        /// Requested gate length.
+        requested: usize,
+        /// Available useful payload length.
+        available: usize,
+    },
+    /// The requested gate is smaller than the fixed-size source payload.
+    GateTooShort {
+        /// Requested gate length.
+        requested: usize,
+        /// Required source payload length.
+        available: usize,
+    },
+    /// File splitter failed while producing payload.
+    FileSplitter(String),
+    /// Fback queue failed while producing payload.
+    FbackQueue(String),
+    /// Retransmission queue failed while producing payload.
+    WaitQueue(String),
+    /// The payload source does not match the requested send kind.
+    WrongSourceKind {
+        /// Expected source name.
+        expected: &'static str,
+        /// Actual source name.
+        actual: &'static str,
+    },
+}
+
+impl std::fmt::Display for PayloadErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoData => write!(f, "no payload data available"),
+            Self::GateTooLong {
+                requested,
+                available,
+            } => write!(
+                f,
+                "payload gate too long: requested {requested}, available {available}"
+            ),
+            Self::GateTooShort {
+                requested,
+                available,
+            } => write!(
+                f,
+                "payload gate too short: requested {requested}, required {available}"
+            ),
+            Self::FileSplitter(message) => write!(f, "file splitter error: {message}"),
+            Self::FbackQueue(message) => write!(f, "fback queue error: {message}"),
+            Self::WaitQueue(message) => write!(f, "wait queue error: {message}"),
+            Self::WrongSourceKind { expected, actual } => {
+                write!(f, "wrong payload source: expected {expected}, got {actual}")
+            },
+        }
+    }
+}
+
+impl std::error::Error for PayloadErr {}
+
+impl From<PayloadErr> for WTypeErr {
+    fn from(value: PayloadErr) -> Self {
+        let message = format!("get_any_payload: {value}");
+        match value {
+            PayloadErr::GateTooLong { .. } | PayloadErr::GateTooShort { .. } => {
+                Self::LenSizeErr(message)
+            },
+            PayloadErr::WrongSourceKind { .. } => Self::CompileFieldsErr(message),
+            PayloadErr::NoData
+            | PayloadErr::FileSplitter(_)
+            | PayloadErr::FbackQueue(_)
+            | PayloadErr::WaitQueue(_) => Self::WorkTimeErr(message),
+        }
+    }
+}
+
+/// Which send path produced a packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendKind {
+    /// A normal data packet.
+    Data,
+    /// A feedback packet carrying acknowledged counters.
+    Fback,
+    /// A retransmission of a packet from the wait queue.
+    Resending,
+}
+
+/// Result of building one outbound packet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SendOutcome {
+    /// Number of valid bytes in the connection's non-allocating send buffer.
+    pub sent_len: usize,
+    /// Whether the packet carries no useful payload.
+    pub is_fake: bool,
+    /// Send path that produced the packet.
+    pub sent_kind: SendKind,
+    /// Absolute time of the next retransmission, when the packet is reliable.
+    pub next_resend_at: Option<f64>,
+}
+
+/// Result of processing one inbound packet.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RecvOutcome {
+    /// Fully reassembled user file, when this call completed one.
+    pub completed_file: Option<Rcc<Box<[u8]>>>,
+    /// Whether the handshake state advanced during this call.
+    pub handshake_progressed: bool,
+    /// Whether an fback payload was processed.
+    pub fback_processed: bool,
+    /// Whether fback processing detected a missing data packet.
+    pub missing_packet_detected: bool,
+    /// Whether the file splitter still has outgoing file data.
+    pub file_splitter_has_send_data: bool,
+}
+
 #[macro_export]
 macro_rules! impl_ws_connection {
     ( $( $item:item )* ) => {
@@ -81,7 +204,7 @@ fn init_all_pack_to_send_wrapper<
     tricky_byte: Option<u8>,
     ttl: Option<(Ttl, bool)>,
     mtu: &usize,
-    encrypt: &mut Tenc,
+    encrypt: &Tenc,
     fuck_mut: &mut MutCockSuck<Tnoncer, Tcrc, Trshr, FuserLogicBuf, EndCpt>,
     sp: &SendPlan,
 ) -> Result<(), WTypeErr> {
@@ -143,41 +266,77 @@ enum WhatSend {
     DataResending,
 }
 
+impl WhatSend {
+    /// Map the internal send selector to the public send kind.
+    fn send_kind(self) -> SendKind {
+        match self {
+            Self::Fback => SendKind::Fback,
+            Self::Data => SendKind::Data,
+            Self::DataResending => SendKind::Resending,
+        }
+    }
+}
+
+/// Build the outbound head byte from independent packet flags.
+pub(crate) fn build_head_byte(
+    is_fake: bool,
+    needs_trim: bool,
+    is_kill: bool,
+    is_last_before_close: bool,
+) -> HeadByteStruct {
+    let mut head_byte = HeadByteStruct::new();
+    head_byte.set_is_fake(is_fake);
+    head_byte.set_need_trim_is_pad(needs_trim);
+    head_byte.set_is_kill(is_kill);
+    head_byte.set_last_packet_before_close(is_last_before_close);
+    head_byte
+}
+
 impl_ws_connection! {
+    /// Build one data packet when the splitter has payload to send.
+    ///
+    /// Returns `Ok(None)` when there is nothing to send. The filler receives only
+    /// useful payload bytes; padding is added later by `send_any_pack`.
     pub fn send_data<F>(
         &mut self,
         _force_no_edit_pack_type: Option<bool>,
         _paste_api: F,
         _curent_time: f32,
-    ) -> Result<(), WTypeErr>
+    ) -> Result<Option<SendOutcome>, WTypeErr>
     where
-        F: FnMut(&mut [u8]) -> Result<(), String>,
+        F: FnMut(&mut [u8]) -> Result<(), PayloadErr>,
     {
-        Ok(())
+        Ok(None)
     }
 
+    /// Build one feedback packet from the fback queue.
+    ///
+    /// Returns `Ok(None)` when the queue is empty and no fake fback was requested.
     pub fn send_fback<F>(
         &mut self,
         _force_no_edit_pack_type: Option<bool>,
         _paste_api: F,
         _curent_time: f32,
-    ) -> Result<(), WTypeErr>
+    ) -> Result<Option<SendOutcome>, WTypeErr>
     where
-        F: FnMut(&mut [u8]) -> Result<(), String>,
+        F: FnMut(&mut [u8]) -> Result<(), PayloadErr>,
     {
-        Ok(())
+        Ok(None)
     }
 
+    /// Build one retransmission from the wait queue.
+    ///
+    /// Returns `Ok(None)` when no packet is ready for retransmission.
     pub fn send_resending<F>(
         &mut self,
         _force_no_edit_pack_type: Option<bool>,
         _paste_api: F,
         _curent_time: f32,
-    ) -> Result<(), WTypeErr>
+    ) -> Result<Option<SendOutcome>, WTypeErr>
     where
-        F: FnMut(&mut [u8]) -> Result<(), String>,
+        F: FnMut(&mut [u8]) -> Result<(), PayloadErr>,
     {
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -199,9 +358,9 @@ impl_ws_connection! {
         real_payload_len: usize,
         pack_ctr: u64,
         paste_api: F,
-    ) -> Result<(), WTypeErr>
+    ) -> Result<SendOutcome, WTypeErr>
     where
-        F: FnMut(&mut [u8]) -> Result<(), String>,
+        F: FnMut(&mut [u8]) -> Result<(), PayloadErr>,
     {
         let cp = self.connect_param();
 
@@ -239,9 +398,14 @@ impl_ws_connection! {
         debug_assert_ne!(sp.payload_len_final, usize::MAX);
         debug_assert_ne!(sp.owerhead, usize::MAX);
 
-        self.paste_and_send(&sp, topol, paste_api)?;
+        let sent_len = self.paste_and_send(&sp, topol, paste_api)?;
 
-        Ok(())
+        Ok(SendOutcome {
+            sent_len,
+            is_fake: sp.is_fake,
+            sent_kind: what_should_send.send_kind(),
+            next_resend_at: None,
+        })
     }
 
     fn paste_and_send<F>(
@@ -249,9 +413,9 @@ impl_ws_connection! {
         sp: &SendPlan,
         tp: &PackTopology,
         _paste_api: F,
-    ) -> Result<(), WTypeErr>
+    ) -> Result<usize, WTypeErr>
     where
-        F: FnMut(&mut [u8]) -> Result<(), String>,
+        F: FnMut(&mut [u8]) -> Result<(), PayloadErr>,
     {
         //
         let all_pack_len =
@@ -262,16 +426,12 @@ impl_ws_connection! {
                     sp.payload_len_final, sp.owerhead
                 )))?;
 
-        let mut_enc = self.encrypt.get_mut();
+        let enc = self.encrypt.get();
 
         let mut_fms = self.fuck_mut_struct.get_mut();
 
-        let mut hb = HeadByteStruct::new();
-
-        hb.set_need_trim_is_pad(false); // no realice
-
-        hb.set_need_trim_is_pad(sp.is_fake);
-        hb.set_is_kill(self.was_killed);
+        // Padding and final-close gating are wired in later send-path steps.
+        let hb = build_head_byte(sp.is_fake, false, self.was_killed, false);
 
         let buffer_operating_range =
             self.non_alloc_buf
@@ -294,12 +454,12 @@ impl_ws_connection! {
             sp.tb,
             sp.ttl,
             &sp.mtu,
-            mut_enc,
+            enc,
             mut_fms,
             sp,
         )?;
         //         debug_assert_eq!(self.non_alloc_buf.0, Some(all_pack_len));
-        Ok(())
+        Ok(all_pack_len)
     }
 
 
@@ -344,13 +504,22 @@ impl_ws_connection! {
         Ok(PackAddedStatus::FbackQueueIsfull)
     }
 
+    /// Request a local close. No new files are accepted after this call.
+    ///
+    /// The call is idempotent. An already queued file and reliable packets in the
+    /// retransmission queue may continue to drain according to the send rules.
+    pub fn kill(&mut self) -> Result<(), WTypeErr> {
+        self.was_killed = true;
+        Ok(())
+    }
+
     ///Create a new file to send; if a file already exists or the transfer is incomplete,
     /// an error will occur
     pub fn paste_file(&mut self, file: Rcc<Box<[u8]>>) -> Result<(), WTypeErr> {
         if self.was_killed {
             return Err(WTypeErr::WorkTimeErr("connect_is kill".to_string()));
         }
-        if !self.handshake_is_end {
+        if !self.handshake_is_end() {
             return Err(WTypeErr::WorkTimeErr(
                 "connection during the key installation process".to_string(),
             ));
@@ -365,7 +534,7 @@ impl_ws_connection! {
         if self.was_killed {
             return false;
         }
-        if !self.handshake_is_end {
+        if !self.handshake_is_end() {
             return false;
         }
         !self.file_splitter.i_have_some_send()
@@ -376,6 +545,7 @@ impl_ws_connection! {
         cp: &Rcc<WsConnectParam>,
         pack_ctr: u64,
         what_should_send: WhatSend,
+
     ) -> SendPlan {
         SendPlan {
             mtu: cp.mtu(),
@@ -393,6 +563,7 @@ impl_ws_connection! {
             payload_len_final: usize::MAX,
             owerhead: usize::MAX,
             is_fake: false,
+
         }
     }
 

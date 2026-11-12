@@ -93,7 +93,6 @@ pub struct WsConnectParam {
     start_ms_latency: f32,
     latency_increase_coefficient: f32,
     max_num_attempts_resend_package: usize,
-    overhead_network_latency_relative_window_coefficient: f32,
     maximum_packet_delay_fback_coefficient: f32,
     maximum_packet_delay_absolute_fback: f32,
     ttl: Option<Ttl>,
@@ -103,7 +102,7 @@ pub struct WsConnectParam {
     instant_feedback_on_packet_loss: bool,
     ctr_max_capacity_real: u64,
     max_len_file: Option<usize>,
-    intermediate_questionable_packages_queue: Option<usize>,
+    intermediate_questionable_packages_queue: bool,
     pub(super) need_use_random: RandConfig,
 }
 
@@ -115,7 +114,6 @@ impl WsConnectParam {
         scheme: PackScheme,
         mtu: usize,
         instant_feedback_on_packet_loss: bool,
-        //packages_measurement_window_size_determining_latency: usize,
         /*
         // Queue size relationships:
         // - maximum_length_fback_queue_packages < maximum_length_queue_unconfirmed_packages <= maximum_length_udp_queue_packages
@@ -131,7 +129,6 @@ impl WsConnectParam {
         min_ms_latency: f32,   //>0
         start_ms_latency: f32, //>0
         latency_increase_coefficient: f32,
-        overhead_network_latency_relative_window_coefficient: f32,
         maximum_packet_delay_fback_coefficient: f32,
         maximum_packet_delay_absolute_fback: f32,
         ttl: Option<Ttl>,
@@ -140,7 +137,7 @@ impl WsConnectParam {
         length_trimming_range: Option<usize>,
         //rands
         max_len_file: Option<usize>,
-        intermediate_questionable_packages_queue: Option<usize>,
+        intermediate_questionable_packages_queue: bool,
     ) -> Result<Self, String> {
         let needy_param = get_max_len_ctr_len_ttl_len_opt(scheme.clone())?;
 
@@ -159,7 +156,6 @@ impl WsConnectParam {
             || !start_ms_latency.is_normal()
             || !latency_increase_coefficient.is_normal()
             || !maximum_packet_delay_absolute_fback.is_normal()
-            || !overhead_network_latency_relative_window_coefficient.is_normal()
             || !maximum_packet_delay_fback_coefficient.is_normal()
         {
             return Err("all f32 variables must be is_normal()".to_string());
@@ -169,7 +165,6 @@ impl WsConnectParam {
             || (start_ms_latency <= 0.0)
             || (latency_increase_coefficient <= 0.0)
             || (maximum_packet_delay_absolute_fback < 0.0)
-            || (overhead_network_latency_relative_window_coefficient < 0.0)
             || (maximum_packet_delay_fback_coefficient <= 0.0)
         {
             return Err("all f32 variables must be greater than zero".to_string());
@@ -178,20 +173,17 @@ impl WsConnectParam {
         if (maximum_length_udp_queue_packages < 1)
             || (maximum_length_fback_queue_packages < 1)
             || (maximum_length_queue_unconfirmed_packages < 1)
-            //|| (packages_measurement_window_size_determining_latency < 1)
             || (max_num_attempts_resend_package < 1)
         {
             return Err("all usize variables must be greater than zero".to_string());
         }
 
-        if (latency_increase_coefficient > 1.0)
-            || (overhead_network_latency_relative_window_coefficient > 1.0)
-            || (maximum_packet_delay_fback_coefficient > 1.0)
-        {
-            return Err("latency_increase_coefficient \
-                        overhead_network_latency_relative_window_coefficient \
-                        maximum_packet_delay_fback_coefficient must be greater than zero"
-                .to_string());
+        if (latency_increase_coefficient > 1.0) || (maximum_packet_delay_fback_coefficient > 1.0) {
+            return Err(
+                "latency_increase_coefficient and maximum_packet_delay_fback_coefficient must be \
+                 less than or equal to 1.0"
+                    .to_string(),
+            );
         }
 
         //latency check
@@ -221,7 +213,7 @@ impl WsConnectParam {
             }
         }
 
-        let (ctr_max_capacity_real, ctr_max_capacity_real_usize) = {
+        let (ctr_max_capacity_real, _ctr_max_capacity_real_usize) = {
             let ctr_max_capacity =
                 w1utils::len_byte_maximal_capacity_check(needy_param.counter_slice_len);
             //See the description of the pub fn set_counter function in the pub mod t1fields file
@@ -353,24 +345,6 @@ impl WsConnectParam {
             return Err("max_len_file must be greater than zero".to_string());
         }
 
-        if let Some(xxx) = intermediate_questionable_packages_queue {
-            if xxx == 0 {
-                return Err(
-                    "intermediate_questionable_packages_queue is Some(0), but Some(the value must \
-                     be greater than zero) "
-                        .to_string(),
-                );
-            }
-
-            if ctr_max_capacity_real_usize < xxx {
-                return Err("Some(intermediate_questionable_packages_queue) > \
-                            ctr_max_capacity_real, The maximum value that the counter field in \
-                            the packet topology can hold must be GREATER than \
-                            intermediate_questionable_packages_queue."
-                    .to_string());
-            }
-        }
-
         fn none_or_some_f32_as_u32(num: Option<f32>) -> Result<Option<u32>, String> {
             num.map(float_to_u32_scaled).transpose()
         }
@@ -399,8 +373,6 @@ impl WsConnectParam {
             start_ms_latency,                //
             latency_increase_coefficient,    //
             max_num_attempts_resend_package, //
-            //packages_measurement_window_size_determining_latency, //
-            overhead_network_latency_relative_window_coefficient, //
             /**/
             maximum_packet_delay_fback_coefficient, //
             maximum_packet_delay_absolute_fback,
@@ -438,7 +410,7 @@ impl WsConnectParam {
         self.max_ms_latency
     }
     ///returns the corresponding value
-    pub fn intermediate_questionable_packages_queue(&self) -> Option<usize> {
+    pub fn intermediate_questionable_packages_queue(&self) -> bool {
         self.intermediate_questionable_packages_queue
     }
     ///  ctr_max_capacity_real shows how many unique values</br> the counter can hold
@@ -470,14 +442,6 @@ impl WsConnectParam {
     ///returns the corresponding value
     pub fn max_num_attempts_resend_package(&self) -> usize {
         self.max_num_attempts_resend_package
-    }
-    // ///returns the corresponding value
-    //pub fn packages_measurement_window_size_determining_latency(&self) -> usize {
-    //    self.packages_measurement_window_size_determining_latency
-    //}
-    ///returns the corresponding value
-    pub fn overhead_network_latency_relative_window_coefficient(&self) -> f32 {
-        self.overhead_network_latency_relative_window_coefficient
     }
     ///returns the corresponding value
     pub fn maximum_packet_delay_fback_coefficient(&self) -> f32 {
@@ -535,12 +499,10 @@ pub struct WsConnectParamBuilder {
     // Fields with explicit defaults (from the problem statement)
     mtu: usize,
     instant_feedback_on_packet_loss: bool,
-    // packages_measurement_window_size_determining_latency: usize,
     max_ms_latency: f32,
     min_ms_latency: f32,
     start_ms_latency: f32,
     latency_increase_coefficient: f32,
-    overhead_network_latency_relative_window_coefficient: f32,
     maximum_packet_delay_fback_coefficient: f32,
     maximum_packet_delay_absolute_fback: f32,
 
@@ -556,7 +518,7 @@ pub struct WsConnectParamBuilder {
 
     percent_fake_any_packets: Option<f32>,
     length_trimming_range: Option<usize>,
-    intermediate_questionable_packages_queue: Option<usize>,
+    intermediate_questionable_packages_queue: bool,
     max_len_file: Option<Option<usize>>, // default is Some(10*1024*1024)
 }
 
@@ -568,12 +530,10 @@ impl WsConnectParamBuilder {
             // Default values from the problem statement
             mtu: 1400,
             instant_feedback_on_packet_loss: false,
-            // packages_measurement_window_size_determining_latency: 10,
             max_ms_latency: 500.0,
             min_ms_latency: 2.0,
             start_ms_latency: 50.0,
             latency_increase_coefficient: 0.2,
-            overhead_network_latency_relative_window_coefficient: 0.2,
             maximum_packet_delay_fback_coefficient: 0.5,
             maximum_packet_delay_absolute_fback: 20.0,
             // Fields without defaults start as None
@@ -587,7 +547,7 @@ impl WsConnectParamBuilder {
             percent_fake_any_packets: None,
             length_trimming_range: None,
             max_len_file: Some(Some(10 * 1024 * 1024)), // default Some(...)
-            intermediate_questionable_packages_queue: None,
+            intermediate_questionable_packages_queue: false,
         }
     }
 
@@ -653,21 +613,6 @@ impl WsConnectParamBuilder {
     /// 1.0 >= latency_increase_coefficient >0
     pub fn latency_increase_coefficient(mut self, value: f32) -> Self {
         self.latency_increase_coefficient = value;
-        self
-    }
-    //
-    ///see description max_ms_latency ^^^ and
-    /// packages_measurement_window_size_determining_latency + Network latency is
-    /// determined dynamically during algorithm execution when a</br>  packet is sent
-    /// and the sender waits for confirmation within: average latency</br>
-    ///  of the last
-    /// (packages_measurement_window_size_determining_latency) network packets *
-    ///  overhead_network_latency_relative_window_coefficient  (1.0 >=
-    /// overhead_network_latency_relative_window_coefficient >= 0.0).</br>  This value
-    /// is necessary so that packets are not resent in case of minor network
-    /// instability.</br>
-    pub fn overhead_network_latency_relative_window_coefficient(mut self, value: f32) -> Self {
-        self.overhead_network_latency_relative_window_coefficient = value;
         self
     }
     ///maximum_packet_delay_fback_coefficient This is the coefficient needed to calculate
@@ -813,7 +758,7 @@ impl WsConnectParamBuilder {
     // Represents a queue for holding packets that cannot yet be decrypted due to key
     // rotation. This type enforces the invariant that if the queue exists, its internal
     // length must be greater than zero. The queue size is configured by the
-    // DoubtfulPacketsFounder during initialization.
+    // udp queque.
 
     /// Handles network instability scenarios where packets may be duplicated, reordered,
     /// or lost. Specifically manages the transition between two encryption keys
@@ -842,7 +787,7 @@ impl WsConnectParamBuilder {
     ///   * The queue is completely cleared to free memory.
     pub fn intermediate_questionable_packages_queue(
         mut self,
-        intermediate_questionable_packages_queue: Option<usize>,
+        intermediate_questionable_packages_queue: bool,
     ) -> Self {
         self.intermediate_questionable_packages_queue = intermediate_questionable_packages_queue;
         self
@@ -887,7 +832,6 @@ impl WsConnectParamBuilder {
             self.scheme,
             self.mtu,
             self.instant_feedback_on_packet_loss,
-            //self.packages_measurement_window_size_determining_latency,
             maximum_length_udp_queue_packages,
             maximum_length_fback_queue_packages,
             maximum_length_queue_unconfirmed_packages,
@@ -896,7 +840,6 @@ impl WsConnectParamBuilder {
             self.min_ms_latency,
             self.start_ms_latency,
             self.latency_increase_coefficient,
-            self.overhead_network_latency_relative_window_coefficient,
             self.maximum_packet_delay_fback_coefficient,
             self.maximum_packet_delay_absolute_fback,
             ttl,
@@ -919,8 +862,6 @@ pub fn base_builder_pub(topo: PackTopology) -> WsConnectParamBuilder {
         .start_ms_latency(50.0)
         .latency_increase_coefficient(0.5)
         .max_num_attempts_resend_package(3)
-        //.packages_measurement_window_size_determining_latency(10)
-        .overhead_network_latency_relative_window_coefficient(0.2)
         .maximum_packet_delay_fback_coefficient(0.8)
         .maximum_packet_delay_absolute_fback(80.0)
         .maximum_length_udp_queue_packages(100)

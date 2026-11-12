@@ -315,21 +315,66 @@ impl WSFileSplitter {
     ///  into any number of chunks of arbitrary length); the method concatenates
     ///  the files from a set of slices and returns them in Ok(files)
     ///
+    /// This method collects every completed file into a `Box<[Box<[u8]>]>`.
+    /// Use [`Self::slices_to_files_as_iter`] to process files incrementally
+    /// without keeping all of them in memory.
+    ///
     /// # Error contract
     ///
     /// Any `Err` means the stream position and the partially received file can no
     /// longer be trusted. A network caller must close the connection and drop the
     /// associated connection state instead of continuing with this splitter.
     pub fn slices_to_files(&mut self, slice: &[u8]) -> Result<Box<[Box<[u8]>]>, String> {
+        let mut files = Vec::new();
+
+        self.slices_to_files_as_iter(slice, |file| {
+            let mut boxed = Vec::new();
+            boxed.try_reserve_exact(file.len()).map_err(|e| {
+                format!(
+                    "failed to allocate completed file of {} bytes: {e}",
+                    file.len()
+                )
+            })?;
+            boxed.extend_from_slice(file);
+
+            files.try_reserve(1).map_err(|e| {
+                format!("failed to reserve memory for the completed file list: {e}")
+            })?;
+            files.push(boxed.into_boxed_slice());
+            Ok(())
+        })?;
+
+        Ok(files.into_boxed_slice())
+    }
+
+    /// Incremental variant of [`Self::slices_to_files`].
+    ///
+    /// Calls `on_file` for every completed file in stream order. The slice
+    /// passed to the callback is valid only for the duration of the callback;
+    /// it points into the completed file buffer and must not be stored.
+    ///
+    /// An error returned by `on_file` is propagated unchanged. The completed
+    /// file has already been removed from the splitter, so the caller must
+    /// consider the stream position untrusted and drop the splitter unless it
+    /// has an explicit resynchronization strategy.
+    ///
+    /// # Error contract
+    ///
+    /// Any `Err` means the stream position and the partially received file can no
+    /// longer be trusted. A network caller must close the connection and drop the
+    /// associated connection state instead of continuing with this splitter.
+    pub fn slices_to_files_as_iter<F>(&mut self, slice: &[u8], mut on_file: F) -> Result<(), String>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
         let mut slice = slice;
         let mut old_slice_len = slice.len();
 
-        let mut reta = vec![];
         loop {
             slice = if let Some(slic) = self.start_proc_file(slice)? {
                 slic
             } else {
-                return Ok(reta.into_boxed_slice());
+                return Ok(());
             };
             // Declared body size is known after the header is complete. The
             // actual Vec grows only as bytes arrive, so a malicious header
@@ -392,7 +437,7 @@ impl WSFileSplitter {
                     false
                 };
                 if head_is_non_full {
-                    return Ok(reta.into_boxed_slice());
+                    return Ok(());
                 }
                 //if there is no body (payload)
                 if recv_me.1.is_none() {
@@ -532,13 +577,9 @@ impl WSFileSplitter {
                      than 0",
                 )?;
 
-                reta.try_reserve(1).map_err(|e| {
-                    format!("failed to reserve memory for the completed file list: {e}")
-                })?;
-                reta.push(completed_file.into_boxed_slice());
-
                 self.recv_data = None;
                 self.recv_body_len = None;
+                on_file(&completed_file)?;
             }
 
             if slice.is_empty() {
@@ -555,7 +596,7 @@ impl WSFileSplitter {
             }
             old_slice_len = slice.len()
         }
-        Ok(reta.into_boxed_slice())
+        Ok(())
     }
     ///Returns the full length of the received file,
     /// returns ONLY the length of the payload
