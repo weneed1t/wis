@@ -72,6 +72,8 @@ pub mod w1utils; //utils //topology
 
 pub mod t5conn_new;
 pub mod t5connecta;
+pub(crate) mod t5packets;
+pub mod t5recv;
 
 #[cfg(test)]
 mod tests;

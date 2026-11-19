@@ -1,128 +1,20 @@
-use crate::t4param::WsConnectParam;
+//! Connection-level send orchestration and public send/receive contracts.
+//!
+//! Low-level payload adapters and packet construction live in `t5packets`.
+
+#[allow(unused_imports)]
+pub(crate) use crate::t5packets::build_head_byte;
+pub use crate::t5packets::{PayloadErr, SendKind, SendOutcome};
+pub(crate) use crate::t5packets::{PayloadSource, WhatSend, get_any_payload};
+
+use crate::t3files_m::WSFileSplitter;
 use crate::t5conn_new::*;
-use crate::t5pack_flds::MutCockSuck;
 use crate::w1types::{
-    Crcser, EncWis, EndCryptStuctor, HandMaker, Identified, Noncer, Randomer, Rcc, Thrasher,
+    AtomHandFile, Crcser, EncWis, EndCryptStuctor, HandMaker, Noncer, Randomer, Rcc, Thrasher,
     TrickyBMaker, WisErr,
 };
-
-use crate::t0pology::PackTopology;
-use crate::t5coon_d3_rand::get_pack_len_and_is_fake;
-use crate::t5pack_flds::init_all_pack_to_send;
-//#[cfg(test)]
-use crate::w1types::{
-    HeadByteStruct, PackAddedStatus, PackType, PackTypeGroup, Ttl, WSQueueState, WTypeErr,
-};
-use std::cell::RefCell;
+use crate::w1types::{PackAddedStatus, WSQueueState, WTypeErr};
 use std::rc::Rc;
-
-/// Error returned by the payload filler used by send paths.
-///
-/// The filler is called only for real packets, receives only useful payload bytes
-/// (never padding), must fill the whole gate, and must leave its source unchanged
-/// when it returns an error.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PayloadErr {
-    /// The selected source has no useful payload to provide.
-    NoData,
-    /// The requested gate is larger than the bytes available in the source.
-    GateTooLong {
-        /// Requested gate length.
-        requested: usize,
-        /// Available useful payload length.
-        available: usize,
-    },
-    /// The requested gate is smaller than the fixed-size source payload.
-    GateTooShort {
-        /// Requested gate length.
-        requested: usize,
-        /// Required source payload length.
-        available: usize,
-    },
-    /// File splitter failed while producing payload.
-    FileSplitter(String),
-    /// Fback queue failed while producing payload.
-    FbackQueue(String),
-    /// Retransmission queue failed while producing payload.
-    WaitQueue(String),
-    /// The payload source does not match the requested send kind.
-    WrongSourceKind {
-        /// Expected source name.
-        expected: &'static str,
-        /// Actual source name.
-        actual: &'static str,
-    },
-}
-
-impl std::fmt::Display for PayloadErr {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoData => write!(f, "no payload data available"),
-            Self::GateTooLong {
-                requested,
-                available,
-            } => write!(
-                f,
-                "payload gate too long: requested {requested}, available {available}"
-            ),
-            Self::GateTooShort {
-                requested,
-                available,
-            } => write!(
-                f,
-                "payload gate too short: requested {requested}, required {available}"
-            ),
-            Self::FileSplitter(message) => write!(f, "file splitter error: {message}"),
-            Self::FbackQueue(message) => write!(f, "fback queue error: {message}"),
-            Self::WaitQueue(message) => write!(f, "wait queue error: {message}"),
-            Self::WrongSourceKind { expected, actual } => {
-                write!(f, "wrong payload source: expected {expected}, got {actual}")
-            },
-        }
-    }
-}
-
-impl std::error::Error for PayloadErr {}
-
-impl From<PayloadErr> for WTypeErr {
-    fn from(value: PayloadErr) -> Self {
-        let message = format!("get_any_payload: {value}");
-        match value {
-            PayloadErr::GateTooLong { .. } | PayloadErr::GateTooShort { .. } => {
-                Self::LenSizeErr(message)
-            },
-            PayloadErr::WrongSourceKind { .. } => Self::CompileFieldsErr(message),
-            PayloadErr::NoData
-            | PayloadErr::FileSplitter(_)
-            | PayloadErr::FbackQueue(_)
-            | PayloadErr::WaitQueue(_) => Self::WorkTimeErr(message),
-        }
-    }
-}
-
-/// Which send path produced a packet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SendKind {
-    /// A normal data packet.
-    Data,
-    /// A feedback packet carrying acknowledged counters.
-    Fback,
-    /// A retransmission of a packet from the wait queue.
-    Resending,
-}
-
-/// Result of building one outbound packet.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SendOutcome {
-    /// Number of valid bytes in the connection's non-allocating send buffer.
-    pub sent_len: usize,
-    /// Whether the packet carries no useful payload.
-    pub is_fake: bool,
-    /// Send path that produced the packet.
-    pub sent_kind: SendKind,
-    /// Absolute time of the next retransmission, when the packet is reliable.
-    pub next_resend_at: Option<f64>,
-}
 
 /// Result of processing one inbound packet.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -163,322 +55,460 @@ macro_rules! impl_ws_connection {
     };
 }
 
-#[cfg(debug_assertions)]
-#[derive(Clone, Debug)]
-struct DebugPackSnapshot {
-    pack: Vec<u8>,
-    topology: PackTopology,
-    head_byte: HeadByteStruct,
-    ctr: u64,
-    pack_type: PackType,
-    all_id: Identified,
-    tricky_byte: Option<u8>,
-    ttl: Option<(Ttl, bool)>,
-    mtu: usize,
-    sp: SendPlan,
-}
-
-#[cfg(debug_assertions)]
-thread_local! {
-    ///DEBUG_PACK_HISTORY
-    pub static DEBUG_PACK_HISTORY: RefCell<Option<DebugPackSnapshot>> = const { RefCell::new(None) };
-}
-
-#[allow(clippy::too_many_arguments)]
-
-///only test!
-fn init_all_pack_to_send_wrapper<
-    Tenc: EncWis<EndCpt>,
-    Tnoncer: Noncer,
-    Tcrc: Crcser,
-    Trshr: Thrasher<FuserLogicBuf>,
-    FuserLogicBuf,
-    EndCpt: EndCryptStuctor + Clone,
->(
-    pack: &mut [u8],
-    topology: &PackTopology,
-    head_byte: HeadByteStruct,
-    ctr: &u64,
-    pack_type: PackType,
-    all_id: &Identified,
-    tricky_byte: Option<u8>,
-    ttl: Option<(Ttl, bool)>,
-    mtu: &usize,
-    encrypt: &Tenc,
-    fuck_mut: &mut MutCockSuck<Tnoncer, Tcrc, Trshr, FuserLogicBuf, EndCpt>,
-    sp: &SendPlan,
-) -> Result<(), WTypeErr> {
-    // This block will execute ONLY in a debug build (cargo run / cargo test)
-    if cfg!(debug_assertions) {
-        #[cfg(debug_assertions)]
-        DEBUG_PACK_HISTORY.with(|history| {
-            let snapshot = DebugPackSnapshot {
-                pack: pack.to_vec(), // Копируем срез байт в вектор
-                topology: topology.clone(),
-                head_byte,
-                ctr: *ctr,
-                pack_type,
-                all_id: *all_id,
-                tricky_byte,
-                ttl,
-                mtu: *mtu,
-                sp: *sp,
-            };
-            *history.borrow_mut() = Some(snapshot);
-        });
-    }
-
-    // Call the original heavy logic (works in both debug and release)
-    init_all_pack_to_send(
-        pack,
-        topology,
-        head_byte,
-        ctr,
-        pack_type,
-        all_id,
-        tricky_byte,
-        ttl,
-        mtu,
-        encrypt,
-        fuck_mut,
-    )
-}
-
-#[derive(Debug, PartialEq, Clone, Copy)]
-struct SendPlan {
-    mtu: usize,
-    ttl: Option<(Ttl, bool)>,
-    id: Identified,
-    tb: Option<u8>,
-    ptype: PackTypeGroup,
-    can_trim: bool,
-    what_should_send: WhatSend,
-    pack_ctr: u64,
-    payload_len_final: usize,
-    owerhead: usize,
-    is_fake: bool,
-}
-
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum WhatSend {
-    Fback,
-    Data,
-    DataResending,
-}
-
-impl WhatSend {
-    /// Map the internal send selector to the public send kind.
-    fn send_kind(self) -> SendKind {
-        match self {
-            Self::Fback => SendKind::Fback,
-            Self::Data => SendKind::Data,
-            Self::DataResending => SendKind::Resending,
-        }
-    }
-}
-
-/// Build the outbound head byte from independent packet flags.
-pub(crate) fn build_head_byte(
-    is_fake: bool,
-    needs_trim: bool,
-    is_kill: bool,
-    is_last_before_close: bool,
-) -> HeadByteStruct {
-    let mut head_byte = HeadByteStruct::new();
-    head_byte.set_is_fake(is_fake);
-    head_byte.set_need_trim_is_pad(needs_trim);
-    head_byte.set_is_kill(is_kill);
-    head_byte.set_last_packet_before_close(is_last_before_close);
-    head_byte
-}
-
 impl_ws_connection! {
-    /// Build one data packet when the splitter has payload to send.
+    /// Build one data packet when the file splitter has payload to send.
     ///
-    /// Returns `Ok(None)` when there is nothing to send. The filler receives only
-    /// useful payload bytes; padding is added later by `send_any_pack`.
+    /// Returns `Ok(None)` when there is nothing to send. A successful real or fake
+    /// packet is stored in `wait_queue` under its data counter and the counter
+    /// advances only after the packet has been built.
     pub fn send_data<F>(
         &mut self,
-        _force_no_edit_pack_type: Option<bool>,
+        force_no_edit_pack_type: Option<bool>,
         _paste_api: F,
-        _curent_time: f32,
+        curent_time: f32,
     ) -> Result<Option<SendOutcome>, WTypeErr>
     where
         F: FnMut(&mut [u8]) -> Result<(), PayloadErr>,
     {
-        Ok(None)
+        let Some(remaining) = self
+            .file_splitter
+            .remaining_len_of_send_file()
+            .map_err(WTypeErr::WorkTimeErr)?
+        else {
+            return Ok(None);
+        };
+        if remaining == 0 {
+            return Ok(None);
+        }
+
+        self.ensure_wait_queue_has_space()?;
+
+        let packet_ctr = self.ctrs.my_data;
+        let mut next_ctr = packet_ctr;
+        add_two(&mut next_ctr).map_err(WTypeErr::WorkTimeErr)?;
+
+        let (mut outcome, payload) =
+            self.build_file_data_packet(force_no_edit_pack_type, remaining, packet_ctr)?;
+
+        self.ctrs.my_data = next_ctr;
+        let p_order = curent_time + self.network_latency;
+        let packet = UnconfirmedPacket {
+            attempts: 0,
+            payload: Rc::from(payload.into_boxed_slice()),
+            is_fake: outcome.is_fake,
+        };
+        self.push_wait_packet(packet_ctr, p_order, packet)?;
+
+        self.advance_handshake_after_empty_file()?;
+
+        self.record_send();
+        outcome.next_resend_at = Some(f64::from(p_order));
+        Ok(Some(outcome))
+    }
+
+    /// Record one successful normal data send in the resend/send EMA.
+    fn record_send(&mut self) {
+        self.resend_share.next(0.0);
+        self.refresh_unstability();
+    }
+
+    /// Record one successful physical resend in the resend/send EMA.
+    ///
+    /// Wired by the transport callback in step 11_3.
+    #[allow(dead_code)]
+    fn record_resend(&mut self) {
+        self.resend_share.next(1.0);
+        self.refresh_unstability();
+    }
+
+    /// Recompute the public instability mirror from the EMA share.
+    ///
+    /// `share` is the estimated fraction of send attempts that were resends:
+    /// `0.0` means no resends, `0.3` means about 30% resends, and `1.0` means
+    /// every recorded attempt was a resend.
+    fn refresh_unstability(&mut self) {
+        let share = self.resend_share.get();
+        #[allow(clippy::as_conversions)]
+        {
+            self.network_unstability = share.clamp(0.0, 1.0) as f32;
+        }
+    }
+
+    /// Apply one multiplicative RTO backoff for a resend scan.
+    ///
+    /// The caller applies this once per scan, not once per packet. Wired by step 11_3.
+    #[allow(dead_code)]
+    fn backoff_latency_after_resend(&mut self) {
+        let param = self.connect_param();
+        let factor = 1.0 + param.latency_increase_coefficient();
+        let next = (self.network_latency * factor).clamp(
+            param.min_ms_latency(),
+            param.max_ms_latency(),
+        );
+        if next.is_finite() {
+            self.network_latency = next;
+        }
+    }
+
+    /// Test-only hook for one normal-send EMA event.
+    #[cfg(test)]
+    pub(crate) fn f_record_send_event(&mut self) {
+        self.record_send();
+    }
+
+    /// Test-only hook for one resend EMA event without RTO backoff.
+    #[cfg(test)]
+    pub(crate) fn f_record_resend_event(&mut self) {
+        self.record_resend();
+    }
+
+    /// Test-only hook for the resend EMA and one-scan backoff.
+    #[cfg(test)]
+    pub(crate) fn f_record_resend_scan(&mut self) {
+        self.record_resend();
+        self.backoff_latency_after_resend();
+    }
+
+    /// Test-only access to the current EMA share.
+    #[cfg(test)]
+    pub(crate) fn f_resend_share_share(&self) -> f64 {
+        self.resend_share.get()
+    }
+
+    /// Build one data packet from the file splitter and capture its useful payload.
+    ///
+    /// The splitter is moved out temporarily so the packet builder can borrow the
+    /// connection mutably while the payload callback reads file bytes.
+    fn build_file_data_packet(
+        &mut self,
+        force_no_edit_pack_type: Option<bool>,
+        real_payload_len: usize,
+        packet_ctr: u64,
+    ) -> Result<(SendOutcome, Vec<u8>), WTypeErr> {
+        let max_len = self.connect_param().max_len_file();
+        let placeholder = WSFileSplitter::new(max_len).map_err(WTypeErr::WorkTimeErr)?;
+        let mut splitter = std::mem::replace(&mut self.file_splitter, placeholder);
+        let mut captured = Vec::new();
+        let mut source = PayloadSource::File(&mut splitter);
+
+        let result = self.send_any_pack(
+            WhatSend::Data,
+            force_no_edit_pack_type,
+            None,
+            real_payload_len,
+            packet_ctr,
+            |gate| {
+                captured.clear();
+                get_any_payload(&mut source, gate)?;
+                captured.extend_from_slice(gate);
+                Ok(())
+            },
+        );
+
+        self.file_splitter = splitter;
+        result.map(|outcome| (outcome, captured))
+    }
+
+    /// Reject a data send when the retransmission queue has no free slot.
+    fn ensure_wait_queue_has_space(&self) -> Result<(), WTypeErr> {
+        let free = self
+            .wait_queue
+            .capacity()
+            .checked_sub(self.wait_queue.elems_in_me())
+            .ok_or_else(|| {
+                WTypeErr::WorkTimeErr("wait_queue capacity is smaller than its length".to_string())
+            })?;
+        if free == 0 {
+            return Err(WTypeErr::WorkTimeErr("wait_queue is full".to_string()));
+        }
+        Ok(())
+    }
+
+    /// Insert a data packet using the packet counter as the queue id.
+    fn push_wait_packet(
+        &mut self,
+        ctr: u64,
+        p_order: f32,
+        packet: UnconfirmedPacket,
+    ) -> Result<(), WTypeErr> {
+        self.wait_queue
+            .push(ctr, p_order, packet)
+            .map_err(|error| WTypeErr::WorkTimeErr(format!("wait_queue.push: {error:?}")))
+    }
+
+    /// Queue the initiator's first handshake file during construction.
+    ///
+    /// Passive connections do not send at construction; they wait for the
+    /// initiator's file before producing their own size file.
+    pub(crate) fn initialize_initiator_handshake_file(&mut self) -> Result<(), WTypeErr> {
+        if !self.my_role.is_initiator() {
+            return Ok(());
+        }
+
+        let step = self.handshake.next().ok_or_else(|| {
+            WTypeErr::WorkTimeErr(
+                "initiator handshake: next() returned None before InitiatorFileSize".to_string(),
+            )
+        })?;
+        if !step.is_initiator() {
+            return Err(WTypeErr::WorkTimeErr(
+                "initiator handshake: first step must be InitiatorFileSize, got another step"
+                    .to_string(),
+            ));
+        }
+        self.queue_handshake_file(&step)?;
+        Ok(())
+    }
+
+    /// Advance the handshake after the last outgoing file byte has been consumed.
+    ///
+    /// Returns `true` when the handshake produced a new file or installed the key.
+    /// Peer-owned size steps are left for the receive path and return `false`.
+    /// Validation order: finished handshake, non-empty outgoing file, next step.
+    pub(crate) fn advance_handshake_after_empty_file(&mut self) -> Result<bool, WTypeErr> {
+        if self.handshake_is_end() || self.file_splitter.i_have_some_send() {
+            return Ok(false);
+        }
+
+        match self.handshake.next() {
+            Some(AtomHandFile::EndOfHandMake(key)) => {
+                self.install_handshake_key(key)?;
+                Ok(true)
+            },
+            Some(step @ AtomHandFile::InitiatorFileSize(_)) if self.my_role.is_initiator() => {
+                self.queue_handshake_file(&step)
+            },
+            Some(step @ AtomHandFile::PassiveFileSize(_)) if self.my_role.is_passive() => {
+                self.queue_handshake_file(&step)
+            },
+            Some(AtomHandFile::InitiatorFileSize(_) | AtomHandFile::PassiveFileSize(_)) | None => {
+                Ok(false)
+            },
+        }
+    }
+
+    /// Ask the handshake for the next local file and put it into the splitter.
+    ///
+    /// The step must belong to this role and the splitter must be free; otherwise
+    /// the state is left unchanged and a deterministic error is returned.
+    pub(crate) fn queue_handshake_file(
+        &mut self,
+        step: &AtomHandFile<EndCpt>,
+    ) -> Result<bool, WTypeErr> {
+        let (step_name, local_must_send) = match step {
+            AtomHandFile::InitiatorFileSize(_) => {
+                ("InitiatorFileSize", self.my_role.is_initiator())
+            },
+            AtomHandFile::PassiveFileSize(_) => ("PassiveFileSize", self.my_role.is_passive()),
+            AtomHandFile::EndOfHandMake(_) => ("EndOfHandMake", false),
+        };
+        if !local_must_send {
+            return Err(WTypeErr::WorkTimeErr(format!(
+                "handshake role/step mismatch: {:?} cannot send {step_name}",
+                self.my_role
+            )));
+        }
+        if self.file_splitter.i_have_some_send() {
+            return Err(WTypeErr::WorkTimeErr(
+                "handshake file would overwrite a pending outgoing file".to_string(),
+            ));
+        }
+
+        let file = self
+            .handshake
+            .send()
+            .map_err(|error| WTypeErr::WorkTimeErr(format!("handshake.send: {error}")))?;
+        self.file_splitter
+            .write_new_rc_file(file)
+            .map_err(|error| WTypeErr::WorkTimeErr(format!("handshake file: {error}")))?;
+        Ok(true)
+    }
+
+    /// Install the handshake key and finalize both old-data boundaries.
+    fn install_handshake_key(&mut self, key: EndCpt) -> Result<(), WTypeErr> {
+        let new_key = Tencrer::new(&key.get_symmetric_key_byte_vec(), None)
+            .map_err(|error| WTypeErr::WorkTimeErr(format!("new key: {error}")))?;
+        let outgoing_old_data_until = self.ctrs.my_data.checked_sub(1);
+        let incoming_old_data_until = self
+            .incoming_data_seen
+            .then_some(self.ctrs.frend_data);
+        self.encrypt.install_new(
+            new_key,
+            outgoing_old_data_until,
+            incoming_old_data_until,
+        )?;
+
+        // Retry pre-switch packets with the newly active key. Every stored packet is
+        // re-authenticated; a failed retry is dropped without committing any state.
+        self.replay_intermediate_packets();
+        Ok(())
     }
 
     /// Build one feedback packet from the fback queue.
     ///
     /// Returns `Ok(None)` when the queue is empty and no fake fback was requested.
+    /// A real fback consumes the queue only after a successful packet build; a fake
+    /// fback never consumes it. Fback packets are best-effort and never enter
+    /// `wait_queue`.
     pub fn send_fback<F>(
         &mut self,
-        _force_no_edit_pack_type: Option<bool>,
+        force_no_edit_pack_type: Option<bool>,
         _paste_api: F,
-        _curent_time: f32,
+        curent_time: f32,
     ) -> Result<Option<SendOutcome>, WTypeErr>
     where
         F: FnMut(&mut [u8]) -> Result<(), PayloadErr>,
     {
-        Ok(None)
+        let explicit_fake = matches!(force_no_edit_pack_type, Some(false));
+        if self.fback_queue.is_empty() && !explicit_fake {
+            return Ok(None);
+        }
+
+        let packet_ctr = self.ctrs.my_fback;
+        let mut next_ctr = packet_ctr;
+        add_two(&mut next_ctr).map_err(WTypeErr::WorkTimeErr)?;
+
+        let serialized_len = if self.fback_queue.is_empty() {
+            0
+        } else {
+            self.fback_queue
+                .payload_len_in_bytes()
+                .map_err(|error| {
+                    WTypeErr::WorkTimeErr(format!(
+                        "fback_queue payload_len_in_bytes: {error:?}"
+                    ))
+                })?
+        };
+
+        let outcome = self.build_fback_packet(
+            force_no_edit_pack_type,
+            serialized_len,
+            packet_ctr,
+            curent_time,
+        )?;
+        self.ctrs.my_fback = next_ctr;
+        Ok(Some(outcome))
     }
 
-    /// Build one retransmission from the wait queue.
+    /// Build one fback packet and restore the queue if the build fails.
     ///
-    /// Returns `Ok(None)` when no packet is ready for retransmission.
+    /// The queue is moved out so the payload callback can borrow it while
+    /// `send_any_pack` borrows the connection mutably.
+    fn build_fback_packet(
+        &mut self,
+        force_no_edit_pack_type: Option<bool>,
+        serialized_len: usize,
+        packet_ctr: u64,
+        curent_time: f32,
+    ) -> Result<SendOutcome, WTypeErr> {
+        let placeholder = self.fback_queue.clone();
+        let mut queue = std::mem::replace(&mut self.fback_queue, placeholder);
+        let backup = queue.clone();
+
+        let result = self.send_any_pack(
+            WhatSend::Fback,
+            force_no_edit_pack_type,
+            Some(serialized_len),
+            serialized_len,
+            packet_ctr,
+            |gate| {
+                get_any_payload(
+                    &mut PayloadSource::Fback {
+                        queue: &mut queue,
+                        current_time: curent_time,
+                    },
+                    gate,
+                )
+            },
+        );
+
+        self.fback_queue = if result.is_ok() { queue } else { backup };
+        result
+    }
+
+    /// Retransmit every data packet whose retransmission time has expired.
+    ///
+    /// Packets keep their original counter and fake/real identity. A successful
+    /// resend removes and reinserts exactly one queue entry with an incremented
+    /// attempt count. The hint is the last successfully reinserted priority.
     pub fn send_resending<F>(
         &mut self,
         _force_no_edit_pack_type: Option<bool>,
         _paste_api: F,
-        _curent_time: f32,
+        curent_time: f32,
     ) -> Result<Option<SendOutcome>, WTypeErr>
     where
         F: FnMut(&mut [u8]) -> Result<(), PayloadErr>,
     {
-        Ok(None)
+        let mut due = std::mem::take(&mut self.prealoc_buf_wait_queue);
+        let result = self.resend_due_packets(&mut due, curent_time);
+        due.clear();
+        self.prealoc_buf_wait_queue = due;
+        result
     }
-}
 
-///general logic
-impl_ws_connection! {
-
-    ///get_pack to send<br>
-    ///send_api<br>
-    ///---&\[u8\] -> this is the data packet to be sent<br>
-    /// bool -> is fake or real
-    ///--- Result<f32> -> this is the time the packet was sent<br>
-    /// force_no_edit_pack_type: None -> pack_type is random
-    /// force_no_edit_pack_type: true -> force set pack_type is non edit
-    /// force_no_edit_pack_type: false -> force set pack_type is fake
-    fn send_any_pack<F>(
+    /// Scan the wait queue and rebuild each expired packet.
+    fn resend_due_packets(
         &mut self,
-        what_should_send: WhatSend,
-        force_no_edit_pack_type: Option<bool>,
-        real_payload_len: usize,
-        pack_ctr: u64,
-        paste_api: F,
-    ) -> Result<SendOutcome, WTypeErr>
-    where
-        F: FnMut(&mut [u8]) -> Result<(), PayloadErr>,
-    {
-        let cp = self.connect_param();
+        due: &mut Vec<(u64, f32, UnconfirmedPacket)>,
+        curent_time: f32,
+    ) -> Result<Option<SendOutcome>, WTypeErr> {
+        self.wait_queue
+            .get_elements_to(curent_time, Some(due))
+            .map_err(|error| {
+                WTypeErr::WorkTimeErr(format!("wait_queue.get_elements_to: {error:?}"))
+            })?;
+        if due.is_empty() {
+            return Ok(None);
+        }
 
-        //get common fields
-        //send plan
-        let mut sp = self.get_send_plan(&cp, pack_ctr, what_should_send);
+        let attempt_limit = self.connect_param().max_num_attempts_resend_package();
+        let mut last_reinserted: Option<SendOutcome> = None;
 
-        let topol = cp.sheme().get_topol(sp.tb.unwrap_or(0), sp.ptype);
+        for (ctr, _p_order, packet) in due.iter() {
+            if packet.attempts >= attempt_limit {
+                self.was_killed = true;
+                return Err(WTypeErr::WorkTimeErr(format!(
+                    "packet ctr {ctr} has {} attempts, max_num_attempts_resend_package is \
+                     {attempt_limit}",
+                    packet.attempts
+                )));
+            }
 
-        debug_assert_eq!(topol.is_none(), cp.sheme().is_one());
-        //debug_assert_eq!(self.non_alloc_buf.0, Some(0));
+            let payload_len = packet.payload.len();
+            let is_fake = packet.is_fake;
+            let mut outcome = self.send_any_pack(
+                WhatSend::DataResending,
+                Some(!is_fake),
+                Some(payload_len),
+                payload_len,
+                *ctr,
+                |gate| get_any_payload(&mut PayloadSource::Resend(packet.payload.as_ref()), gate),
+            )?;
 
-        let topol = topol
-            .ok_or(WTypeErr::WorkTimeErr(
-                "The value generated by `tricky_byter.get_tricky_byte` does not match any packet in the packet scheme.".to_string()))?;
-        sp.owerhead = topol.overhead_len();
+            let removed = self.wait_queue.remove(*ctr).map_err(|error| {
+                WTypeErr::WorkTimeErr(format!("wait_queue.remove({ctr}): {error:?}"))
+            })?;
+            let Some((mut stored, _old_p_order)) = removed else {
+                continue;
+            };
 
-        let (r_u32, r_usize) = if let Some(rnd) = self.random_gener.as_mut() {
-            (Some(rnd.gen_rand_u32()), Some(rnd.gen_rand_usize()))
-        } else {
-            (None, None)
-        };
+            stored.attempts = stored
+                .attempts
+                .checked_add(1)
+                .ok_or_else(|| WTypeErr::WorkTimeErr("resend attempts overflow".to_string()))?;
+            let p_order = curent_time + self.network_latency;
+            self.push_wait_packet(*ctr, p_order, stored)?;
+            outcome.next_resend_at = Some(f64::from(p_order));
+            last_reinserted = Some(outcome);
+        }
 
-        (sp.payload_len_final, sp.is_fake) = get_pack_len_and_is_fake(
-            &cp,
-            force_no_edit_pack_type,
-            sp.can_trim,
-            &real_payload_len,
-            &sp.owerhead,
-            r_u32,
-            r_usize,
-        )
-        .map_err(WTypeErr::WorkTimeErr)?;
-
-        debug_assert_ne!(sp.payload_len_final, usize::MAX);
-        debug_assert_ne!(sp.owerhead, usize::MAX);
-
-        let sent_len = self.paste_and_send(&sp, topol, paste_api)?;
-
-        Ok(SendOutcome {
-            sent_len,
-            is_fake: sp.is_fake,
-            sent_kind: what_should_send.send_kind(),
-            next_resend_at: None,
-        })
+        Ok(last_reinserted)
     }
-
-    fn paste_and_send<F>(
-        &mut self,
-        sp: &SendPlan,
-        tp: &PackTopology,
-        _paste_api: F,
-    ) -> Result<usize, WTypeErr>
-    where
-        F: FnMut(&mut [u8]) -> Result<(), PayloadErr>,
-    {
-        //
-        let all_pack_len =
-            sp.payload_len_final
-                .checked_add(sp.owerhead)
-                .ok_or(WTypeErr::LenSizeErr(format!(
-                    "payload_len_final + ovh owerwlow {} {} ",
-                    sp.payload_len_final, sp.owerhead
-                )))?;
-
-        let enc = self.encrypt.get();
-
-        let mut_fms = self.fuck_mut_struct.get_mut();
-
-        // Padding and final-close gating are wired in later send-path steps.
-        let hb = build_head_byte(sp.is_fake, false, self.was_killed, false);
-
-        let buffer_operating_range =
-            self.non_alloc_buf
-                .get_mut(..all_pack_len)
-                .ok_or(WTypeErr::LenSizeErr(format!(
-                    "self.non_alloc_buf.1[..0] all_pack_len err, {} mtu {}",
-                    all_pack_len, sp.mtu
-                )))?;
-
-
-        let _pt = sp.what_should_send;
-
-        init_all_pack_to_send_wrapper(
-            buffer_operating_range,
-            tp,
-            hb,
-            &sp.pack_ctr,
-            PackType::Fback,
-            &sp.id,
-            sp.tb,
-            sp.ttl,
-            &sp.mtu,
-            enc,
-            mut_fms,
-            sp,
-        )?;
-        //         debug_assert_eq!(self.non_alloc_buf.0, Some(all_pack_len));
-        Ok(all_pack_len)
-    }
-
-
 }
 
 //micro tools!
 impl_ws_connection! {
-    fn get_tb(&mut self) -> Option<u8> {
-        if let Some(x) = &self.tricky_byter {
-            let m_ub = self.fuck_mut_struct.get_mut().user_buf.as_mut();
-
-            Some(x.get_tricky_byte(PackType::Fback, &self.ctrs.my_fback, m_ub))
-        } else {
-            debug_assert!(self.tricky_byter.is_none());
-
-            None
-        }
-    }
-
     ///adds a packet to both the fback and udp queues simultaneously
     pub(crate) fn get_queque_process(
         &mut self,
@@ -539,32 +569,4 @@ impl_ws_connection! {
         }
         !self.file_splitter.i_have_some_send()
     }
-
-    fn get_send_plan(
-        &mut self,
-        cp: &Rcc<WsConnectParam>,
-        pack_ctr: u64,
-        what_should_send: WhatSend,
-
-    ) -> SendPlan {
-        SendPlan {
-            mtu: cp.mtu(),
-            // ttl start -> true
-            ttl: cp.ttl_max_start_cost().map(|x| (x, true)),
-            id: *self.identified(),
-            tb: self.get_tb(),
-            ptype: match &what_should_send {
-                WhatSend::Fback => PackTypeGroup::Fback,
-                _ => PackTypeGroup::Data,
-            },
-            can_trim: matches!(&what_should_send, WhatSend::Data),
-            what_should_send,
-            pack_ctr,
-            payload_len_final: usize::MAX,
-            owerhead: usize::MAX,
-            is_fake: false,
-
-        }
-    }
-
 }

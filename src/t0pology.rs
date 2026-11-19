@@ -415,7 +415,11 @@ impl PackTopology {
     pub fn tricky_byte(&self) -> Option<usize> {
         self.tricky_byte
     }
-    /// head_byte position
+    /// Position of the head byte.
+    // non-encrypted header that `crypt` passes as AEAD associated data. `crypt`
+    /// places it in the encrypted payload slice, so it is encrypted and covered by
+    /// the authentication tag. Callers must still treat it as untrusted until
+    /// `crypt(..., Cryptlag::Decrypt, ...)` returns successfully.
     pub fn head_byte_pos(&self) -> usize {
         self.encrypt_start_pos
     }
@@ -464,13 +468,6 @@ impl PackTopology {
     pub fn total_head_slice(&self) -> (usize, usize, usize) {
         (0, self.encrypt_start_pos, self.encrypt_start_pos)
     }
-
-    //pub fn is_tcp(&self) -> bool {
-    //    self.is_tcp_like
-    //}
-    //pub fn data_save(&self) -> bool {
-    //    self.data_save
-    //}
 }
 
 #[cfg(test)]

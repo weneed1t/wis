@@ -16,7 +16,13 @@ use crate::w1types::{
     Thrasher, Ttl, WTypeErr,
 };
 
-///check crc + get idc/ids/idr + get len + get TrickyByte
+/// Parse public packet metadata: head CRC, length, ids, TTL, and tricky byte.
+///
+/// This function does NOT authenticate the packet. Its return values and all public
+/// header fields are untrusted candidates until `t1fields::crypt(..., Cryptlag::Decrypt,
+/// ...)` succeeds. In particular, counters and KILL/LAST/FAKE flags must not affect
+/// connection state before that check. TTL is the intentional exception: it is outside
+/// the AEAD tag and may be decremented here as required by the protocol.
 pub fn get_all_pub_info_of_package<'a, Tcrc>(
     metal_id: u64,
     pack: &'a mut [u8],

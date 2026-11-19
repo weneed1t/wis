@@ -72,8 +72,7 @@ mod all_test {
                 .min_ms_latency(10.0)
                 .start_ms_latency(50.0)
                 .latency_increase_coefficient(0.5)
-                .maximum_packet_delay_fback_coefficient(0.8)
-                .maximum_packet_delay_absolute_fback(80.0)
+                .sleep_time_fback(80.0)
                 .build();
 
             assert!(
@@ -640,8 +639,7 @@ mod all_test {
                 .min_ms_latency(10.0)
                 .start_ms_latency(50.0)
                 .latency_increase_coefficient(0.5)
-                .maximum_packet_delay_fback_coefficient(0.8)
-                .maximum_packet_delay_absolute_fback(80.0)
+                .sleep_time_fback(80.0)
                 .max_len_file(None)
                 .instant_feedback_on_packet_loss(false)
         }
@@ -936,7 +934,7 @@ mod all_test {
 
         use super::*;
 
-        // compact builder for delay tests – only fback-related fields are varied.
+        // compact builder for delay tests – only the fback sleep time is varied.
         // all other fields set to minimal valid values.
         fn base_builder(topo: PackTopology) -> WsConnectParamBuilder {
             WsConnectParamBuilder::new(PackScheme::OnePack(topo))
@@ -953,204 +951,78 @@ mod all_test {
                 .instant_feedback_on_packet_loss(false)
         }
 
-        // ┌────────────────────────────────────────────────────────────────────────────┐
-        // │ maximum_packet_delay_fback_coefficient – range (0,1] plus NaN/inf checks  │
-        // └────────────────────────────────────────────────────────────────────────────┘
         #[test]
-        fn fback_coefficient_accepts_valid_range() {
+        fn sleep_time_fback_accepts_zero_mid_and_max() {
             let topo = __warning_get_topol(Some(1), 50, None);
 
-            // mid-range
-            let p = base_builder(topo.clone())
-                .maximum_packet_delay_fback_coefficient(0.5)
-                .maximum_packet_delay_absolute_fback(50.0)
-                .build()
-                .unwrap();
-            assert_eq!(p.maximum_packet_delay_fback_coefficient(), 0.5);
-            assert_eq!(p.ctr_max_capacity_real(), 126);
-            assert_eq!(p.min_ms_latency(), 10.0);
-
-            // minimum positive
-            let p = base_builder(topo.clone())
-                .maximum_packet_delay_fback_coefficient(0.0001)
-                .maximum_packet_delay_absolute_fback(0.0001)
-                .build()
-                .unwrap();
-            assert_eq!(p.maximum_packet_delay_fback_coefficient(), 0.0001);
-
-            // maximum = 1.0
-            let p = base_builder(topo.clone())
-                .maximum_packet_delay_fback_coefficient(1.0)
-                .maximum_packet_delay_absolute_fback(100.0)
-                .build()
-                .unwrap();
-            assert_eq!(p.maximum_packet_delay_fback_coefficient(), 1.0);
+            for value in [0.0, 50.0, 100.0] {
+                let p = base_builder(topo.clone())
+                    .sleep_time_fback(value)
+                    .build()
+                    .unwrap_or_else(|error| panic!("sleep_time_fback={value}: {error}"));
+                assert_eq!(p.sleep_time_fback(), value, "sleep_time_fback={value}");
+            }
         }
 
         #[test]
-        fn fback_coefficient_rejects_zero() {
+        fn sleep_time_fback_default_is_twenty() {
             let topo = __warning_get_topol(Some(1), 50, None);
-            let err = base_builder(topo.clone())
-                .maximum_packet_delay_fback_coefficient(0.0)
-                .maximum_packet_delay_absolute_fback(50.0)
+            let p = base_builder(topo).build().unwrap();
+            assert_eq!(p.sleep_time_fback(), 20.0);
+        }
+
+        #[test]
+        fn sleep_time_fback_rejects_negative() {
+            let topo = __warning_get_topol(Some(1), 50, None);
+            let error = base_builder(topo)
+                .sleep_time_fback(-0.1)
                 .build()
                 .unwrap_err();
-            assert_eq!(err, "all f32 variables must be is_normal()");
+            assert_eq!(error, "sleep_time_fback must be non-negative");
         }
 
         #[test]
-        fn fback_coefficient_rejects_negative() {
+        fn sleep_time_fback_rejects_nan_and_infinity() {
             let topo = __warning_get_topol(Some(1), 50, None);
-            let err = base_builder(topo.clone())
-                .maximum_packet_delay_fback_coefficient(-0.5)
-                .maximum_packet_delay_absolute_fback(50.0)
-                .build()
-                .unwrap_err();
-            assert_eq!(err, "all f32 variables must be greater than zero");
+
+            for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let error = base_builder(topo.clone())
+                    .sleep_time_fback(value)
+                    .build()
+                    .unwrap_err();
+                assert_eq!(
+                    error, "sleep_time_fback must be finite",
+                    "sleep_time_fback={value}"
+                );
+            }
         }
 
         #[test]
-        fn fback_coefficient_rejects_above_one() {
+        fn sleep_time_fback_rejects_above_max_latency() {
             let topo = __warning_get_topol(Some(1), 50, None);
-            let err = base_builder(topo.clone())
-                .maximum_packet_delay_fback_coefficient(1.1)
-                .maximum_packet_delay_absolute_fback(50.0)
+            let error = base_builder(topo)
+                .max_ms_latency(100.0)
+                .sleep_time_fback(100.1)
                 .build()
                 .unwrap_err();
             assert_eq!(
-                err,
-                "latency_increase_coefficient and maximum_packet_delay_fback_coefficient must \
-                 be less than or equal to 1.0"
+                error,
+                "sleep_time_fback must be no greater than max_ms_latency"
             );
         }
 
         #[test]
-        fn fback_coefficient_rejects_nan_and_inf() {
+        fn sleep_time_fback_works_with_different_max_latency() {
             let topo = __warning_get_topol(Some(1), 50, None);
-
-            let err_nan = base_builder(topo.clone())
-                .maximum_packet_delay_fback_coefficient(f32::NAN)
-                .maximum_packet_delay_absolute_fback(50.0)
-                .build()
-                .unwrap_err();
-            assert_eq!(err_nan, "all f32 variables must be is_normal()");
-
-            let err_inf = base_builder(topo.clone())
-                .maximum_packet_delay_fback_coefficient(f32::INFINITY)
-                .maximum_packet_delay_absolute_fback(50.0)
-                .build()
-                .unwrap_err();
-            assert_eq!(err_inf, "all f32 variables must be is_normal()");
-        }
-
-        // ┌────────────────────────────────────────────────────────────────────────────┐
-        // │ maximum_packet_delay_absolute_fback – range [0, max_ms_latency]           │
-        // └────────────────────────────────────────────────────────────────────────────┘
-        #[test]
-        fn absolute_fback_accepts_zero() {
-            let topo = __warning_get_topol(Some(1), 50, None);
-            // zero is allowed? test says it should be valid
-            let p = base_builder(topo.clone())
-                .maximum_packet_delay_fback_coefficient(0.5)
-                .maximum_packet_delay_absolute_fback(0.1)
+            let p = base_builder(topo)
+                .max_ms_latency(111.0)
+                .min_ms_latency(10.0)
+                .start_ms_latency(50.0)
+                .sleep_time_fback(8.0)
                 .build()
                 .unwrap();
-            assert_eq!(p.maximum_packet_delay_absolute_fback(), 0.1);
-        }
-
-        #[test]
-        fn absolute_fback_accepts_up_to_max_latency() {
-            let topo = __warning_get_topol(Some(1), 50, None);
-
-            // exactly max_latency
-            let p = base_builder(topo.clone())
-                .max_ms_latency(100.0)
-                .maximum_packet_delay_fback_coefficient(0.5)
-                .maximum_packet_delay_absolute_fback(100.0)
-                .build()
-                .unwrap();
-            assert_eq!(p.maximum_packet_delay_absolute_fback(), 100.0);
-        }
-
-        #[test]
-        fn absolute_fback_rejects_exceeding_max_latency() {
-            let topo = __warning_get_topol(Some(1), 50, None);
-            let err = base_builder(topo.clone())
-                .max_ms_latency(100.0)
-                .maximum_packet_delay_fback_coefficient(0.5)
-                .maximum_packet_delay_absolute_fback(100.1)
-                .build()
-                .unwrap_err();
-            assert_eq!(
-                err,
-                "The variable maximum_packet_delay_absolute_fback must be no greater than \
-                 max_ms_latency For more information, see the description of this variable at the \
-                 beginning of the file."
-            );
-        }
-
-        #[test]
-        fn absolute_fback_rejects_negative() {
-            let topo = __warning_get_topol(Some(1), 50, None);
-            let err = base_builder(topo.clone())
-                .max_ms_latency(100.0)
-                .maximum_packet_delay_fback_coefficient(0.5)
-                .maximum_packet_delay_absolute_fback(-0.1)
-                .build()
-                .unwrap_err();
-            assert_eq!(err, "all f32 variables must be greater than zero");
-        }
-
-        #[test]
-        fn absolute_fback_rejects_nan_and_inf() {
-            let topo = __warning_get_topol(Some(1), 50, None);
-
-            let err_nan = base_builder(topo.clone())
-                .max_ms_latency(100.0)
-                .maximum_packet_delay_fback_coefficient(0.5)
-                .maximum_packet_delay_absolute_fback(f32::NAN)
-                .build()
-                .unwrap_err();
-            assert_eq!(err_nan, "all f32 variables must be is_normal()");
-
-            let err_inf = base_builder(topo.clone())
-                .max_ms_latency(100.0)
-                .maximum_packet_delay_fback_coefficient(0.5)
-                .maximum_packet_delay_absolute_fback(f32::INFINITY)
-                .build()
-                .unwrap_err();
-            assert_eq!(err_inf, "all f32 variables must be is_normal()");
-        }
-
-        // ┌────────────────────────────────────────────────────────────────────────────┐
-        // │ combined scenarios – both parameters at boundaries                         │
-        // └────────────────────────────────────────────────────────────────────────────┘
-        #[test]
-        fn both_fback_parameters_at_maximum() {
-            let topo = __warning_get_topol(Some(1), 50, None);
-            let p = base_builder(topo.clone())
-                .max_ms_latency(100.0)
-                .maximum_packet_delay_fback_coefficient(1.0)
-                .maximum_packet_delay_absolute_fback(100.0)
-                .build()
-                .unwrap();
-            assert_eq!(p.maximum_packet_delay_fback_coefficient(), 1.0);
-            assert_eq!(p.maximum_packet_delay_absolute_fback(), 100.0);
-        }
-
-        #[test]
-        fn fback_works_with_different_max_latency() {
-            let topo = __warning_get_topol(Some(1), 50, None);
-            let small_max = 110.0;
-
-            let p = base_builder(topo.clone())
-                .max_ms_latency(small_max)
-                .maximum_packet_delay_fback_coefficient(0.8)
-                .maximum_packet_delay_absolute_fback(8.0)
-                .build()
-                .unwrap();
-            assert_eq!(p.max_ms_latency(), small_max);
-            assert_eq!(p.maximum_packet_delay_absolute_fback(), 8.0);
+            assert_eq!(p.max_ms_latency(), 111.0);
+            assert_eq!(p.sleep_time_fback(), 8.0);
         }
     }
 
@@ -1167,7 +1039,6 @@ mod all_test {
                 .min_ms_latency(10.0)
                 .start_ms_latency(50.0)
                 .max_num_attempts_resend_package(3)
-                .maximum_packet_delay_absolute_fback(80.0)
                 .maximum_length_udp_queue_packages(100)
                 .maximum_length_fback_queue_packages(20)
                 .maximum_length_queue_unconfirmed_packages(60)
@@ -1185,7 +1056,6 @@ mod all_test {
             // min positive
             let p = base_builder(topo.clone())
                 .latency_increase_coefficient(f32::MIN_POSITIVE)
-                .maximum_packet_delay_fback_coefficient(0.8)
                 .build()
                 .unwrap();
             assert_eq!(p.latency_increase_coefficient(), f32::MIN_POSITIVE);
@@ -1193,7 +1063,6 @@ mod all_test {
             // max = 1.0
             let p = base_builder(topo.clone())
                 .latency_increase_coefficient(1.0)
-                .maximum_packet_delay_fback_coefficient(0.8)
                 .build()
                 .unwrap();
             assert_eq!(p.latency_increase_coefficient(), 1.0);
@@ -1204,7 +1073,6 @@ mod all_test {
             let topo = __warning_get_topol(Some(2), 50, None);
             let err = base_builder(topo.clone())
                 .latency_increase_coefficient(0.0)
-                .maximum_packet_delay_fback_coefficient(0.8)
                 .build()
                 .unwrap_err();
             assert_eq!(err, "all f32 variables must be is_normal()");
@@ -1215,7 +1083,6 @@ mod all_test {
             let topo = __warning_get_topol(Some(2), 50, None);
             let err = base_builder(topo.clone())
                 .latency_increase_coefficient(-0.1)
-                .maximum_packet_delay_fback_coefficient(0.8)
                 .build()
                 .unwrap_err();
             assert_eq!(err, "all f32 variables must be greater than zero");
@@ -1226,13 +1093,11 @@ mod all_test {
             let topo = __warning_get_topol(Some(2), 50, None);
             let err = base_builder(topo.clone())
                 .latency_increase_coefficient(1.1)
-                .maximum_packet_delay_fback_coefficient(0.8)
                 .build()
                 .unwrap_err();
             assert_eq!(
                 err,
-                "latency_increase_coefficient and maximum_packet_delay_fback_coefficient must \
-                 be less than or equal to 1.0"
+                "latency_increase_coefficient must be less than or equal to 1.0"
             );
         }
 
@@ -1242,14 +1107,12 @@ mod all_test {
 
             let err_nan = base_builder(topo.clone())
                 .latency_increase_coefficient(f32::NAN)
-                .maximum_packet_delay_fback_coefficient(0.8)
                 .build()
                 .unwrap_err();
             assert_eq!(err_nan, "all f32 variables must be is_normal()");
 
             let err_inf = base_builder(topo.clone())
                 .latency_increase_coefficient(f32::INFINITY)
-                .maximum_packet_delay_fback_coefficient(0.8)
                 .build()
                 .unwrap_err();
             assert_eq!(err_inf, "all f32 variables must be is_normal()");
@@ -1264,19 +1127,15 @@ mod all_test {
 
             let p = base_builder(topo.clone())
                 .latency_increase_coefficient(0.3)
-                .maximum_packet_delay_fback_coefficient(0.8)
                 .build()
                 .unwrap();
             assert_eq!(p.latency_increase_coefficient(), 0.3);
-            assert_eq!(p.maximum_packet_delay_fback_coefficient(), 0.8);
 
             let p = base_builder(topo.clone())
                 .latency_increase_coefficient(1.0)
-                .maximum_packet_delay_fback_coefficient(0.5)
                 .build()
                 .unwrap();
             assert_eq!(p.latency_increase_coefficient(), 1.0);
-            assert_eq!(p.maximum_packet_delay_fback_coefficient(), 0.5);
         }
     }
 
@@ -1438,8 +1297,7 @@ mod all_test {
                 .start_ms_latency(50.0)
                 .latency_increase_coefficient(0.5)
                 .max_num_attempts_resend_package(3)
-                .maximum_packet_delay_fback_coefficient(0.8)
-                .maximum_packet_delay_absolute_fback(80.0)
+                .sleep_time_fback(80.0)
                 .maximum_length_udp_queue_packages(100)
                 .maximum_length_fback_queue_packages(20)
                 .maximum_length_queue_unconfirmed_packages(60)
@@ -2191,8 +2049,7 @@ pub fn base_builder_pub(topo: PackTopology) -> WsConnectParamBuilder {
         .start_ms_latency(50.0)
         .latency_increase_coefficient(0.5)
         .max_num_attempts_resend_package(3)
-        .maximum_packet_delay_fback_coefficient(0.8)
-        .maximum_packet_delay_absolute_fback(80.0)
+        .sleep_time_fback(80.0)
         .maximum_length_udp_queue_packages(100)
         .maximum_length_fback_queue_packages(20)
         .maximum_length_queue_unconfirmed_packages(60)

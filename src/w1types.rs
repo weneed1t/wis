@@ -420,8 +420,7 @@ impl HeadByteStruct {
 }
 
 ///error type
-#[derive(Debug, Clone)]
-
+#[derive(Debug, Clone, Eq)]
 pub enum WTypeErr {
     ///A problem with the length—either an array index out of bounds or a length mismatch
     LenSizeErr(String),
@@ -676,11 +675,20 @@ impl StatusDecrypt {
 //#############################################################3
 ///
 
+/// Packet encryption/authentication backend.
+///
+/// # Authentication contract
+///
+/// Implementations MUST authenticate `non_enc_head` as AEAD associated data together
+/// with `enc_payload`. The head byte is not in `non_enc_head`: `crypt_procress` places
+/// it at the start of `enc_payload`, so it is encrypted and covered by the tag. Only
+/// TTL and the header CRC are intentionally excluded from authentication.
 pub trait EncWis<T: EndCryptStuctor>: Sized {
     ///
     fn new(key: &[u8], handshake: Option<&T>) -> Result<Self, String>;
 
-    /// (HEAD non enc), (PAYLOAD enc), (TAG) (countr(nonce)), (NONCE)
+    /// (HEAD non enc, authenticated), (PAYLOAD enc, including head byte), (TAG)
+    /// (countr(nonce)), (NONCE)
     fn encrypt(
         &self,
         non_enc_head: &[u8],
@@ -689,7 +697,8 @@ pub trait EncWis<T: EndCryptStuctor>: Sized {
         nonce_countr: &u64,
         nonce: Option<&[u8]>,
     ) -> Result<(), String>;
-    /// (HEAD non enc), (PAYLOAD enc), (TAG) (countr(nonce)), (NONCE)
+    /// (HEAD non enc, authenticated), (PAYLOAD enc, including head byte), (TAG)
+    /// (countr(nonce)), (NONCE)
     fn decrypt(
         &self,
         non_enc_head: &[u8],
@@ -1097,5 +1106,182 @@ impl<T> ReplaceOnce<T> {
     /// Returns `true` after a successful [`ReplaceOnce::replace`].
     pub fn is_replaced(&self) -> bool {
         self.replaced
+    }
+}
+
+/// Error returned by [`SymmetricKeys`] state transitions and key selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SymmetricKeysErr {
+    /// A new key was already installed.
+    NewKeyAlreadyInstalled,
+    /// Old-key retirement was requested before a new key was installed.
+    NewKeyNotInstalled,
+    /// The stored key state violates its invariants.
+    InvalidState(&'static str),
+}
+
+impl std::fmt::Display for SymmetricKeysErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NewKeyAlreadyInstalled => write!(f, "new key is already installed"),
+            Self::NewKeyNotInstalled => write!(f, "new key is not installed"),
+            Self::InvalidState(reason) => write!(f, "invalid symmetric-keys state: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for SymmetricKeysErr {}
+
+impl From<SymmetricKeysErr> for WTypeErr {
+    fn from(value: SymmetricKeysErr) -> Self {
+        Self::WorkTimeErr(format!("symmetric keys: {value}"))
+    }
+}
+
+/// Holds the old/new encryption objects and their data-counter boundaries.
+///
+/// Data at or below a boundary uses the old key; data above it uses the new key.
+/// Outgoing and incoming boundaries are independent because data counters are per
+/// direction. Fback has no retransmission boundary and uses [`Self::active_key`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SymmetricKeys<Tenc> {
+    old: Tenc,
+    new: Option<Tenc>,
+    active_is_new: bool,
+    outgoing_old_data_until: Option<u64>,
+    incoming_old_data_until: Option<u64>,
+    old_retired: bool,
+}
+
+impl<Tenc> SymmetricKeys<Tenc> {
+    /// Creates a key holder that uses `old` until a new key is installed.
+    pub(crate) fn new(old: Tenc) -> Self {
+        Self {
+            old,
+            new: None,
+            active_is_new: false,
+            outgoing_old_data_until: None,
+            incoming_old_data_until: None,
+            old_retired: false,
+        }
+    }
+
+    /// Installs the new key atomically with both inclusive old-data boundaries.
+    ///
+    /// The outgoing boundary is the last locally sent old-key data counter; the
+    /// incoming boundary is the last peer data counter decrypted with the old key.
+    /// A second install returns an error without changing any field.
+    pub(crate) fn install_new(
+        &mut self,
+        new_key: Tenc,
+        outgoing_old_data_until: Option<u64>,
+        incoming_old_data_until: Option<u64>,
+    ) -> Result<(), SymmetricKeysErr> {
+        if self.new.is_some() {
+            return Err(SymmetricKeysErr::NewKeyAlreadyInstalled);
+        }
+        if self.active_is_new || self.old_retired {
+            return Err(SymmetricKeysErr::InvalidState(
+                "new key is absent but active_is_new or old_retired is set",
+            ));
+        }
+
+        self.new = Some(new_key);
+        self.active_is_new = true;
+        self.outgoing_old_data_until = outgoing_old_data_until;
+        self.incoming_old_data_until = incoming_old_data_until;
+        Ok(())
+    }
+
+    /// Selects the key for an outgoing data counter.
+    ///
+    /// Before install all data uses the old key. After install, a counter at or
+    /// below the outgoing boundary uses the old key; a larger counter uses the new
+    /// key. After retirement all data uses the new key.
+    pub(crate) fn outgoing_data_key(&self, ctr: u64) -> Result<&Tenc, SymmetricKeysErr> {
+        self.data_key_for(self.outgoing_old_data_until, ctr)
+    }
+
+    /// Selects the key for an incoming data counter.
+    ///
+    /// The rule is the same as [`Self::outgoing_data_key`], but uses the incoming
+    /// boundary because data counters are independent per direction.
+    pub(crate) fn incoming_data_key(&self, ctr: u64) -> Result<&Tenc, SymmetricKeysErr> {
+        self.data_key_for(self.incoming_old_data_until, ctr)
+    }
+
+    /// Returns the key for fback and other packets without a retransmission boundary.
+    ///
+    /// Before install the old key is active; after install the new key is active.
+    pub(crate) fn active_key(&self) -> Result<&Tenc, SymmetricKeysErr> {
+        match (&self.new, self.active_is_new) {
+            (Some(new_key), true) => Ok(new_key),
+            (Some(_), false) => Err(SymmetricKeysErr::InvalidState(
+                "new key is installed but active_is_new is false",
+            )),
+            (None, false) if !self.old_retired => Ok(&self.old),
+            _ => Err(SymmetricKeysErr::InvalidState("no active key")),
+        }
+    }
+
+    /// Returns `true` once a new key has been installed.
+    pub(crate) fn is_new_key_installed(&self) -> bool {
+        self.new.is_some()
+    }
+
+    /// Disables old-key selection and clears both data boundaries.
+    ///
+    /// Repeated calls are idempotent. The old key bytes remain stored but are no
+    /// longer returned by any selection method.
+    pub(crate) fn retire_old(&mut self) -> Result<(), SymmetricKeysErr> {
+        if self.new.is_none() {
+            return Err(SymmetricKeysErr::NewKeyNotInstalled);
+        }
+        if self.old_retired {
+            return Ok(());
+        }
+
+        self.old_retired = true;
+        self.outgoing_old_data_until = None;
+        self.incoming_old_data_until = None;
+        Ok(())
+    }
+
+    fn data_key_for(&self, boundary: Option<u64>, ctr: u64) -> Result<&Tenc, SymmetricKeysErr> {
+        if let Some(new_key) = &self.new {
+            let use_old = !self.old_retired && boundary.is_some_and(|last_old| ctr <= last_old);
+            return Ok(if use_old { &self.old } else { new_key });
+        }
+
+        if self.active_is_new || self.old_retired {
+            return Err(SymmetricKeysErr::InvalidState(
+                "new key is absent but active_is_new or old_retired is set",
+            ));
+        }
+        Ok(&self.old)
+    }
+
+    /// Returns the outgoing old-data boundary for tests.
+    #[cfg(test)]
+    pub(crate) fn outgoing_boundary(&self) -> Option<u64> {
+        self.outgoing_old_data_until
+    }
+
+    /// Returns the incoming old-data boundary for tests.
+    #[cfg(test)]
+    pub(crate) fn incoming_boundary(&self) -> Option<u64> {
+        self.incoming_old_data_until
+    }
+
+    /// Returns whether old-key retirement was requested, for tests.
+    #[cfg(test)]
+    pub(crate) fn old_is_retired(&self) -> bool {
+        self.old_retired
+    }
+
+    /// Returns whether the new key is the active key, for tests.
+    #[cfg(test)]
+    pub(crate) fn active_is_new_key(&self) -> bool {
+        self.active_is_new
     }
 }

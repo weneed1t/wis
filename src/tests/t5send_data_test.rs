@@ -1,0 +1,639 @@
+//! Tests for `send_data` counter bookkeeping, wait-queue entries, and the
+//! handshake tail.
+
+#![allow(clippy::indexing_slicing)]
+#![allow(clippy::unwrap_used)]
+#![allow(clippy::as_conversions)]
+#![allow(clippy::arithmetic_side_effects)]
+#![allow(clippy::integer_division)]
+#![allow(clippy::float_cmp)]
+#![allow(clippy::unreachable)]
+#![allow(clippy::todo)]
+
+use std::rc::Rc;
+
+use crate::t1dumb_srct::{DumpEnc, DumpEndCrypt};
+use crate::t3files_m::WSFileSplitter;
+use crate::t5conn_new::{UnconfirmedPacket, add_two};
+use crate::t5connecta::SendKind;
+use crate::tests::harness_test::{
+    TestConn, dummy_deferred_packet, test_connection, test_connection_with_fresh_handshake,
+};
+use crate::w1types::{
+    AtomHandFile, EncWis, HandMaker, IntermediatePackets, MyRole, PackTypeGroup, Rcc, WTypeErr,
+};
+
+const NOW: f32 = 10.0;
+
+#[derive(Clone, Copy, Debug)]
+enum FileState {
+    None,
+    OneByte,
+    ExactlyFree,
+    FreePlusOne,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WaitFree {
+    Capacity,
+    One,
+    Zero,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FakeMode {
+    Real,
+    Fake,
+    Random,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HandshakeState {
+    Finished,
+    SizeStep,
+    EndStep,
+    Exhausted,
+}
+
+fn new_conn() -> TestConn {
+    test_connection_with_fresh_handshake(MyRole::Initiator, 1001)
+}
+
+fn data_overhead(conn: &TestConn) -> usize {
+    conn.connect_param()
+        .sheme()
+        .get_topol(0, PackTypeGroup::Data)
+        .unwrap()
+        .overhead_len()
+}
+
+fn free_payload_zone(conn: &TestConn) -> usize {
+    conn.connect_param().mtu() - data_overhead(conn)
+}
+
+fn encoded_len(body_len: usize) -> usize {
+    body_len
+        .checked_add(crate::w1utils::len_u64_as_bytes(body_len as u64))
+        .unwrap()
+        .checked_add(1)
+        .unwrap()
+}
+
+fn body_for_encoded_len(target: usize) -> usize {
+    let mut body = target.saturating_sub(3);
+    while encoded_len(body) < target {
+        body += 1;
+    }
+    while encoded_len(body) > target && body > 0 {
+        body -= 1;
+    }
+    assert_eq!(encoded_len(body), target);
+    body
+}
+
+fn write_file(conn: &mut TestConn, body: &[u8]) {
+    conn.file_splitter
+        .write_new_rc_file(Rcc::new(body.to_vec().into_boxed_slice()))
+        .unwrap();
+}
+
+fn write_body(conn: &mut TestConn, body_len: usize) {
+    let body = vec![0x5A; body_len];
+    write_file(conn, &body);
+}
+
+fn write_state(conn: &mut TestConn, state: FileState) {
+    let free = free_payload_zone(conn);
+    match state {
+        FileState::None => {},
+        FileState::OneByte => write_body(conn, 1),
+        FileState::ExactlyFree => write_body(conn, body_for_encoded_len(free)),
+        FileState::FreePlusOne => write_body(conn, body_for_encoded_len(free + 1)),
+    }
+}
+
+fn install_test_key(conn: &mut TestConn) {
+    let key = DumpEnc::new(&[9, 9, 9, 9], None::<&DumpEndCrypt>).unwrap();
+    conn.encrypt.install_new(key, None, None).unwrap();
+}
+
+fn process_handshake_step(conn: &mut TestConn) {
+    let step = conn.handshake.next().expect("handshake step");
+    let (file_len, local_must_send) = match &step {
+        AtomHandFile::InitiatorFileSize(len) => (*len, conn.my_role.is_initiator()),
+        AtomHandFile::PassiveFileSize(len) => (*len, !conn.my_role.is_initiator()),
+        AtomHandFile::EndOfHandMake(_) => panic!("unexpected terminal handshake step"),
+    };
+
+    if local_must_send {
+        conn.handshake.send().unwrap();
+    } else {
+        conn.handshake
+            .recv(Rcc::new(vec![1u8; file_len].into_boxed_slice()))
+            .unwrap();
+    }
+}
+
+/// Drive the deterministic five-file handshake up to, but not including, the
+/// `EndOfHandMake` step. `next()` on that step would consume it.
+fn advance_to_before_end(conn: &mut TestConn) {
+    for _ in 0..5 {
+        process_handshake_step(conn);
+    }
+}
+
+fn exhaust_handshake(conn: &mut TestConn) {
+    advance_to_before_end(conn);
+    let end = conn.handshake.next().unwrap();
+    assert!(end.is_end());
+    assert!(conn.handshake.next().is_none());
+}
+
+fn prepare_handshake(conn: &mut TestConn, state: HandshakeState) {
+    match state {
+        HandshakeState::Finished => install_test_key(conn),
+        HandshakeState::SizeStep => {},
+        HandshakeState::EndStep => advance_to_before_end(conn),
+        HandshakeState::Exhausted => exhaust_handshake(conn),
+    }
+}
+
+fn scan_wait(conn: &mut TestConn) -> Vec<(u64, f32, UnconfirmedPacket)> {
+    let mut buf = Vec::with_capacity(conn.wait_queue.capacity());
+    conn.wait_queue
+        .get_elements_to(f32::MAX, Some(&mut buf))
+        .unwrap();
+    buf
+}
+
+fn empty_packet() -> UnconfirmedPacket {
+    UnconfirmedPacket {
+        attempts: 0,
+        payload: Rc::from(Vec::<u8>::new().into_boxed_slice()),
+        is_fake: false,
+    }
+}
+
+fn fill_wait(conn: &mut TestConn, count: usize) {
+    for index in 0..count {
+        conn.wait_queue
+            .push(1000 + index as u64, 0.0, empty_packet())
+            .unwrap();
+    }
+}
+
+fn read_file_bytes(body: &[u8], len: usize) -> Vec<u8> {
+    let mut splitter = WSFileSplitter::new(None).unwrap();
+    splitter
+        .write_new_rc_file(Rcc::new(body.to_vec().into_boxed_slice()))
+        .unwrap();
+    let mut out = vec![0u8; len];
+    splitter.file_to_slices(&mut out).unwrap();
+    out
+}
+
+fn expected_outcome(
+    sent_len: usize,
+    is_fake: bool,
+    next_resend_at: f32,
+) -> Option<crate::t5connecta::SendOutcome> {
+    Some(crate::t5connecta::SendOutcome {
+        sent_len,
+        is_fake,
+        sent_kind: SendKind::Data,
+        next_resend_at: Some(f64::from(next_resend_at)),
+    })
+}
+
+#[test]
+fn real_packet_consumes_file_and_stores_exact_payload() {
+    let mut conn = new_conn();
+    install_test_key(&mut conn);
+    let body = [1u8, 2, 3, 4, 5, 6, 7];
+    write_file(&mut conn, &body);
+
+    let outcome = conn
+        .send_data(Some(true), |_gate| Ok(()), NOW)
+        .unwrap()
+        .unwrap();
+    let entries = scan_wait(&mut conn);
+
+    assert_eq!(entries.len(), 1);
+    let (ctr, p_order, packet) = &entries[0];
+    assert_eq!(*ctr, 0);
+    assert_eq!(*p_order, NOW + conn.network_latency());
+    assert_eq!(packet.attempts, 0);
+    assert!(!packet.is_fake);
+    assert_eq!(
+        packet.payload.len(),
+        outcome.sent_len - data_overhead(&conn)
+    );
+    assert_eq!(
+        packet.payload.as_ref(),
+        read_file_bytes(&body, packet.payload.len()).as_slice()
+    );
+    assert_eq!(conn.my_ctr_data(), 2);
+    assert!(
+        conn.file_splitter
+            .remaining_len_of_send_file()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        outcome,
+        expected_outcome(outcome.sent_len, false, NOW + conn.network_latency()).unwrap()
+    );
+}
+
+#[test]
+fn fake_packet_does_not_consume_file_but_is_queued() {
+    let mut conn = new_conn();
+    write_body(&mut conn, 4);
+    let remaining_before = conn.file_splitter.remaining_len_of_send_file().unwrap();
+
+    let outcome = conn
+        .send_data(Some(false), |_gate| Ok(()), NOW)
+        .unwrap()
+        .unwrap();
+    let entries = scan_wait(&mut conn);
+
+    assert!(outcome.is_fake);
+    assert_eq!(conn.my_ctr_data(), 2);
+    assert_eq!(
+        conn.file_splitter.remaining_len_of_send_file().unwrap(),
+        remaining_before
+    );
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, 0);
+    assert!(entries[0].2.is_fake);
+    assert!(entries[0].2.payload.is_empty());
+}
+
+#[test]
+fn wait_queue_removal_by_counter_finds_the_packet() {
+    let mut conn = new_conn();
+    install_test_key(&mut conn);
+    write_body(&mut conn, 4);
+    conn.send_data(Some(true), |_gate| Ok(()), NOW)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(conn.wait_queue.max_elem_id_and_p().unwrap().0, 0);
+    let removed = conn.wait_queue.remove(0).unwrap().unwrap();
+    assert_eq!(removed.0.attempts, 0);
+    assert!(!removed.0.is_fake);
+    assert!(!removed.0.payload.is_empty());
+    assert!(conn.wait_queue.is_empty());
+}
+
+#[test]
+fn wait_queue_id_is_packet_counter_and_grows_by_two() {
+    let mut conn = new_conn();
+    let free = free_payload_zone(&conn);
+    write_body(&mut conn, free * 2 + 10);
+
+    conn.send_data(Some(true), |_gate| Ok(()), NOW)
+        .unwrap()
+        .unwrap();
+    conn.send_data(Some(true), |_gate| Ok(()), NOW)
+        .unwrap()
+        .unwrap();
+
+    let entries = scan_wait(&mut conn);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].0, 0);
+    assert_eq!(entries[1].0, 2);
+    assert_eq!(conn.wait_queue.max_elem_id_and_p().unwrap().0, 2);
+    assert_eq!(conn.my_ctr_data(), 4);
+}
+
+#[test]
+fn empty_file_returns_none_without_touching_state() {
+    let mut conn = new_conn();
+    let before = conn.my_ctr_data();
+
+    let result = conn.send_data(Some(false), |_gate| Ok(()), NOW).unwrap();
+
+    assert!(result.is_none());
+    assert_eq!(conn.my_ctr_data(), before);
+    assert!(conn.wait_queue.is_empty());
+    assert!(
+        conn.file_splitter
+            .remaining_len_of_send_file()
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn full_wait_queue_rejects_without_consuming_file() {
+    let mut conn = new_conn();
+    let capacity = conn.wait_queue.capacity();
+    fill_wait(&mut conn, capacity);
+    write_body(&mut conn, 3);
+    let remaining_before = conn.file_splitter.remaining_len_of_send_file().unwrap();
+    let ctr_before = conn.my_ctr_data();
+
+    let error = conn.send_data(Some(true), |_gate| Ok(()), NOW).unwrap_err();
+
+    assert_eq!(
+        error,
+        WTypeErr::WorkTimeErr("wait_queue is full".to_string())
+    );
+    assert_eq!(conn.my_ctr_data(), ctr_before);
+    assert_eq!(
+        conn.file_splitter.remaining_len_of_send_file().unwrap(),
+        remaining_before
+    );
+    assert_eq!(conn.wait_queue.elems_in_me(), capacity);
+}
+
+#[test]
+fn handshake_end_installs_key_boundaries_and_clears_queue() {
+    let mut conn = new_conn();
+    advance_to_before_end(&mut conn);
+    conn.ctrs.frend_data = 7;
+    conn.incoming_data_seen = true;
+    conn.intermediate_questionable_packages_queue = Some(IntermediatePackets::new(4).unwrap());
+    let deferred = dummy_deferred_packet(&conn, &[1, 2, 3]);
+    conn.intermediate_questionable_packages_queue
+        .as_mut()
+        .unwrap()
+        .push(deferred)
+        .unwrap();
+    write_body(&mut conn, 1);
+
+    conn.send_data(Some(true), |_gate| Ok(()), NOW)
+        .unwrap()
+        .unwrap();
+
+    assert!(conn.handshake_is_end());
+    assert_eq!(conn.encrypt.outgoing_boundary(), Some(1));
+    assert_eq!(conn.encrypt.incoming_boundary(), Some(7));
+    assert!(conn.intermediate_questionable_packages_queue.is_none());
+}
+
+#[test]
+fn handshake_boundary_matrix_without_incoming_data() {
+    for my_data in [0u64, 1, 2, 3] {
+        for incoming_seen in [false, true] {
+            for frend_data in [0u64, 5] {
+                let mut conn = new_conn();
+                advance_to_before_end(&mut conn);
+                conn.ctrs.my_data = my_data;
+                conn.ctrs.frend_data = frend_data;
+                conn.incoming_data_seen = incoming_seen;
+
+                assert!(
+                    conn.advance_handshake_after_empty_file().unwrap(),
+                    "my_data={my_data} incoming_seen={incoming_seen} frend_data={frend_data}"
+                );
+                assert_eq!(conn.encrypt.outgoing_boundary(), my_data.checked_sub(1));
+                assert_eq!(
+                    conn.encrypt.incoming_boundary(),
+                    incoming_seen.then_some(frend_data),
+                    "my_data={my_data} incoming_seen={incoming_seen} frend_data={frend_data}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn local_and_peer_handshake_size_steps() {
+    let mut initiator = new_conn();
+    assert!(initiator.advance_handshake_after_empty_file().unwrap());
+    assert!(initiator.file_splitter.i_have_some_send());
+
+    let mut passive = test_connection(MyRole::Passive, 1002);
+    assert!(!passive.advance_handshake_after_empty_file().unwrap());
+    assert!(!passive.file_splitter.i_have_some_send());
+    passive
+        .handshake
+        .recv(Rcc::new(vec![1u8; 2].into_boxed_slice()))
+        .unwrap();
+    assert!(passive.advance_handshake_after_empty_file().unwrap());
+    assert!(passive.file_splitter.i_have_some_send());
+}
+
+#[test]
+fn exhausted_handshake_returns_no_new_file() {
+    let mut conn = new_conn();
+    exhaust_handshake(&mut conn);
+
+    assert!(!conn.advance_handshake_after_empty_file().unwrap());
+    assert!(!conn.handshake_is_end());
+    assert!(!conn.file_splitter.i_have_some_send());
+}
+
+#[test]
+fn counter_overflow_does_not_insert_packet() {
+    let mut conn = new_conn();
+    write_body(&mut conn, 1);
+    conn.ctrs.my_data = u64::MAX - 1;
+    let remaining_before = conn.file_splitter.remaining_len_of_send_file().unwrap();
+
+    let mut tmp = conn.ctrs.my_data;
+    let expected = WTypeErr::WorkTimeErr(add_two(&mut tmp).unwrap_err());
+    let error = conn.send_data(Some(true), |_gate| Ok(()), NOW).unwrap_err();
+
+    assert_eq!(error, expected);
+    assert_eq!(conn.my_ctr_data(), u64::MAX - 1);
+    assert!(conn.wait_queue.is_empty());
+    assert_eq!(
+        conn.file_splitter.remaining_len_of_send_file().unwrap(),
+        remaining_before
+    );
+}
+
+#[test]
+fn counter_boundary_loop_keeps_even_parity() {
+    for ctr in [0u64, u64::MAX - 3, u64::MAX - 1] {
+        let mut conn = new_conn();
+        install_test_key(&mut conn);
+        write_body(&mut conn, 1);
+        conn.ctrs.my_data = ctr;
+        assert_eq!(ctr & 1, 0, "ctr={ctr}");
+
+        if ctr == u64::MAX - 1 {
+            let mut tmp = ctr;
+            let expected = WTypeErr::WorkTimeErr(add_two(&mut tmp).unwrap_err());
+            let error = conn.send_data(Some(true), |_gate| Ok(()), NOW).unwrap_err();
+            assert_eq!(error, expected, "ctr={ctr}");
+            assert!(conn.wait_queue.is_empty(), "ctr={ctr}");
+            continue;
+        }
+
+        conn.send_data(Some(true), |_gate| Ok(()), NOW)
+            .unwrap()
+            .unwrap();
+        assert_eq!(conn.my_ctr_data(), ctr + 2, "ctr={ctr}");
+        assert_eq!(conn.my_ctr_data() & 1, 0, "ctr={ctr}");
+        assert_eq!(
+            conn.wait_queue.max_elem_id_and_p().unwrap().0,
+            ctr,
+            "ctr={ctr}"
+        );
+    }
+}
+
+#[test]
+fn data_send_matrix_checks_results_errors_and_side_effects() {
+    for file_state in [
+        FileState::None,
+        FileState::OneByte,
+        FileState::ExactlyFree,
+        FileState::FreePlusOne,
+    ] {
+        for wait_free in [WaitFree::Capacity, WaitFree::One, WaitFree::Zero] {
+            for fake_mode in [FakeMode::Real, FakeMode::Fake, FakeMode::Random] {
+                for handshake_state in [
+                    HandshakeState::Finished,
+                    HandshakeState::SizeStep,
+                    HandshakeState::EndStep,
+                    HandshakeState::Exhausted,
+                ] {
+                    check_matrix_case(file_state, wait_free, fake_mode, handshake_state);
+                }
+            }
+        }
+    }
+}
+
+struct MatrixCaseState {
+    overhead: usize,
+    free: usize,
+    remaining: Option<usize>,
+    before_ctr: u64,
+    before_handshake: bool,
+    before_queue: usize,
+}
+
+fn prepare_matrix_case(
+    file_state: FileState,
+    wait_free: WaitFree,
+    handshake_state: HandshakeState,
+) -> (TestConn, MatrixCaseState) {
+    let mut conn = new_conn();
+    prepare_handshake(&mut conn, handshake_state);
+    let capacity = conn.wait_queue.capacity();
+    let before_queue = match wait_free {
+        WaitFree::Capacity => 0,
+        WaitFree::One => capacity - 1,
+        WaitFree::Zero => capacity,
+    };
+    fill_wait(&mut conn, before_queue);
+    write_state(&mut conn, file_state);
+
+    let state = MatrixCaseState {
+        overhead: data_overhead(&conn),
+        free: free_payload_zone(&conn),
+        remaining: conn.file_splitter.remaining_len_of_send_file().unwrap(),
+        before_ctr: conn.my_ctr_data(),
+        before_handshake: conn.handshake_is_end(),
+        before_queue,
+    };
+    (conn, state)
+}
+
+fn expected_side_effects(
+    actual: &Result<Option<crate::t5connecta::SendOutcome>, WTypeErr>,
+    state: &MatrixCaseState,
+    handshake_state: HandshakeState,
+) -> (u64, usize, bool, bool) {
+    let is_fake = matches!(actual, Ok(Some(outcome)) if outcome.is_fake);
+    let success = matches!(actual, Ok(Some(_)));
+    let consumed = if success && !is_fake {
+        state.remaining.unwrap_or(0).min(state.free)
+    } else {
+        0
+    };
+    let exhausted = success && !is_fake && consumed == state.remaining.unwrap_or(0);
+    let expected_ctr = if success {
+        state.before_ctr + 2
+    } else {
+        state.before_ctr
+    };
+    let expected_queue = if success {
+        state.before_queue + 1
+    } else {
+        state.before_queue
+    };
+    let expected_handshake = if exhausted && matches!(handshake_state, HandshakeState::EndStep) {
+        true
+    } else {
+        state.before_handshake
+    };
+    let expected_file = match (state.remaining, success) {
+        (None, _) => false,
+        (Some(_), false) => true,
+        (Some(_), true) if exhausted => matches!(handshake_state, HandshakeState::SizeStep),
+        (Some(_), true) => true,
+    };
+    (
+        expected_ctr,
+        expected_queue,
+        expected_handshake,
+        expected_file,
+    )
+}
+
+fn check_matrix_case(
+    file_state: FileState,
+    wait_free: WaitFree,
+    fake_mode: FakeMode,
+    handshake_state: HandshakeState,
+) {
+    let (mut conn, state) = prepare_matrix_case(file_state, wait_free, handshake_state);
+    let expected = expected_matrix(
+        state.remaining,
+        wait_free,
+        fake_mode,
+        handshake_state,
+        state.overhead,
+        state.free,
+        NOW + conn.network_latency(),
+    );
+    let actual = conn.send_data(
+        Some(!matches!(fake_mode, FakeMode::Fake)),
+        |_gate| Ok(()),
+        NOW,
+    );
+
+    let context = format!(
+        "file_state={file_state:?} wait_free={wait_free:?} fake_mode={fake_mode:?} \
+         handshake_state={handshake_state:?}"
+    );
+    assert_eq!(actual, expected, "{context}");
+
+    let (ctr, queue, handshake, file) = expected_side_effects(&actual, &state, handshake_state);
+    assert_eq!(conn.my_ctr_data(), ctr, "{context}");
+    assert_eq!(conn.wait_queue.elems_in_me(), queue, "{context}");
+    assert_eq!(conn.handshake_is_end(), handshake, "{context}");
+    assert_eq!(conn.file_splitter.i_have_some_send(), file, "{context}");
+}
+
+fn expected_matrix(
+    remaining: Option<usize>,
+    wait_free: WaitFree,
+    fake_mode: FakeMode,
+    _handshake_state: HandshakeState,
+    overhead: usize,
+    free: usize,
+    p_order: f32,
+) -> Result<Option<crate::t5connecta::SendOutcome>, WTypeErr> {
+    let Some(remaining) = remaining else {
+        return Ok(None);
+    };
+    if matches!(wait_free, WaitFree::Zero) {
+        return Err(WTypeErr::WorkTimeErr("wait_queue is full".to_string()));
+    }
+
+    let is_fake = matches!(fake_mode, FakeMode::Fake);
+    let sent_len = if is_fake {
+        overhead
+    } else {
+        overhead + remaining.min(free)
+    };
+    Ok(expected_outcome(sent_len, is_fake, p_order))
+}

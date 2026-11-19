@@ -810,12 +810,30 @@ pub fn get_headbyte(pack: &mut [u8], topology: &PackTopology) -> Result<HeadByte
 ///   transit and invalidate the tag
 /// - preserves original values in temporary buffers to restore them after encryption
 ///
+/// # Security boundary
+///
+/// `crypt_procress` splits the packet at `encrypt_start_pos` and `tag_len`:
+///
+/// - `[0 .. encrypt_start_pos)` is the non-encrypted header. It is passed to the AEAD
+///   backend as `non_enc_head` and MUST be authenticated as associated data by every
+///   `EncWis` implementation.
+/// - `[encrypt_start_pos .. len - tag_len)` is the encrypted payload. The head byte
+///   starts at `encrypt_start_pos`, so it is part of this encrypted slice, not part of
+///   the non-encrypted header. It is therefore encrypted and covered by the tag.
+/// - `[len - tag_len .. len)` is the authentication tag.
+///
+/// TTL and HeadCRC are the only deliberate exceptions: they are zeroed before the AEAD
+/// call and restored afterward, so their on-wire values are not authenticated. All
+/// other packet bytes, including every header field, the head byte, and the payload,
+/// are covered by the AEAD tag. A backend that ignores `non_enc_head` would leave the
+/// public header fields unauthenticated and break this security boundary.
+///
 /// supports two crypto interface modes via TypeGetMode for maximum library compatibility:
 ///
 /// TypeGetMode::Type1SplitMutSlices:
 /// - passes data as three mutable slices:
-/// 1. [u8] – unencrypted header (read-only)
-/// 2. &mut [u8] – payload to encrypt/decrypt
+/// 1. [u8] – non-encrypted header, authenticated as AEAD associated data (read-only)
+/// 2. &mut [u8] – payload to encrypt/decrypt, including the head byte
 /// 3. &mut [u8] – output location for authentication tag
 /// - also passes counter (u64) and optional nonce slice
 /// - suitable for libraries expecting separated data segments
@@ -864,9 +882,10 @@ where
         if_encrypt(topology, pack, nonce_gener, countr)?;
     }
 
-    //since TTL and HEADCRC can be changed during packet transmission, these two fields are
-    // filled with zeros because the whole packet falls into tag, and head data too, while
-    // TTL and HEADCRC do not affect data integrity and can be changed.
+    // TTL and HEADCRC are the only fields deliberately excluded from authentication:
+    // they may change in transit, so they are zeroed before the AEAD call and restored
+    // afterward. Every other byte, including the non-encrypted header, head byte, and
+    // payload, is covered by the tag. Do not add another pre-auth mutable field here.
     let mut ttl_vec_temp_mem = [0_u8; t0pology::MAXIMAL_TTL_LEN];
     let mut crc_vec_temp_mem = [0_u8; t0pology::MAXIMAL_CRC_LEN];
 
@@ -948,6 +967,9 @@ fn crypt_procress<Tencrer: EncWis<Tend>, Tend: EndCryptStuctor>(
         .ok_or(WTypeErr::WorkTimeErr(
             "enc_end is bigest that pack.len()".to_string(),
         ))?;
+    // `head` is the non-encrypted header and must be authenticated as AEAD associated
+    // data. `to_enc_only` starts at the head byte (`encrypt_start_pos`) and includes
+    // the payload, so the head byte is encrypted and covered by the tag.
     let (head, to_enc_only) =
         free_data
             .split_at_mut_checked(enc_start)

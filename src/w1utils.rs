@@ -524,6 +524,7 @@ pub const fn check_probability(scaled_prob: u32, random_val: u32) -> bool {
 
 /// exponential moving average (ema) state
 /// uses constant memory regardless of window size
+#[derive(Clone, Debug)]
 pub struct Ema {
     alpha: f64,
     current_avg: f64,

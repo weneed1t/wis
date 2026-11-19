@@ -1,15 +1,17 @@
 use crate::impl_ws_connection;
+use crate::t0pology::PackTopology;
 use crate::t1queues::{WSFbackQueue, WSUdpLike, WSWaitQueue};
 use crate::t3files_m::WSFileSplitter;
 use crate::t4param::WsConnectParam;
 use crate::t5pack_flds::MutCockSuck;
 use crate::w1types::{
     Crcser, EncWis, EndCryptStuctor, HandMaker, Identified, IntermediatePackets, MyRole, Noncer,
-    PackScheme, Randomer, Rcc, ReplaceOnce, Thrasher, TrickyBMaker, WisErr,
+    PackScheme, PackType, Randomer, Rcc, SymmetricKeys, Thrasher, TrickyBMaker, WisErr,
 };
-use std::marker::PhantomData;
-//#[cfg(test)]
+use crate::w1utils::Ema;
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::marker::PhantomData;
 use std::rc::Rc;
 
 ///no cm
@@ -24,6 +26,49 @@ pub(crate) struct Countrs {
     pub frend_data: u64,
     pub frend_fback: u64,
 }
+
+/// One data or fake-data packet awaiting acknowledgement.
+///
+/// The packet counter is stored as the `wait_queue` id, so this structure must
+/// not duplicate it. `payload` contains the exact useful bytes to retransmit.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct UnconfirmedPacket {
+    /// Number of completed retransmission attempts.
+    pub(crate) attempts: usize,
+    /// Useful payload bytes; empty for fake data.
+    pub(crate) payload: Rc<[u8]>,
+    /// Whether the packet was sent without useful payload.
+    pub(crate) is_fake: bool,
+}
+
+/// An unauthenticated packet retained until the handshake installs the new key.
+///
+/// The record stores only values that were already obtained by the public parser.
+/// None of them is trusted: every field is a candidate that is used solely to try
+/// authentication again after the key switch. The record must never update counters,
+/// close state, queues, or files by itself.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DeferredPacket {
+    /// Complete packet bytes exactly as received.
+    pub(crate) bytes: Rc<[u8]>,
+    /// Packet topology selected from the public tricky byte / scheme.
+    pub(crate) topology: PackTopology,
+    /// Publicly parsed identifiers, retained for the retry path.
+    pub(crate) identified: Identified,
+    /// Packet length accepted by public parsing.
+    pub(crate) len: usize,
+    /// TTL after the single public-parser decrement.
+    pub(crate) ttl: Option<u64>,
+    /// Public tricky byte.
+    pub(crate) tricky_byte: Option<u8>,
+    /// Read-only reconstructed packet counter candidate.
+    pub(crate) counter: u64,
+    /// Packet kind reconstructed from the compact counter.
+    pub(crate) pack_type: PackType,
+    /// Caller time that was used for the original receive attempt.
+    pub(crate) current_time: f32,
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub(crate) struct NeedyParam {
     pub(crate) idconn_slice_any: bool,
@@ -99,16 +144,11 @@ pub struct WsConnection<
     /// initialized to `udp_queue.capacity()`
     /// (`connect_param.maximum_length_udp_queue_packages()`).
     pub(crate) prealoc_buf_udp_queue: Vec<(u64, Rc<[u8]>)>,
-    /// Queue element tuple `(usize, Rc<[u8]>, bool)`:
-    /// - `usize` — how many times the packet has already been re-sent; if it exceeds the
-    ///   limit from `connect_param`, the protocol will be closed.
-    /// - `Rc<[u8]>` — the actual payload data.
-    /// - `bool` — which key to encrypt with: `false` = the old key,
-    ///   `true` = the new key.
-    ///  u64 = ctr of pack
-    /// the counter in each package
-    /// DOES NOT CHANGE! AND IT HAPPENS ONLY WHEN SENDING IN send_data
-    pub(crate) wait_queue: WSWaitQueue<(usize, u64, Rc<[u8]>, bool), f32>,
+    /// Queue of sent but unacknowledged data packets.
+    ///
+    /// The queue id is the packet counter. The element stores only retransmission
+    /// state; the old/new key is selected from the id by `SymmetricKeys`.
+    pub(crate) wait_queue: WSWaitQueue<UnconfirmedPacket, f32>,
     /// Pre-allocated buffer for scanning `wait_queue` without heap allocations.
     ///
     /// `WSWaitQueue::get_elements_to` either allocates a new `Vec` (when passed `None`)
@@ -118,10 +158,10 @@ pub struct WsConnection<
     /// capacity is initialized to `wait_queue.capacity()`
     /// (`connect_param.maximum_length_queue_unconfirmed_packages()`), and its element
     /// type matches the elements stored in `wait_queue`.
-    pub(crate) prealoc_buf_wait_queue: Vec<(u64, f32, (usize, Rc<[u8]>, bool))>,
+    pub(crate) prealoc_buf_wait_queue: Vec<(u64, f32, UnconfirmedPacket)>,
     pub(crate) fback_queue: WSFbackQueue<f32>,
-    /// Holds packets that cannot be decrypted yet because they were already encrypted
-    /// with the new key while this connection still uses the old (default) key.
+    /// Holds pre-authentication packets that failed decryption during an unfinished
+    /// handshake, so they can be retried after the new key is installed.
     ///
     /// During a key handshake the sender may start sending payload encrypted with the
     /// freshly generated key immediately after the last handshake packet, without waiting
@@ -130,24 +170,58 @@ pub struct WsConnection<
     /// decryption and are dropped; after packet `5` switches the key, `6` and `9` are
     /// accepted and the peer has to re-send `7` and `8`.
     ///
-    /// With the queue set to `Some`, packets that fail decryption before the key switch
-    /// are kept here instead of being dropped. As soon as the new key is installed, all
-    /// queued packets are taken out at once with [`IntermediatePackets::take_all`],
-    /// processed, and the field is reset to `None` (it stays `None` afterwards).
+    /// A packet is stored here only when all of these are true:
+    /// - public parsing accepted enough context to retain it;
+    /// - decryption/authentication failed;
+    /// - the handshake is not finished (`!handshake_is_end()`);
+    /// - this field is `Some` and has free capacity.
+    ///
+    /// In every other case the packet is dropped with a recoverable damaged-packet
+    /// warning. Storing a packet does not commit its counter or flags: it remains
+    /// untrusted and must be fully re-authenticated when it is retried. As soon as the
+    /// new key is installed, queued packets are taken out at once with
+    /// [`IntermediatePackets::take_all`], retried, and the field is reset to `None`
+    /// (it stays `None` afterwards).
     ///
     /// The queue capacity is `connect_param.maximum_length_udp_queue_packages()`.
-    pub(crate) intermediate_questionable_packages_queue: Option<IntermediatePackets<Rc<[u8]>>>,
+    pub(crate) intermediate_questionable_packages_queue:
+        Option<IntermediatePackets<DeferredPacket>>,
 
     pub(crate) non_alloc_buf: Box<[u8]>,
+    /// Fully reassembled user files waiting for the next `recv_data` outcome.
+    ///
+    /// Normally a file is returned by the same `recv_data` call that completed it.
+    /// A queued deferred packet can complete a file during key installation, where
+    /// there is no outcome to return yet; such files wait here.
+    pub(crate) completed_files: VecDeque<Rcc<Box<[u8]>>>,
     pub(crate) ctrs: Countrs,
+    /// Whether at least one incoming data packet has been accepted.
+    ///
+    /// It distinguishes “no incoming data yet” from the valid first data counter
+    /// (`DATA_START_CTR = 0`) when the old-key boundary is installed.
+    pub(crate) incoming_data_seen: bool,
     pub(crate) network_unstability: f32,
     pub(crate) network_latency: f32,
+    /// EMA of resend/send events: `0.0` for a normal send, `1.0` for a resend.
+    pub(crate) resend_share: Ema,
+    /// Smoothed round-trip time used to adapt `network_latency`.
+    pub(crate) srtt: f32,
+    /// Smoothed RTT variance used as an RTO margin.
+    pub(crate) jitter: f32,
     pub(crate) my_role: MyRole,
     pub(crate) identified: Identified,
     pub(crate) was_killed: bool,
+    /// Whether an authenticated data/fake-data packet carried a peer close request.
+    pub(crate) peer_kill_received: bool,
+    /// Authenticated data counter of the peer close request, if one was received.
+    pub(crate) close_request_counter: Option<u64>,
+    /// Whether an authenticated fback acknowledged our close request.
+    pub(crate) close_request_acknowledged: bool,
+    /// Whether the peer sent the authenticated final close packet.
+    pub(crate) final_close_received: bool,
     pub(crate) fuck_mut_struct:
         RefCell<MutCockSuck<Tnoncer, Tcrcser, Tthrasher, FuserLogicBuf, EndCpt>>,
-    pub(crate) encrypt: ReplaceOnce<Tenc>,
+    pub(crate) encrypt: SymmetricKeys<Tenc>,
     pub(crate) random_gener: Option<Trander>, //+
     pub(crate) handshake: Thmaker,
     pub(crate) _end_cpt: PhantomData<EndCpt>,
@@ -312,7 +386,8 @@ impl_ws_connection! {
             };
 
         let tenk: Tencrer = Tencrer::new(default_enc_key, None).map_err(WisErr::Critical)?;
-        Ok(Self {
+        let resend_share = Ema::new(fback_queue.capacity());
+        let mut connection = Self {
             tricky_byter,
 
             file_splitter,
@@ -328,10 +403,15 @@ impl_ws_connection! {
                 connect_param.maximum_length_queue_unconfirmed_packages(),
             ),
             fback_queue,
+            completed_files: VecDeque::new(),
             ctrs,
+            incoming_data_seen: false,
             network_unstability: 0.0,
             network_latency: connect_param.start_ms_latency(),
-            encrypt: ReplaceOnce::new(tenk),
+            resend_share,
+            srtt: connect_param.start_ms_latency(),
+            jitter: 0.0,
+            encrypt: SymmetricKeys::new(tenk),
             connect_param: Rcc::new(connect_param.clone()),
             handshake: Thmaker::new(my_role, &seeds.handmaker).map_err(WisErr::Critical)?, /* in progress */
             intermediate_questionable_packages_queue,
@@ -340,9 +420,19 @@ impl_ws_connection! {
             identified: *identified,
             non_alloc_buf: vec![0; connect_param.mtu()].into_boxed_slice(),
             was_killed: false,
+            peer_kill_received: false,
+            close_request_counter: None,
+            close_request_acknowledged: false,
+            final_close_received: false,
             fuck_mut_struct: RefCell::new(fuck_mut_struct),
             _end_cpt: PhantomData,
-        })
+        };
+
+        connection
+            .initialize_initiator_handshake_file()
+            .map_err(|error| WisErr::Critical(error.err_to_str()))?;
+
+        Ok(connection)
     }
 }
 ///add 2 to the number
@@ -359,7 +449,7 @@ impl_ws_connection! {
     ///Check whether the connection is active or has received a close signal;
     ///  if it is not active, no more data will be transmitted over this connection.
     pub fn handshake_is_end(&self) -> bool {
-        self.encrypt.is_replaced()
+        self.encrypt.is_new_key_installed()
     }
     ///the person who initiated the connection or the person who responded to the
     /// connection
@@ -370,10 +460,24 @@ impl_ws_connection! {
     pub fn network_latency(&self) -> f32 {
         self.network_latency
     }
+    ///get the smoothed RTT variance
+    pub fn network_jitter(&self) -> f32 {
+        self.jitter
+    }
     ///get the corresponding value
 
     pub fn network_unstability(&self) -> f32 {
         self.network_unstability
+    }
+    /// Test-only access to the EMA span used for the resend/send proxy.
+    #[cfg(test)]
+    pub(crate) fn f_resend_share_alpha(&self) -> f64 {
+        self.resend_share.f_alpha()
+    }
+    /// Test-only access to the smoothed RTT.
+    #[cfg(test)]
+    pub(crate) fn f_srtt(&self) -> f32 {
+        self.srtt
     }
     ///get the corresponding value
 
@@ -406,4 +510,23 @@ impl_ws_connection! {
         &self.identified
     }
 
+    /// Authenticated data counter of the peer close request, if one was received.
+    pub fn close_request_counter(&self) -> Option<u64> {
+        self.close_request_counter
+    }
+
+    /// Whether an authenticated data/fake-data close request was received.
+    pub fn peer_kill_received(&self) -> bool {
+        self.peer_kill_received
+    }
+
+    /// Whether an authenticated fback acknowledged our close request.
+    pub fn close_request_acknowledged(&self) -> bool {
+        self.close_request_acknowledged
+    }
+
+    /// Whether the authenticated final close packet was received.
+    pub fn final_close_received(&self) -> bool {
+        self.final_close_received
+    }
 }

@@ -1,0 +1,492 @@
+//! Inbound packet processing: authenticate first, then commit state.
+//!
+//! The public caller parses a packet once with `get_all_pub_info_of_package`, extracts
+//! the compact counter with `get_counter`, and passes the result here as
+//! [`ParsedPacket`]. All values in that structure are still untrusted candidates.
+//! `recv_data` changes counters, close state, queues, or files only after `crypt`
+//! has authenticated the packet.
+
+use crate::impl_ws_connection;
+use crate::t0pology::PackTopology;
+use crate::t1fields;
+use crate::t1queues::WSFbackQueue;
+use crate::t5conn_new::{DeferredPacket, WsConnection};
+use crate::t5connecta::RecvOutcome;
+use crate::w1types::{
+    Crcser, Cryptlag, EncWis, EndCryptStuctor, HandMaker, HeadByteStruct, Identified, Noncer,
+    PackType, Randomer, Rcc, Thrasher, TrickyBMaker, WSQueueState, WTypeErr, WisErr,
+};
+use std::rc::Rc;
+
+/// One packet whose public fields have already been parsed.
+///
+/// The packet is **not authenticated**. `recv_data` treats every field as a candidate
+/// until decryption succeeds. The head byte is deliberately absent: it lives inside the
+/// encrypted region and is only read after authentication.
+#[derive(Debug)]
+pub struct ParsedPacket<'pack, 'topo> {
+    /// Packet bytes, normally the `pack` value returned by public parsing.
+    pub pack: &'pack mut [u8],
+    /// Topology selected for this packet.
+    pub topology: &'topo PackTopology,
+    /// Publicly parsed connection identifiers.
+    pub identified: Identified,
+    /// Length accepted by public parsing.
+    pub len: usize,
+    /// TTL after the public parser's single decrement.
+    pub ttl: Option<u64>,
+    /// Public tricky byte, when configured.
+    pub tricky_byte: Option<u8>,
+    /// Read-only reconstructed counter candidate.
+    pub counter: Option<u64>,
+    /// Packet kind reconstructed from the compact counter.
+    pub pack_type: Option<PackType>,
+    /// Caller time used to schedule acknowledgements.
+    pub current_time: f32,
+}
+
+/// Map a queue error to a protocol error without exposing a panic path.
+fn map_wis_err(context: &str, error: WisErr<String, String>) -> WTypeErr {
+    match error {
+        WisErr::Warning(message) => WTypeErr::PackageDamaged(format!("{context}: {message}")),
+        WisErr::Critical(message) => WTypeErr::WorkTimeErr(format!("{context}: {message}")),
+    }
+}
+
+impl_ws_connection! {
+    /// Process one inbound packet.
+    ///
+    /// Authentication is the first mutating boundary. A failed authentication returns a
+    /// recoverable `PackageDamaged` warning and, only during an unfinished handshake with
+    /// a non-full intermediate queue, retains the untouched packet for a later retry.
+    pub fn recv_data(
+        &mut self,
+        parsed: ParsedPacket<'_, '_>,
+    ) -> Result<RecvOutcome, WTypeErr> {
+        let ParsedPacket {
+            pack,
+            topology,
+            identified,
+            len,
+            ttl,
+            tricky_byte,
+            counter,
+            pack_type,
+            current_time,
+        } = parsed;
+
+        let Some(counter) = counter else {
+            return Err(WTypeErr::CompileFieldsErr(
+                "recv_data: counter candidate is missing".to_string(),
+            ));
+        };
+        let Some(pack_type) = pack_type else {
+            return Err(WTypeErr::CompileFieldsErr(
+                "recv_data: packet kind candidate is missing".to_string(),
+            ));
+        };
+
+        let pack = pack.get_mut(..len).ok_or_else(|| {
+            WTypeErr::LenSizeErr(format!(
+                "recv_data: parsed len {len} exceeds packet length"
+            ))
+        })?;
+
+        // The copy is taken before decryption because a backend may mutate the buffer
+        // before reporting a tag failure. It is retained only if authentication fails.
+        let can_defer = !self.handshake_is_end()
+            && self
+                .intermediate_questionable_packages_queue
+                .as_ref()
+                .is_some_and(|queue| queue.free_space() > 0);
+        let deferred_bytes =
+            can_defer.then(|| Rc::from(pack.to_vec().into_boxed_slice()));
+
+        if let Err(error) =
+            self.decrypt_incoming(pack, topology, pack_type, counter)
+        {
+            if matches!(error, WTypeErr::PackageDamaged(_))
+                && let Some(bytes) = deferred_bytes
+            {
+                let deferred = DeferredPacket {
+                    bytes,
+                    topology: topology.clone(),
+                    identified,
+                    len,
+                    ttl,
+                    tricky_byte,
+                    counter,
+                    pack_type,
+                    current_time,
+                };
+                if let Some(queue) = self.intermediate_questionable_packages_queue.as_mut() {
+                    let _ = queue.push(deferred);
+                }
+            }
+            return Err(error);
+        }
+
+        // From here the packet is authentic. Flags may be validated and then applied.
+        let head = t1fields::get_headbyte(pack, topology)?;
+        Self::validate_received_flags(pack_type, head)?;
+
+        let mut outcome = RecvOutcome::default();
+        if pack_type.is_fback() {
+            self.recv_fback_packet(pack, topology, counter, head, current_time, &mut outcome)?;
+        } else {
+            self.recv_data_packet(
+                pack,
+                topology,
+                counter,
+                head,
+                current_time,
+                &mut outcome,
+            )?;
+        }
+
+        if self.connect_param().instant_feedback_on_packet_loss()
+            && self.udp_queue.gap_in_queue()
+        {
+            outcome.missing_packet_detected = true;
+        }
+
+        outcome.file_splitter_has_send_data = self.file_splitter.i_have_some_send();
+        outcome.completed_file = self.completed_files.pop_front();
+        Ok(outcome)
+    }
+}
+
+impl_ws_connection! {
+    /// Select a key and authenticate one packet.
+    fn decrypt_incoming(
+        &self,
+        pack: &mut [u8],
+        topology: &PackTopology,
+        pack_type: PackType,
+        counter: u64,
+    ) -> Result<(), WTypeErr> {
+        let key = if pack_type.is_fback() {
+            self.encrypt.active_key()?
+        } else {
+            self.encrypt.incoming_data_key(counter)?
+        };
+
+        t1fields::crypt::<Tencrer, Tnoncer, EndCpt>(
+            pack,
+            topology,
+            Cryptlag::Decrypt,
+            key,
+            Some(&counter),
+            None,
+        )
+    }
+
+    /// Reject flag combinations that have no meaning for the packet kind.
+    ///
+    /// This check runs after authentication and before any counter, close, queue, or
+    /// file state is changed.
+    fn validate_received_flags(
+        pack_type: PackType,
+        head: HeadByteStruct,
+    ) -> Result<(), WTypeErr> {
+        if pack_type.is_data() && head.is_last_packet_before_close() {
+            return Err(WTypeErr::CompileFieldsErr(
+                "LAST_PACKET_BEFORE_CLOSE is only valid on fback packets".to_string(),
+            ));
+        }
+        if pack_type.is_fback() && head.need_trim() {
+            return Err(WTypeErr::CompileFieldsErr(
+                "NEDT is only valid on data packets".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Apply an authenticated data or fake-data packet.
+    fn recv_data_packet(
+        &mut self,
+        pack: &[u8],
+        topology: &PackTopology,
+        counter: u64,
+        head: HeadByteStruct,
+        current_time: f32,
+        outcome: &mut RecvOutcome,
+    ) -> Result<(), WTypeErr> {
+        let payload = t1fields::payload_sls(pack, topology)?;
+        let useful = if head.need_trim() {
+            let len = crate::w1utils::pad_trim(payload);
+            payload.get(..len).ok_or_else(|| {
+                WTypeErr::LenSizeErr("NEDT trim returned an invalid length".to_string())
+            })?
+        } else {
+            payload
+        };
+
+        let queued_payload: Rc<[u8]> = if head.is_fake() {
+            Rc::from(Vec::<u8>::new().into_boxed_slice())
+        } else {
+            Rc::from(useful.to_vec().into_boxed_slice())
+        };
+
+        // Data counters advance by two (the low protocol bit is carried inside the
+        // compact counter field). The reorder queue works on consecutive delivery
+        // slots, so map the real data counter to `counter / 2`.
+        let reorder_counter = counter / 2;
+
+        // A packet outside the reorder window cannot be acknowledged yet. It is
+        // authentic, but it is not committed, so the peer can retransmit it.
+        let queue_state = self.udp_queue.insert(reorder_counter, &queued_payload);
+        if queue_state == WSQueueState::ElemIdIsBig {
+            return Ok(());
+        }
+
+        if counter > self.ctrs.frend_data {
+            self.ctrs.frend_data = counter;
+        }
+        self.incoming_data_seen = true;
+
+        let free = self
+            .fback_queue
+            .free_space()
+            .map_err(|error| map_wis_err("fback_queue.free_space", error))?;
+        if free == 0 {
+            return Err(WTypeErr::WorkTimeErr("fback_queue is full".to_string()));
+        }
+        let p_order = current_time + self.network_latency;
+        self.fback_queue
+            .push(counter, p_order)
+            .map_err(|error| map_wis_err("fback_queue.push", error))?;
+
+        if head.is_kill() {
+            self.peer_kill_received = true;
+            self.was_killed = true;
+            if self.close_request_counter.is_none() {
+                self.close_request_counter = Some(counter);
+            }
+        }
+
+        self.drain_udp_queue(outcome)
+    }
+
+    /// Apply an authenticated fback or fake-fback packet.
+    fn recv_fback_packet(
+        &mut self,
+        pack: &[u8],
+        topology: &PackTopology,
+        counter: u64,
+        head: HeadByteStruct,
+        current_time: f32,
+        outcome: &mut RecvOutcome,
+    ) -> Result<(), WTypeErr> {
+        if counter > self.ctrs.frend_fback {
+            self.ctrs.frend_fback = counter;
+        }
+        outcome.fback_processed = true;
+
+        if !head.is_fake() {
+            let mut payload = Vec::new();
+            t1fields::get_payload(pack, &mut payload, topology)?;
+            let counter_len = topology
+                .counter_slice()
+                .ok_or_else(|| {
+                    WTypeErr::CompileFieldsErr(
+                        "fback packet topology has no counter field".to_string(),
+                    )
+                })?
+                .2;
+            let (removed, _min, max_removed, p_my) =
+                WSFbackQueue::<f32>::delete_ctrs_in_byte_pack_from_ws_wait_queue(
+                    &payload,
+                    counter_len,
+                    &mut self.wait_queue,
+                )
+                .map_err(|error| map_wis_err("fback payload", error))?;
+
+            if removed > 0 {
+                self.update_timing_on_confirmation(
+                    current_time,
+                    removed,
+                    max_removed,
+                    p_my,
+                );
+            }
+        }
+
+        if head.is_kill() {
+            self.close_request_acknowledged = true;
+        }
+
+        if head.is_last_packet_before_close() && self.data_through_close_received() {
+            self.final_close_received = true;
+            self.was_killed = true;
+        }
+
+        Ok(())
+    }
+
+    /// Update RTT/jitter/RTO from one authenticated fback confirmation.
+    ///
+    /// The sample is derived from the largest removed wait-queue deadline and the
+    /// timestamp delta carried by the fback payload. Invalid or negative samples leave
+    /// `srtt`, `jitter`, and `network_latency` unchanged.
+    fn update_timing_on_confirmation(
+        &mut self,
+        now: f32,
+        removed: usize,
+        max_removed_deadline: Option<f32>,
+        p_my: f32,
+    ) {
+        if removed == 0 {
+            return;
+        }
+        let Some(max_deadline) = max_removed_deadline else {
+            return;
+        };
+        if !now.is_finite() || !p_my.is_finite() || !max_deadline.is_finite() {
+            return;
+        }
+
+        let sample = now - p_my - max_deadline + self.network_latency;
+        if !sample.is_finite() || sample < 0.0 {
+            return;
+        }
+
+        let param = self.connect_param();
+        let min = param.min_ms_latency();
+        let max = param.max_ms_latency();
+        let sample = sample.clamp(min, max);
+
+        let old_srtt = self.srtt;
+        let new_srtt = (7.0 / 8.0) * old_srtt + (1.0 / 8.0) * sample;
+        let sample_jitter = (old_srtt - sample).abs();
+        let new_jitter: f32 =
+            ((3.0 / 4.0) * self.jitter + (1.0 / 4.0) * sample_jitter).max(0.0_f32);
+        let loss_margin = new_srtt * self.network_unstability;
+        let target = new_srtt + 4.0 * new_jitter + loss_margin;
+        let new_latency = ((9.0 / 10.0) * self.network_latency + (1.0 / 10.0) * target)
+            .clamp(min, max);
+
+        if !new_srtt.is_finite() || !new_jitter.is_finite() || !new_latency.is_finite() {
+            return;
+        }
+
+        self.srtt = new_srtt;
+        self.jitter = new_jitter;
+        self.network_latency = new_latency;
+    }
+
+    /// Test-only hook for the confirmation timing update.
+    #[cfg(test)]
+    pub(crate) fn f_update_timing(
+        &mut self,
+        now: f32,
+        removed: usize,
+        max_removed_deadline: Option<f32>,
+        p_my: f32,
+    ) {
+        self.update_timing_on_confirmation(now, removed, max_removed_deadline, p_my);
+    }
+
+    /// Whether every data counter through an observed close request has arrived in order.
+    fn data_through_close_received(&self) -> bool {
+        let Some(close_counter) = self.close_request_counter else {
+            return true;
+        };
+        self.ctrs.frend_data >= close_counter && !self.udp_queue.gap_in_queue()
+    }
+
+    /// Drain all contiguous reordered packets and feed real payloads to the splitter.
+    fn drain_udp_queue(&mut self, outcome: &mut RecvOutcome) -> Result<(), WTypeErr> {
+        let mut drained = std::mem::take(&mut self.prealoc_buf_udp_queue);
+        let result = self.drain_udp_queue_inner(&mut drained, outcome);
+        drained.clear();
+        self.prealoc_buf_udp_queue = drained;
+        result
+    }
+
+    /// Inner drain split out so the reusable buffer is always restored.
+    fn drain_udp_queue_inner(
+        &mut self,
+        drained: &mut Vec<(u64, Rc<[u8]>)>,
+        outcome: &mut RecvOutcome,
+    ) -> Result<(), WTypeErr> {
+        self.udp_queue
+            .get_queue(Some(drained))
+            .map_err(|error| map_wis_err("udp_queue.get_queue", error))?;
+
+        for (_counter, payload) in drained.iter() {
+            // Fake data is authenticated and acknowledged, but contributes no bytes.
+            if payload.is_empty() {
+                continue;
+            }
+
+            let mut files: Vec<Rcc<Box<[u8]>>> = Vec::new();
+            self.file_splitter
+                .slices_to_files_as_iter(payload.as_ref(), |file| {
+                    files.push(Rcc::new(file.to_vec().into_boxed_slice()));
+                    Ok(())
+                })
+                .map_err(|error| WTypeErr::WorkTimeErr(format!("file splitter: {error}")))?;
+
+            for file in files {
+                self.handle_completed_file(file, outcome)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Route a completed file into the handshake or into the public outcome queue.
+    fn handle_completed_file(
+        &mut self,
+        file: Rcc<Box<[u8]>>,
+        outcome: &mut RecvOutcome,
+    ) -> Result<(), WTypeErr> {
+        if self.handshake_is_end() {
+            self.completed_files.push_back(file);
+            return Ok(());
+        }
+
+        self.handshake
+            .recv(file)
+            .map_err(|error| WTypeErr::WorkTimeErr(format!("handshake.recv: {error}")))?;
+        outcome.handshake_progressed = true;
+
+        if self.advance_handshake_after_empty_file()? {
+            outcome.handshake_progressed = true;
+        }
+        Ok(())
+    }
+
+    /// Retry packets deferred before the key switch, authenticating each one again.
+    ///
+    /// Errors are best-effort drops: a deferred packet has never committed any state.
+    /// A file that completes during this internal retry stays in `completed_files` for
+    /// the next public `recv_data` outcome.
+    pub(crate) fn replay_intermediate_packets(&mut self) {
+        let Some(queue) = self.intermediate_questionable_packages_queue.take() else {
+            return;
+        };
+
+        for deferred in queue.take_all() {
+            let mut bytes = deferred.bytes.as_ref().to_vec();
+            let parsed = ParsedPacket {
+                pack: &mut bytes,
+                topology: &deferred.topology,
+                identified: deferred.identified,
+                len: deferred.len,
+                ttl: deferred.ttl,
+                tricky_byte: deferred.tricky_byte,
+                counter: Some(deferred.counter),
+                pack_type: Some(deferred.pack_type),
+                current_time: deferred.current_time,
+            };
+
+            if let Ok(outcome) = self.recv_data(parsed)
+                && let Some(file) = outcome.completed_file
+            {
+                self.completed_files.push_front(file);
+            }
+        }
+    }
+}

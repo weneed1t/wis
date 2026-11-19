@@ -4,14 +4,19 @@
 
 use crate::t1dumb_srct::{DumpEnc, DumpEndCrypt};
 use crate::t5connecta::build_head_byte;
-use crate::tests::harness_test::{TestConn, test_connection};
+use crate::tests::harness_test::{TestConn, clear_send_file, test_connection};
 use crate::w1types::{EncWis, HeadByteStruct, MyRole, Rcc, WTypeErr};
 
 fn finish_handshake(connection: &mut TestConn) {
     connection
         .encrypt
-        .replace(<DumpEnc as EncWis<DumpEndCrypt>>::new(&[], None).unwrap())
+        .install_new(
+            <DumpEnc as EncWis<DumpEndCrypt>>::new(&[], None).unwrap(),
+            None,
+            None,
+        )
         .unwrap();
+    clear_send_file(connection);
 }
 
 fn rc_bytes(bytes: &[u8]) -> Rcc<Box<[u8]>> {

@@ -1028,7 +1028,11 @@ mod test_api {
         assert!(!te1.handshake_is_end());
 
         te1.encrypt
-            .replace(<DumpEnc as EncWis<DumpEndCrypt>>::new(&[], None).unwrap())
+            .install_new(
+                <DumpEnc as EncWis<DumpEndCrypt>>::new(&[], None).unwrap(),
+                None,
+                None,
+            )
             .unwrap();
 
         assert!(te1.handshake_is_end());
@@ -1450,6 +1454,7 @@ mod tests {
 
     use super::*;
 
+    use crate::tests::harness_test::{clear_send_file, dummy_deferred_packet};
     use crate::w1types::*;
 
     type TestConn = Dumdwcn;
@@ -1461,8 +1466,13 @@ mod tests {
     /// Marks the handshake as completed by installing the generated (new) key.
     fn finish_handshake(conn: &mut TestConn) {
         conn.encrypt
-            .replace(<DumpEnc as EncWis<DumpEndCrypt>>::new(&[], None).unwrap())
+            .install_new(
+                <DumpEnc as EncWis<DumpEndCrypt>>::new(&[], None).unwrap(),
+                None,
+                None,
+            )
             .unwrap();
+        clear_send_file(conn);
     }
 
     /// Builds a connection with `intermediate_questionable_packages_queue` enabled.
@@ -1577,6 +1587,7 @@ mod tests {
 
         // A pending file refuses before the handshake...
         let mut conn = make_test_conn();
+        clear_send_file(&mut conn);
         conn.file_splitter
             .write_new_rc_file(rc_bytes(b"abc"))
             .unwrap();
@@ -1584,10 +1595,10 @@ mod tests {
 
         // ...and also when the connection is killed.
         let mut conn = make_test_conn();
+        finish_handshake(&mut conn);
         conn.file_splitter
             .write_new_rc_file(rc_bytes(b"abc"))
             .unwrap();
-        finish_handshake(&mut conn);
         conn.was_killed = true;
         assert!(!conn.check_paste_file());
     }
@@ -1613,7 +1624,7 @@ mod tests {
         // not from the builder hint (2).
         assert_eq!(udp_capacity, queue.capacity());
 
-        let packet: Rc<[u8]> = Rc::from([0u8; 4].as_slice());
+        let packet = dummy_deferred_packet(&conn, &[0u8; 4]);
         for _ in 0..udp_capacity {
             assert!(queue.push(packet.clone()).is_ok());
         }

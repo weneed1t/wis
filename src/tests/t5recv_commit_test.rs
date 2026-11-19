@@ -1,0 +1,540 @@
+//! Receive-path commit tests: authenticated packets may update state.
+
+#![allow(clippy::indexing_slicing)]
+#![allow(clippy::unwrap_used)]
+#![allow(clippy::as_conversions)]
+#![allow(clippy::arithmetic_side_effects)]
+#![allow(clippy::integer_division)]
+#![allow(clippy::float_cmp)]
+#![allow(clippy::unreachable)]
+#![allow(clippy::todo)]
+
+use super::t5recv_helpers::*;
+
+#[test]
+fn data_key_boundary_success_matrix() {
+    for side in [KeySide::Below, KeySide::At, KeySide::Above] {
+        let context = format!("side={side:?}");
+        let mut conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
+        install_new_key(&mut conn, &NEW_KEY, Some(4));
+
+        let body = format!("file-{side:?}").into_bytes();
+        let payload = file_stream(&body);
+        let counter = match side {
+            KeySide::Below => 2,
+            KeySide::At => 4,
+            KeySide::Above => 6,
+        };
+        let key: &[u8] = if counter <= 4 { &OLD_KEY } else { &NEW_KEY };
+        let reorder_counter: u64 = counter / 2;
+        let previous = reorder_counter.checked_sub(1).unwrap();
+        conn.udp_queue.last_give_ctr = Some(previous);
+        conn.udp_queue.largest_ctr = Some(previous);
+        let mut bytes = build_packet(
+            counter,
+            PackType::Data,
+            false,
+            false,
+            false,
+            false,
+            key,
+            &payload,
+        );
+        let topology = one_topology();
+        let info = parse_info(&mut bytes, &topology, 0, 1);
+        let ttl_after_parse = info.ttl;
+        let parsed = parsed_from(&mut bytes, &topology, info);
+
+        let outcome = conn.recv_data(parsed).unwrap();
+        assert_eq!(
+            outcome.completed_file.as_deref().map(|file| &**file),
+            Some(body.as_slice()),
+            "{context}"
+        );
+        assert_eq!(conn.ctrs.frend_data, counter, "{context}");
+        assert!(conn.incoming_data_seen, "{context}");
+        assert_eq!(conn.fback_queue.elems_in_me(), 1, "{context}");
+        assert_eq!(conn.udp_queue.how_items_in_me(), 0, "{context}");
+        assert_eq!(
+            t1fields::get_ttl(
+                &bytes,
+                &topology,
+                &test_param().ttl_max_start_cost().unwrap()
+            )
+            .unwrap(),
+            ttl_after_parse.unwrap(),
+            "{context}: recv_data must not parse/decrement TTL again"
+        );
+    }
+}
+
+#[test]
+fn fake_data_is_authenticated_and_acknowledged_without_file_bytes() {
+    let mut conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
+    install_new_key(&mut conn, &NEW_KEY, None);
+    let mut bytes = build_packet(0, PackType::Data, true, false, false, false, &NEW_KEY, &[]);
+    let topology = one_topology();
+    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let parsed = parsed_from(&mut bytes, &topology, info);
+
+    let outcome = conn.recv_data(parsed).unwrap();
+    assert!(outcome.completed_file.is_none());
+    assert_eq!(conn.ctrs.frend_data, 0);
+    assert!(conn.incoming_data_seen);
+    assert_eq!(conn.fback_queue.elems_in_me(), 1);
+    assert_eq!(conn.udp_queue.how_items_in_me(), 0);
+}
+
+#[test]
+fn real_fback_removes_confirmed_wait_entries_after_authentication() {
+    let mut conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
+    install_new_key(&mut conn, &NEW_KEY, None);
+    for counter in [0u64, 2] {
+        conn.wait_queue
+            .push(
+                counter,
+                0.0,
+                UnconfirmedPacket {
+                    attempts: 0,
+                    payload: Rc::from(vec![counter as u8].into_boxed_slice()),
+                    is_fake: false,
+                },
+            )
+            .unwrap();
+    }
+
+    let payload = fback_payload(&[0, 2]);
+    let mut bytes = build_packet(
+        1,
+        PackType::Fback,
+        false,
+        false,
+        false,
+        false,
+        &NEW_KEY,
+        &payload,
+    );
+    let topology = one_topology();
+    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let parsed = parsed_from(&mut bytes, &topology, info);
+
+    let outcome = conn.recv_data(parsed).unwrap();
+    assert!(outcome.fback_processed);
+    assert_eq!(conn.ctrs.frend_fback, 1);
+    assert_eq!(conn.wait_queue.elems_in_me(), 0);
+}
+
+#[test]
+fn fake_fback_is_authenticated_but_does_not_delete_wait_entries() {
+    let mut conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
+    install_new_key(&mut conn, &NEW_KEY, None);
+    for counter in [0u64, 2] {
+        conn.wait_queue
+            .push(
+                counter,
+                0.0,
+                UnconfirmedPacket {
+                    attempts: 0,
+                    payload: Rc::from(vec![counter as u8].into_boxed_slice()),
+                    is_fake: false,
+                },
+            )
+            .unwrap();
+    }
+
+    let mut bytes = build_packet(1, PackType::Fback, true, false, false, false, &NEW_KEY, &[]);
+    let topology = one_topology();
+    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let parsed = parsed_from(&mut bytes, &topology, info);
+
+    let outcome = conn.recv_data(parsed).unwrap();
+    assert!(outcome.fback_processed);
+    assert_eq!(conn.ctrs.frend_fback, 1);
+    assert_eq!(conn.wait_queue.elems_in_me(), 2);
+}
+
+#[test]
+fn close_flags_are_applied_only_after_authentication() {
+    let mut data_conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
+    install_new_key(&mut data_conn, &NEW_KEY, None);
+    let payload = file_stream(b"close");
+    let mut data = build_packet(
+        0,
+        PackType::Data,
+        false,
+        false,
+        true,
+        false,
+        &NEW_KEY,
+        &payload,
+    );
+    let topology = one_topology();
+    let info = parse_info(&mut data, &topology, 0, 1);
+    let outcome = data_conn
+        .recv_data(parsed_from(&mut data, &topology, info))
+        .unwrap();
+    assert!(outcome.completed_file.is_some());
+    assert!(data_conn.peer_kill_received);
+    assert!(data_conn.was_killed);
+    assert_eq!(data_conn.close_request_counter, Some(0));
+
+    let mut fback_conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
+    install_new_key(&mut fback_conn, &NEW_KEY, None);
+    let mut fback = build_packet(1, PackType::Fback, true, false, true, false, &NEW_KEY, &[]);
+    let info = parse_info(&mut fback, &topology, 0, 1);
+    fback_conn
+        .recv_data(parsed_from(&mut fback, &topology, info))
+        .unwrap();
+    assert!(fback_conn.close_request_acknowledged);
+
+    let mut final_conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
+    install_new_key(&mut final_conn, &NEW_KEY, None);
+    let mut final_packet = build_packet(1, PackType::Fback, true, false, true, true, &NEW_KEY, &[]);
+    let info = parse_info(&mut final_packet, &topology, 0, 1);
+    final_conn
+        .recv_data(parsed_from(&mut final_packet, &topology, info))
+        .unwrap();
+    assert!(final_conn.final_close_received);
+    assert!(final_conn.was_killed);
+}
+
+#[test]
+fn invalid_flag_combinations_are_rejected_before_state_commit() {
+    let topology = one_topology();
+
+    let mut last_data_conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
+    install_new_key(&mut last_data_conn, &NEW_KEY, None);
+    let payload = file_stream(b"bad-last");
+    let mut last_data = build_packet(
+        0,
+        PackType::Data,
+        false,
+        false,
+        false,
+        true,
+        &NEW_KEY,
+        &payload,
+    );
+    let info = parse_info(&mut last_data, &topology, 0, 1);
+    let before = recv_state(&mut last_data_conn);
+    let error = last_data_conn
+        .recv_data(parsed_from(&mut last_data, &topology, info))
+        .unwrap_err();
+    assert_eq!(
+        error,
+        WTypeErr::CompileFieldsErr(
+            "LAST_PACKET_BEFORE_CLOSE is only valid on fback packets".to_string()
+        )
+    );
+    assert_eq!(recv_state(&mut last_data_conn), before);
+
+    let mut trim_fback_conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
+    install_new_key(&mut trim_fback_conn, &NEW_KEY, None);
+    let payload = fback_payload(&[0]);
+    let mut trim_fback = build_packet(
+        1,
+        PackType::Fback,
+        false,
+        true,
+        false,
+        false,
+        &NEW_KEY,
+        &payload,
+    );
+    let info = parse_info(&mut trim_fback, &topology, 0, 1);
+    let before = recv_state(&mut trim_fback_conn);
+    let error = trim_fback_conn
+        .recv_data(parsed_from(&mut trim_fback, &topology, info))
+        .unwrap_err();
+    assert_eq!(
+        error,
+        WTypeErr::CompileFieldsErr("NEDT is only valid on data packets".to_string())
+    );
+    assert_eq!(recv_state(&mut trim_fback_conn), before);
+}
+
+#[test]
+fn nedt_trims_padding_before_file_reassembly() {
+    let mut conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
+    install_new_key(&mut conn, &NEW_KEY, None);
+
+    let body = b"trimmed-file";
+    let mut payload = file_stream(body);
+    let pad_byte = !*payload.last().unwrap();
+    payload.resize(payload.len() + 7, pad_byte);
+    let mut bytes = build_packet(
+        0,
+        PackType::Data,
+        false,
+        true,
+        false,
+        false,
+        &NEW_KEY,
+        &payload,
+    );
+    let topology = one_topology();
+    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let outcome = conn
+        .recv_data(parsed_from(&mut bytes, &topology, info))
+        .unwrap();
+    assert_eq!(
+        outcome.completed_file.as_deref().map(|file| &**file),
+        Some(body.as_slice())
+    );
+}
+
+#[test]
+fn reordered_data_waits_for_gap_and_then_drains() {
+    let mut conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
+    install_new_key(&mut conn, &NEW_KEY, None);
+    let topology = one_topology();
+
+    let mut later = build_packet(2, PackType::Data, true, false, false, false, &NEW_KEY, &[]);
+    let info = parse_info(&mut later, &topology, 0, 1);
+    let outcome = conn
+        .recv_data(parsed_from(&mut later, &topology, info))
+        .unwrap();
+    assert!(outcome.completed_file.is_none());
+    assert_eq!(conn.ctrs.frend_data, 2);
+    assert_eq!(conn.udp_queue.how_items_in_me(), 1);
+    assert_eq!(
+        outcome.missing_packet_detected,
+        test_param().instant_feedback_on_packet_loss()
+    );
+
+    let mut first = build_packet(0, PackType::Data, true, false, false, false, &NEW_KEY, &[]);
+    let info = parse_info(&mut first, &topology, 0, 1);
+    conn.recv_data(parsed_from(&mut first, &topology, info))
+        .unwrap();
+    assert_eq!(conn.udp_queue.how_items_in_me(), 0);
+}
+
+#[test]
+fn handshake_file_is_consumed_only_after_authentication() {
+    let mut initiator = test_connection(MyRole::Initiator, 1001);
+    let mut passive = test_connection(MyRole::Passive, 2002);
+    let len = initiator
+        .file_splitter
+        .remaining_len_of_send_file()
+        .unwrap()
+        .unwrap();
+    let mut stream = vec![0u8; len];
+    initiator.file_splitter.file_to_slices(&mut stream).unwrap();
+
+    let topology = one_topology();
+    let mut bytes = build_packet(
+        0,
+        PackType::Data,
+        false,
+        false,
+        false,
+        false,
+        &OLD_KEY,
+        &stream,
+    );
+    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let outcome = passive
+        .recv_data(parsed_from(&mut bytes, &topology, info))
+        .unwrap();
+
+    assert!(outcome.handshake_progressed);
+    assert!(outcome.file_splitter_has_send_data);
+    assert!(!passive.handshake_is_end());
+    assert_eq!(passive.ctrs.frend_data, 0);
+    assert!(passive.file_splitter.i_have_some_send());
+}
+
+#[test]
+fn deferred_packet_is_replayed_only_after_key_install_and_reauth() {
+    let mut conn = keyed_connection(MyRole::Initiator, 1000);
+    conn.intermediate_questionable_packages_queue = Some(IntermediatePackets::new(4).unwrap());
+    let topology = one_topology();
+
+    let body = b"deferred-file";
+    let payload = file_stream(body);
+    let mut bytes = build_keyed_packet(
+        0,
+        PackType::Data,
+        false,
+        false,
+        false,
+        false,
+        &NEW_KEY,
+        &payload,
+    );
+    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let error = conn
+        .recv_data(parsed_from(&mut bytes, &topology, info))
+        .unwrap_err();
+    assert_eq!(error, auth_error());
+    assert_eq!(conn.ctrs.frend_data, 0);
+    assert_eq!(
+        conn.intermediate_questionable_packages_queue
+            .as_ref()
+            .map(IntermediatePackets::len),
+        Some(1)
+    );
+
+    keyed_install_new_key(&mut conn, &NEW_KEY, None);
+    conn.replay_intermediate_packets();
+
+    assert_eq!(conn.ctrs.frend_data, 0);
+    assert!(conn.intermediate_questionable_packages_queue.is_none());
+    assert_eq!(conn.completed_files.len(), 1);
+    assert_eq!(
+        conn.completed_files.front().map(|file| &***file),
+        Some(body.as_slice())
+    );
+}
+
+#[test]
+fn out_of_order_real_data_reassembles_one_file() {
+    let mut conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
+    install_new_key(&mut conn, &NEW_KEY, None);
+    let topology = one_topology();
+
+    let body = b"reassembled-across-two-packets";
+    let stream = file_stream(body);
+    let cut = stream.len() / 2;
+    let (first_part, second_part) = stream.split_at(cut);
+
+    let mut second = build_packet(
+        2,
+        PackType::Data,
+        false,
+        false,
+        false,
+        false,
+        &NEW_KEY,
+        second_part,
+    );
+    let info = parse_info(&mut second, &topology, 0, 1);
+    let outcome = conn
+        .recv_data(parsed_from(&mut second, &topology, info))
+        .unwrap();
+    assert!(outcome.completed_file.is_none());
+    assert_eq!(conn.udp_queue.how_items_in_me(), 1);
+
+    let mut first = build_packet(
+        0,
+        PackType::Data,
+        false,
+        false,
+        false,
+        false,
+        &NEW_KEY,
+        first_part,
+    );
+    let info = parse_info(&mut first, &topology, 0, 1);
+    let outcome = conn
+        .recv_data(parsed_from(&mut first, &topology, info))
+        .unwrap();
+    assert_eq!(
+        outcome.completed_file.as_deref().map(|file| &**file),
+        Some(body.as_slice())
+    );
+    assert_eq!(conn.udp_queue.how_items_in_me(), 0);
+}
+
+#[test]
+fn late_old_key_fback_is_dropped_without_wait_queue_changes() {
+    let mut conn = keyed_connection(MyRole::Initiator, 1000);
+    keyed_install_new_key(&mut conn, &NEW_KEY, None);
+    conn.wait_queue
+        .push(
+            0,
+            0.0,
+            UnconfirmedPacket {
+                attempts: 0,
+                payload: Rc::from(vec![7].into_boxed_slice()),
+                is_fake: false,
+            },
+        )
+        .unwrap();
+
+    let payload = fback_payload(&[0]);
+    let mut bytes = build_keyed_packet(
+        1,
+        PackType::Fback,
+        false,
+        false,
+        false,
+        false,
+        &OLD_KEY,
+        &payload,
+    );
+    let topology = one_topology();
+    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let before = recv_state_keyed(&mut conn);
+    let error = conn
+        .recv_data(parsed_from(&mut bytes, &topology, info))
+        .unwrap_err();
+    assert_eq!(error, auth_error());
+    assert_eq!(recv_state_keyed(&mut conn), before);
+    assert_eq!(conn.wait_queue.elems_in_me(), 1);
+    assert_eq!(conn.ctrs.frend_fback, 1);
+}
+
+#[test]
+fn final_close_waits_for_all_data_through_the_close_request() {
+    let mut conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
+    install_new_key(&mut conn, &NEW_KEY, None);
+    conn.peer_kill_received = true;
+    conn.was_killed = true;
+    conn.close_request_counter = Some(4);
+    conn.ctrs.frend_data = 0;
+    let topology = one_topology();
+
+    let mut early = build_packet(1, PackType::Fback, true, false, true, true, &NEW_KEY, &[]);
+    let info = parse_info(&mut early, &topology, 0, 1);
+    conn.recv_data(parsed_from(&mut early, &topology, info))
+        .unwrap();
+    assert!(!conn.final_close_received);
+
+    conn.ctrs.frend_data = 4;
+    let mut late = build_packet(3, PackType::Fback, true, false, true, true, &NEW_KEY, &[]);
+    let info = parse_info(&mut late, &topology, 0, 1);
+    conn.recv_data(parsed_from(&mut late, &topology, info))
+        .unwrap();
+    assert!(conn.final_close_received);
+}
+
+#[test]
+fn deferred_packet_that_still_fails_authentication_is_dropped() {
+    let mut conn = keyed_connection(MyRole::Initiator, 1000);
+    conn.intermediate_questionable_packages_queue = Some(IntermediatePackets::new(4).unwrap());
+    let topology = one_topology();
+
+    let payload = file_stream(b"bad-deferred");
+    let mut bytes = build_keyed_packet(
+        0,
+        PackType::Data,
+        false,
+        false,
+        false,
+        false,
+        &NEW_KEY,
+        &payload,
+    );
+    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let last = bytes.len().checked_sub(1).unwrap();
+    bytes[last] ^= 1;
+    let error = conn
+        .recv_data(parsed_from(&mut bytes, &topology, info))
+        .unwrap_err();
+    assert_eq!(error, auth_error());
+    assert_eq!(
+        conn.intermediate_questionable_packages_queue
+            .as_ref()
+            .map(IntermediatePackets::len),
+        Some(1)
+    );
+
+    keyed_install_new_key(&mut conn, &NEW_KEY, None);
+    conn.replay_intermediate_packets();
+
+    assert!(conn.intermediate_questionable_packages_queue.is_none());
+    assert_eq!(conn.ctrs.frend_data, 0);
+    assert!(conn.completed_files.is_empty());
+    assert_eq!(conn.udp_queue.how_items_in_me(), 0);
+}

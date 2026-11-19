@@ -13,19 +13,24 @@ use crate::t4param::WsConnectParam;
 
 use crate::w1utils::{check_probability, fuck_coeff_of_rand_pack_trim};
 
-/// Determines the final payload length and the 'fake' flag.
+/// Determines the final payload length, the fake flag, and whether padding is needed.
+///
+/// A fake packet always has zero payload. A forced length bypasses random trimming
+/// and is still validated against the free space left by the packet overhead.
+#[allow(clippy::too_many_arguments)]
 pub fn get_pack_len_and_is_fake(
     cp: &WsConnectParam,
     force_no_edit_pack_type: Option<bool>,
+    force_payload_len: Option<usize>,
     can_trim: bool,
     payload_len: &usize,
     overhead_len: &usize,
     rand_for_fake: Option<u32>,
     rand_for_range: Option<usize>,
-) -> Result<(usize, bool), String> {
-    // Quick exit: random effects are disabled — nothing to change.
-    if !cp.need_init_random() {
-        return Ok((*payload_len, false));
+) -> Result<(usize, bool, bool), String> {
+    let was_set_fake = decide_fake_status(cp, force_no_edit_pack_type, rand_for_fake)?;
+    if was_set_fake {
+        return Ok((0, true, false));
     }
 
     let free_len_zone = cp
@@ -33,10 +38,23 @@ pub fn get_pack_len_and_is_fake(
         .checked_sub(*overhead_len)
         .ok_or("mtu - overhead_len unreal state")?;
 
-    let was_set_fake = decide_fake_status(cp, force_no_edit_pack_type, rand_for_fake)?;
-    let final_len = adjust_payload_len(payload_len, &free_len_zone, can_trim, cp, rand_for_range)?;
+    if let Some(exact_len) = force_payload_len {
+        if exact_len > free_len_zone {
+            return Err(format!(
+                "force_payload_len {exact_len} exceeds free payload zone {free_len_zone}"
+            ));
+        }
+        return Ok((exact_len, false, false));
+    }
 
-    Ok((final_len, was_set_fake))
+    if !cp.need_init_random() {
+        return Ok((*payload_len, false, false));
+    }
+
+    let final_len = adjust_payload_len(payload_len, &free_len_zone, can_trim, cp, rand_for_range)?;
+    let needs_trim = final_len > *payload_len;
+
+    Ok((final_len, false, needs_trim))
 }
 
 /// Determines whether a packet should be marked as "fake."

@@ -18,9 +18,10 @@ use crate::t1dumb_srct::{
     DumpCrcser, DumpEnc, DumpEndCrypt, DumpHandMaker, DumpNonser, DumpRandomer, DumpThrasher,
     DumpTricker,
 };
+use crate::t3files_m::WSFileSplitter;
 use crate::t4param;
-use crate::t5conn_new::{Seeds, WsConnection};
-use crate::w1types::{Identified, MyRole, Ttl};
+use crate::t5conn_new::{DeferredPacket, Seeds, UnconfirmedPacket, WsConnection};
+use crate::w1types::{HandMaker, Identified, MyRole, PackScheme, PackType, Ttl};
 
 /// Connection type used by the deterministic test harness.
 pub type TestConn = WsConnection<
@@ -34,6 +35,28 @@ pub type TestConn = WsConnection<
     String,
     DumpEndCrypt,
 >;
+
+/// Build a deferred-packet record for queue bookkeeping tests.
+///
+/// The bytes are not authenticated and are intended only for tests that inspect
+/// queue capacity or draining.
+pub fn dummy_deferred_packet(connection: &TestConn, bytes: &[u8]) -> DeferredPacket {
+    let topology = match connection.connect_param().sheme() {
+        PackScheme::OnePack(topology) => topology.clone(),
+        PackScheme::GroupPack(_) => panic!("test parameters use one topology"),
+    };
+    DeferredPacket {
+        bytes: Rc::from(bytes.to_vec().into_boxed_slice()),
+        topology,
+        identified: *connection.identified(),
+        len: bytes.len(),
+        ttl: Some(19),
+        tricky_byte: None,
+        counter: 0,
+        pack_type: PackType::Data,
+        current_time: 0.0,
+    }
+}
 
 /// One endpoint of the two-node test link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +121,16 @@ pub struct ConnectionSnapshot {
     pub handshake_finished: bool,
     /// Whether the local side has been killed/closed.
     pub was_killed: bool,
+    /// Whether an authenticated peer close request was received.
+    pub peer_kill_received: bool,
+    /// Peer close-request data counter, when observed.
+    pub close_request_counter: Option<u64>,
+    /// Whether an fback acknowledged our close request.
+    pub close_request_acknowledged: bool,
+    /// Whether the authenticated final close packet was received.
+    pub final_close_received: bool,
+    /// Number of completed files waiting for the next receive outcome.
+    pub completed_files_len: usize,
     /// Whether the intermediate packet queue is active.
     pub intermediate_queue_active: bool,
     /// Current adaptive latency estimate.
@@ -133,6 +166,19 @@ pub fn test_seeds_with_salt(salt: u8) -> Seeds {
 
 /// Build the shared deterministic connection parameters.
 pub fn test_param() -> t4param::WsConnectParam {
+    test_param_with_trim(None)
+}
+
+/// Build the shared deterministic parameters with an optional length-trimming range.
+pub fn test_param_with_trim(length_trimming_range: Option<usize>) -> t4param::WsConnectParam {
+    test_param_with_random(None, length_trimming_range)
+}
+
+/// Build the shared deterministic parameters with optional random send settings.
+pub fn test_param_with_random(
+    percent_fake_any_packets: Option<f32>,
+    length_trimming_range: Option<usize>,
+) -> t4param::WsConnectParam {
     let fields = vec![
         PackFields::Counter(7),
         PackFields::IdConnect(6),
@@ -145,13 +191,34 @@ pub fn test_param() -> t4param::WsConnectParam {
 
     t4param::base_builder_pub(topology)
         .ttl_max_start_cost(ttl)
+        .percent_fake_any_packets(percent_fake_any_packets)
+        .length_trimming_range(length_trimming_range)
         .build()
         .expect("test connection parameters must build")
 }
 
 /// Build one deterministic connection endpoint.
 pub fn test_connection(role: MyRole, metal_id: u64) -> TestConn {
-    let param = test_param();
+    test_connection_with_trim(role, metal_id, None)
+}
+
+/// Build one deterministic endpoint with a caller-selected trimming range.
+pub fn test_connection_with_trim(
+    role: MyRole,
+    metal_id: u64,
+    length_trimming_range: Option<usize>,
+) -> TestConn {
+    test_connection_with_random(role, metal_id, None, length_trimming_range)
+}
+
+/// Build one deterministic endpoint with caller-selected random send settings.
+pub fn test_connection_with_random(
+    role: MyRole,
+    metal_id: u64,
+    percent_fake_any_packets: Option<f32>,
+    length_trimming_range: Option<usize>,
+) -> TestConn {
+    let param = test_param_with_random(percent_fake_any_packets, length_trimming_range);
     let seeds = test_seeds();
     let identified = Identified {
         my_metall_id: metal_id,
@@ -161,6 +228,24 @@ pub fn test_connection(role: MyRole, metal_id: u64) -> TestConn {
 
     <TestConn>::new(&param, &[1, 1, 1, 1], role, &seeds, &identified)
         .expect("test connection must build")
+}
+
+/// Remove any queued outgoing file, including the initiator's initial handshake file.
+pub fn clear_send_file(conn: &mut TestConn) {
+    conn.file_splitter =
+        WSFileSplitter::new(conn.connect_param().max_len_file()).expect("splitter must build");
+}
+
+/// Reset the deterministic handshake to its step-zero state and clear the splitter.
+///
+/// Most send-path tests predate construction-time initiator files and need the old
+/// "handshake not advanced yet" baseline. Construction itself is tested separately.
+pub fn test_connection_with_fresh_handshake(role: MyRole, metal_id: u64) -> TestConn {
+    let mut conn = test_connection(role, metal_id);
+    clear_send_file(&mut conn);
+    conn.handshake =
+        DumpHandMaker::new(role, &test_seeds().handmaker).expect("handshake must build");
+    conn
 }
 
 /// Read the observable state of a test connection.
@@ -179,6 +264,11 @@ pub fn snapshot(connection: &TestConn) -> ConnectionSnapshot {
         fback_queue_capacity: connection.fback_queue.capacity(),
         handshake_finished: connection.handshake_is_end(),
         was_killed: connection.was_killed,
+        peer_kill_received: connection.peer_kill_received,
+        close_request_counter: connection.close_request_counter,
+        close_request_acknowledged: connection.close_request_acknowledged,
+        final_close_received: connection.final_close_received,
+        completed_files_len: connection.completed_files.len(),
         intermediate_queue_active: connection
             .intermediate_questionable_packages_queue
             .is_some(),
@@ -586,7 +676,15 @@ mod tests {
         let payload: Rc<[u8]> = Rc::from(vec![1u8, 2, 3]);
         net.connection_mut(NodeId::A)
             .wait_queue
-            .push(7, 1.0, (0, 0, payload, true))
+            .push(
+                7,
+                1.0,
+                UnconfirmedPacket {
+                    attempts: 0,
+                    payload,
+                    is_fake: false,
+                },
+            )
             .unwrap();
 
         let after = net.snapshot(NodeId::A);

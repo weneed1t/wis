@@ -93,8 +93,11 @@ pub struct WsConnectParam {
     start_ms_latency: f32,
     latency_increase_coefficient: f32,
     max_num_attempts_resend_package: usize,
-    maximum_packet_delay_fback_coefficient: f32,
-    maximum_packet_delay_absolute_fback: f32,
+    /// Fixed delay before a clean fback queue is serialized.
+    ///
+    /// Units match `current_time` (currently milliseconds). The delay starts when the
+    /// first packet enters an empty fback queue; later packets do not move it.
+    sleep_time_fback: f32,
     ttl: Option<Ttl>,
     maximum_length_udp_queue_packages: usize,
     maximum_length_fback_queue_packages: usize,
@@ -129,8 +132,7 @@ impl WsConnectParam {
         min_ms_latency: f32,   //>0
         start_ms_latency: f32, //>0
         latency_increase_coefficient: f32,
-        maximum_packet_delay_fback_coefficient: f32,
-        maximum_packet_delay_absolute_fback: f32,
+        sleep_time_fback: f32, //>=0 and <= max_ms_latency
         ttl: Option<Ttl>,
         //rands
         percent_fake_any_packets: Option<f32>,
@@ -155,19 +157,21 @@ impl WsConnectParam {
             || !max_ms_latency.is_normal()
             || !start_ms_latency.is_normal()
             || !latency_increase_coefficient.is_normal()
-            || !maximum_packet_delay_absolute_fback.is_normal()
-            || !maximum_packet_delay_fback_coefficient.is_normal()
         {
             return Err("all f32 variables must be is_normal()".to_string());
+        }
+        if !sleep_time_fback.is_finite() {
+            return Err("sleep_time_fback must be finite".to_string());
         }
         if (min_ms_latency <= 0.0)
             || (max_ms_latency <= 0.0)
             || (start_ms_latency <= 0.0)
             || (latency_increase_coefficient <= 0.0)
-            || (maximum_packet_delay_absolute_fback < 0.0)
-            || (maximum_packet_delay_fback_coefficient <= 0.0)
         {
             return Err("all f32 variables must be greater than zero".to_string());
+        }
+        if sleep_time_fback < 0.0 {
+            return Err("sleep_time_fback must be non-negative".to_string());
         }
 
         if (maximum_length_udp_queue_packages < 1)
@@ -178,11 +182,9 @@ impl WsConnectParam {
             return Err("all usize variables must be greater than zero".to_string());
         }
 
-        if (latency_increase_coefficient > 1.0) || (maximum_packet_delay_fback_coefficient > 1.0) {
+        if latency_increase_coefficient > 1.0 {
             return Err(
-                "latency_increase_coefficient and maximum_packet_delay_fback_coefficient must be \
-                 less than or equal to 1.0"
-                    .to_string(),
+                "latency_increase_coefficient must be less than or equal to 1.0".to_string(),
             );
         }
 
@@ -282,13 +284,8 @@ impl WsConnectParam {
             (ctr_max_capacity_real, ctr_max_capacity_real_usize)
         };
 
-        if maximum_packet_delay_absolute_fback > max_ms_latency {
-            return Err(
-                "The variable maximum_packet_delay_absolute_fback must be no greater than \
-                 max_ms_latency For more information, see the description of this variable at the \
-                 beginning of the file."
-                    .to_string(),
-            );
+        if sleep_time_fback > max_ms_latency {
+            return Err("sleep_time_fback must be no greater than max_ms_latency".to_string());
         }
 
         //0 xor 0 == 0
@@ -374,8 +371,7 @@ impl WsConnectParam {
             latency_increase_coefficient,    //
             max_num_attempts_resend_package, //
             /**/
-            maximum_packet_delay_fback_coefficient, //
-            maximum_packet_delay_absolute_fback,
+            sleep_time_fback,
             /**/
             ttl, //
             /**/
@@ -443,13 +439,9 @@ impl WsConnectParam {
     pub fn max_num_attempts_resend_package(&self) -> usize {
         self.max_num_attempts_resend_package
     }
-    ///returns the corresponding value
-    pub fn maximum_packet_delay_fback_coefficient(&self) -> f32 {
-        self.maximum_packet_delay_fback_coefficient
-    }
-    ///returns the corresponding value
-    pub fn maximum_packet_delay_absolute_fback(&self) -> f32 {
-        self.maximum_packet_delay_absolute_fback
+    ///returns the fixed delay before a clean fback queue is serialized
+    pub fn sleep_time_fback(&self) -> f32 {
+        self.sleep_time_fback
     }
     ///returns the corresponding value
     pub fn ttl_max_start_cost(&self) -> Option<Ttl> {
@@ -503,8 +495,7 @@ pub struct WsConnectParamBuilder {
     min_ms_latency: f32,
     start_ms_latency: f32,
     latency_increase_coefficient: f32,
-    maximum_packet_delay_fback_coefficient: f32,
-    maximum_packet_delay_absolute_fback: f32,
+    sleep_time_fback: f32,
 
     // Fields with no defaults → must be set by the user
     maximum_length_udp_queue_packages: Option<usize>,
@@ -534,8 +525,7 @@ impl WsConnectParamBuilder {
             min_ms_latency: 2.0,
             start_ms_latency: 50.0,
             latency_increase_coefficient: 0.2,
-            maximum_packet_delay_fback_coefficient: 0.5,
-            maximum_packet_delay_absolute_fback: 20.0,
+            sleep_time_fback: 20.0,
             // Fields without defaults start as None
             maximum_length_udp_queue_packages: None,
             maximum_length_fback_queue_packages: None,
@@ -615,27 +605,13 @@ impl WsConnectParamBuilder {
         self.latency_increase_coefficient = value;
         self
     }
-    ///maximum_packet_delay_fback_coefficient This is the coefficient needed to calculate
-    /// how long</br>  to wait before sending a packet confirmation.</br>
-    ///  It must be greater than 0, but not greater than 1.0.</br>
-    ///  After the packet has been received by the recipient,</br>
-    ///  the recipient must send an fback confirmation packet,</br>
-    ///  but fback may contain several counters of received packets,</br>
-    ///  so the packet recipient waits for some time before sending the fback confirmation
-    /// packet,</br>  as it expects that more packets may arrive,</br>
-    ///  and the recipient will add several counters of received packets</br>
-    ///  to fback and send confirmation of several packets instead of one.</br></br>
-    ///The waiting time is calculated as</br>
-    pub fn maximum_packet_delay_fback_coefficient(mut self, value: f32) -> Self {
-        self.maximum_packet_delay_fback_coefficient = value;
-        self
-    }
-    //
-    ///see description maximum_packet_delay_fback_coefficient ^^^
-    ///This is the maximum absolute value that the fback packet will wait before being
-    /// sent. The value must be between 0 and max_ms_latency.
-    pub fn maximum_packet_delay_absolute_fback(mut self, value: f32) -> Self {
-        self.maximum_packet_delay_absolute_fback = value;
+    /// Fixed delay before a non-empty fback queue is serialized.
+    ///
+    /// The delay starts when the first packet enters a clean fback queue; later packets
+    /// do not reset it. The value must be finite, non-negative, and no greater than
+    /// `max_ms_latency`.
+    pub fn sleep_time_fback(mut self, value: f32) -> Self {
+        self.sleep_time_fback = value;
         self
     }
 
@@ -840,8 +816,7 @@ impl WsConnectParamBuilder {
             self.min_ms_latency,
             self.start_ms_latency,
             self.latency_increase_coefficient,
-            self.maximum_packet_delay_fback_coefficient,
-            self.maximum_packet_delay_absolute_fback,
+            self.sleep_time_fback,
             ttl,
             self.percent_fake_any_packets,
             self.length_trimming_range,
@@ -862,8 +837,7 @@ pub fn base_builder_pub(topo: PackTopology) -> WsConnectParamBuilder {
         .start_ms_latency(50.0)
         .latency_increase_coefficient(0.5)
         .max_num_attempts_resend_package(3)
-        .maximum_packet_delay_fback_coefficient(0.8)
-        .maximum_packet_delay_absolute_fback(80.0)
+        .sleep_time_fback(80.0)
         .maximum_length_udp_queue_packages(100)
         .maximum_length_fback_queue_packages(20)
         .maximum_length_queue_unconfirmed_packages(60)

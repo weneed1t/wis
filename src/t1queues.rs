@@ -1034,7 +1034,7 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
     }
 
     ///take an element by its id value and delete it from the table
-    fn get_removed_elem(
+    fn get_elem_and_remove(
         &mut self,
         id: u64,
     ) -> Result<Option<ElemMy<T, P>>, WisErr<String, String>> {
@@ -1113,7 +1113,7 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
         }
 
         //take an element by its id value and delete it from the table
-        let removed_elem = match self.get_removed_elem(id)? {
+        let removed_elem = match self.get_elem_and_remove(id)? {
             Some(elem) => elem,
             None => return Ok(None),
         };

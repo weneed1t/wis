@@ -1,0 +1,385 @@
+//! Timing-model tests for step 11_1: EMA instability, RTT/jitter, and RTO.
+//!
+//! These tests use only the deterministic harness and a virtual clock.
+
+#![allow(clippy::unwrap_used)]
+#![allow(clippy::float_cmp)]
+#![allow(clippy::as_conversions)]
+#![allow(clippy::arithmetic_side_effects)]
+#![allow(clippy::integer_division)]
+#![allow(clippy::indexing_slicing)]
+
+use std::rc::Rc;
+
+use crate::t5conn_new::UnconfirmedPacket;
+use crate::tests::harness_test::{TestConn, test_connection_with_fresh_handshake};
+use crate::tests::t5recv_helpers::{
+    NEW_KEY, build_packet, fback_payload, install_new_key, one_topology, parse_info, parsed_from,
+};
+use crate::w1types::{MyRole, PackType, Rcc};
+
+const NOW: f32 = 10.0;
+
+fn new_conn() -> TestConn {
+    test_connection_with_fresh_handshake(MyRole::Initiator, 1101)
+}
+
+fn write_body(conn: &mut TestConn, body: &[u8]) {
+    conn.file_splitter
+        .write_new_rc_file(Rcc::new(body.to_vec().into_boxed_slice()))
+        .unwrap();
+}
+
+fn expected_instability(share: f64) -> f32 {
+    share.clamp(0.0, 1.0) as f32
+}
+
+#[test]
+fn ema_span_matches_fback_queue_capacity() {
+    let conn = new_conn();
+    let capacity = conn.fback_queue.capacity() as f64;
+    assert_eq!(conn.f_resend_share_alpha(), 2.0 / (capacity + 1.0));
+}
+
+#[test]
+fn no_events_keep_instability_at_zero() {
+    let conn = new_conn();
+    assert_eq!(conn.f_resend_share_share(), 0.0);
+    assert_eq!(conn.network_unstability(), 0.0);
+}
+
+#[test]
+fn all_send_events_keep_instability_at_zero() {
+    let mut conn = new_conn();
+    for _ in 0..100 {
+        conn.f_record_send_event();
+    }
+    assert_eq!(conn.f_resend_share_share(), 0.0);
+    assert_eq!(conn.network_unstability(), 0.0);
+}
+
+#[test]
+fn all_resend_events_reach_one() {
+    let mut conn = new_conn();
+    for _ in 0..100 {
+        conn.f_record_resend_event();
+    }
+    assert_eq!(conn.f_resend_share_share(), 1.0);
+    assert_eq!(conn.network_unstability(), 1.0);
+    assert!(conn.network_unstability().is_finite());
+}
+
+#[test]
+fn mixed_events_follow_the_loss_fraction() {
+    let mut conn = new_conn();
+    // A 10-event cycle with 7 sends and 3 resends. Sampling at the end of a
+    // full cycle keeps the periodic EMA near the intended 30% share.
+    let cycle = [0u8, 1, 0, 1, 0, 0, 0, 0, 0, 1];
+    for _ in 0..1000 {
+        for event in cycle {
+            if event == 0 {
+                conn.f_record_send_event();
+            } else {
+                conn.f_record_resend_event();
+            }
+        }
+    }
+
+    let share = conn.f_resend_share_share();
+    assert!(
+        (share - 0.3).abs() < 0.01,
+        "EMA share should converge near 0.3, got {share}"
+    );
+    let expected = expected_instability(share);
+    assert!(
+        (conn.network_unstability() - expected).abs() < 1.0e-6,
+        "share={share} expected={expected} actual={}",
+        conn.network_unstability()
+    );
+    assert!(
+        (conn.network_unstability() - 0.3).abs() < 0.01,
+        "30% resend share must map to about 0.30, got {}",
+        conn.network_unstability()
+    );
+}
+
+#[test]
+fn hundred_sends_then_thirty_resends_match_the_ema_recurrence() {
+    let mut conn = new_conn();
+    let alpha = conn.f_resend_share_alpha();
+    let mut expected = 0.0;
+    let mut initialized = false;
+
+    for index in 0..130 {
+        let value = if index < 100 { 0.0 } else { 1.0 };
+        if !initialized {
+            expected = value;
+            initialized = true;
+        } else {
+            expected = (1.0 - alpha) * expected + alpha * value;
+        }
+        if index < 100 {
+            conn.f_record_send_event();
+        } else {
+            conn.f_record_resend_event();
+        }
+    }
+
+    let share = conn.f_resend_share_share();
+    assert_eq!(share, expected);
+    assert_eq!(conn.network_unstability(), expected_instability(share));
+    assert!(conn.network_unstability().is_finite());
+    assert!((0.0..=1.0).contains(&conn.network_unstability()));
+    // EMA is order-sensitive: 100 sends followed by 30 resends is not a 30% stream.
+    assert!(
+        share > 0.9,
+        "burst sequence should keep recent resends: {share}"
+    );
+}
+
+#[test]
+fn failed_send_data_does_not_feed_the_ema() {
+    let mut conn = new_conn();
+    conn.f_record_resend_event();
+    let before = conn.f_resend_share_share();
+
+    let capacity = conn.wait_queue.capacity();
+    for counter in 0..capacity {
+        conn.wait_queue
+            .push(
+                counter as u64,
+                0.0,
+                UnconfirmedPacket {
+                    attempts: 0,
+                    payload: Rc::from(Vec::<u8>::new().into_boxed_slice()),
+                    is_fake: false,
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(conn.wait_queue.elems_in_me(), capacity);
+
+    write_body(&mut conn, &[9u8; 64]);
+    let result = conn.send_data(Some(true), |_gate| Ok(()), NOW);
+    assert!(result.is_err(), "full wait_queue must reject send_data");
+    assert_eq!(conn.f_resend_share_share(), before);
+}
+
+#[test]
+fn successful_send_data_feeds_zero_for_real_and_fake_packets() {
+    for is_fake in [false, true] {
+        let mut conn = new_conn();
+        conn.f_record_resend_event();
+        let before = conn.f_resend_share_share();
+        assert_eq!(before, 1.0);
+
+        write_body(&mut conn, &[7u8; 64]);
+        let outcome = conn
+            .send_data(Some(!is_fake), |_gate| Ok(()), NOW)
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.is_fake, is_fake);
+
+        let after = conn.f_resend_share_share();
+        assert!(
+            after < before && after > 0.0,
+            "is_fake={is_fake} before={before} after={after}"
+        );
+    }
+}
+
+#[test]
+fn send_fback_does_not_feed_the_ema() {
+    let mut conn = new_conn();
+    conn.f_record_resend_event();
+    conn.fback_queue.push(0, 0.0).unwrap();
+    let before = conn.f_resend_share_share();
+
+    conn.send_fback(Some(true), |_gate| Ok(()), NOW)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(conn.f_resend_share_share(), before);
+}
+
+#[test]
+fn confirmation_timing_does_not_change_instability() {
+    let mut conn = new_conn();
+    conn.f_record_resend_event();
+    assert_eq!(conn.network_unstability(), 1.0);
+
+    conn.f_update_timing(100.0, 1, Some(50.0), 50.0);
+
+    assert_eq!(
+        conn.network_unstability(),
+        1.0,
+        "the old *= 0.5 placeholder must be gone"
+    );
+}
+
+#[test]
+fn stable_rtt_keeps_jitter_at_zero() {
+    let mut conn = new_conn();
+    let latency_before = conn.network_latency();
+    let srtt_before = conn.f_srtt();
+
+    conn.f_update_timing(100.0, 1, Some(50.0), 50.0);
+
+    assert_eq!(conn.f_srtt(), srtt_before);
+    assert_eq!(conn.network_jitter(), 0.0);
+    assert_eq!(conn.network_latency(), latency_before);
+}
+
+#[test]
+fn alternating_rtt_samples_raise_jitter_and_keep_rto_in_range() {
+    let mut conn = new_conn();
+    for sample in [10.0_f32, 100.0, 10.0, 100.0, 10.0, 100.0] {
+        let now = 100.0;
+        let p_my = 50.0;
+        let max_deadline = now - p_my - sample + conn.network_latency();
+        conn.f_update_timing(now, 1, Some(max_deadline), p_my);
+    }
+
+    assert!(conn.network_jitter() > 0.0);
+    assert!(conn.network_jitter().is_finite());
+    let min = conn.connect_param().min_ms_latency();
+    let max = conn.connect_param().max_ms_latency();
+    assert!(conn.network_latency() >= min);
+    assert!(conn.network_latency() <= max);
+}
+
+#[test]
+fn invalid_or_empty_rtt_samples_leave_timing_unchanged() {
+    let mut conn = new_conn();
+    let before = (
+        conn.f_srtt(),
+        conn.network_jitter(),
+        conn.network_latency(),
+        conn.network_unstability(),
+    );
+
+    let cases = [
+        (NOW, 0, Some(10.0), 5.0),
+        (f32::NAN, 1, Some(10.0), 5.0),
+        (NOW, 1, Some(10.0), f32::NAN),
+        (NOW, 1, Some(f32::INFINITY), 5.0),
+        (NOW, 1, None, 5.0),
+        (0.0, 1, Some(1000.0), 1000.0),
+    ];
+    for (now, removed, max, p_my) in cases {
+        conn.f_update_timing(now, removed, max, p_my);
+        assert_eq!(
+            (
+                conn.f_srtt(),
+                conn.network_jitter(),
+                conn.network_latency(),
+                conn.network_unstability(),
+            ),
+            before,
+            "now={now} removed={removed} max={max:?} p_my={p_my}"
+        );
+    }
+}
+
+#[test]
+fn rtt_samples_and_rto_are_clamped() {
+    let mut high = new_conn();
+    let high_before = high.network_latency();
+    high.f_update_timing(1000.0, 1, Some(0.0), 0.0);
+    let min = high.connect_param().min_ms_latency();
+    let max = high.connect_param().max_ms_latency();
+    assert!(high.f_srtt() >= min);
+    assert!(high.f_srtt() <= max);
+    assert!(high.network_latency() >= high_before);
+    assert!(high.network_latency() <= max);
+
+    let mut low = new_conn();
+    let low_before = low.network_latency();
+    let low_srtt_before = low.f_srtt();
+    low.f_update_timing(0.0, 1, Some(0.0), 40.0);
+    assert!(low.f_srtt() >= min);
+    assert!(low.f_srtt() <= max);
+    assert!(low.f_srtt() < low_srtt_before);
+    assert!(low.network_latency() >= min);
+    assert!(low.network_latency() <= max);
+
+    for _ in 0..100 {
+        low.f_update_timing(0.0, 1, Some(0.0), 40.0);
+    }
+    assert!(low.f_srtt() >= min);
+    assert!(low.network_latency() <= low_before);
+}
+
+#[test]
+fn loss_margin_raises_the_rto_target() {
+    let mut low = new_conn();
+    let mut high = new_conn();
+    high.f_record_resend_event();
+
+    low.f_update_timing(100.0, 1, Some(50.0), 50.0);
+    high.f_update_timing(100.0, 1, Some(50.0), 50.0);
+
+    assert!(
+        high.network_latency() > low.network_latency(),
+        "high instability should raise the target: high={} low={}",
+        high.network_latency(),
+        low.network_latency()
+    );
+}
+
+#[test]
+fn resend_scan_backoff_is_applied_once() {
+    let mut conn = new_conn();
+    let before = conn.network_latency();
+    let coefficient = conn.connect_param().latency_increase_coefficient();
+
+    conn.f_record_resend_scan();
+    let expected = (before * (1.0 + coefficient)).clamp(
+        conn.connect_param().min_ms_latency(),
+        conn.connect_param().max_ms_latency(),
+    );
+    assert_eq!(conn.network_latency(), expected);
+}
+
+#[test]
+fn authenticated_fback_updates_rtt_and_jitter() {
+    let mut conn = new_conn();
+    conn.f_record_resend_event();
+    let share_before = conn.f_resend_share_share();
+    install_new_key(&mut conn, &NEW_KEY, None);
+    conn.wait_queue
+        .push(
+            0,
+            0.0,
+            UnconfirmedPacket {
+                attempts: 0,
+                payload: Rc::from(vec![1u8].into_boxed_slice()),
+                is_fake: false,
+            },
+        )
+        .unwrap();
+
+    let srtt_before = conn.f_srtt();
+    let jitter_before = conn.network_jitter();
+    let payload = fback_payload(&[0]);
+    let mut bytes = build_packet(
+        1,
+        PackType::Fback,
+        false,
+        false,
+        false,
+        false,
+        &NEW_KEY,
+        &payload,
+    );
+    let topology = one_topology();
+    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let parsed = parsed_from(&mut bytes, &topology, info);
+
+    let outcome = conn.recv_data(parsed).unwrap();
+    assert!(outcome.fback_processed);
+    assert!(conn.wait_queue.elems_in_me() == 0);
+    assert!(conn.f_srtt() > srtt_before);
+    assert!(conn.network_jitter() > jitter_before);
+    assert_eq!(conn.f_resend_share_share(), share_before);
+}

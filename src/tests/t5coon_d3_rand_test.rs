@@ -162,8 +162,54 @@ mod tests {
         assert!(!cp.need_init_random());
 
         assert_eq!(
-            get_pack_len_and_is_fake(&cp, None, false, &77, &13, None, None).unwrap(),
-            (77, false)
+            get_pack_len_and_is_fake(&cp, None, None, false, &77, &13, None, None).unwrap(),
+            (77, false, false)
+        );
+    }
+
+    #[test]
+    fn forced_fake_wins_over_disabled_random() {
+        let mut temp = fast_wconn_maker().connect_param().as_ref().clone();
+        temp.need_use_random.percent_fake_any_packets = None;
+        temp.need_use_random.length_trimming_range = None;
+
+        assert_eq!(
+            get_pack_len_and_is_fake(&temp, Some(false), Some(100), true, &77, &13, None, None)
+                .unwrap(),
+            (0, true, false)
+        );
+    }
+
+    #[test]
+    fn forced_length_bypasses_random_without_padding() {
+        let mut temp = fast_wconn_maker().connect_param().as_ref().clone();
+        temp.need_use_random.percent_fake_any_packets = None;
+        temp.need_use_random.length_trimming_range = Some(500);
+
+        assert_eq!(
+            get_pack_len_and_is_fake(&temp, Some(true), Some(120), true, &100, &13, None, None)
+                .unwrap(),
+            (120, false, false)
+        );
+    }
+
+    #[test]
+    fn forced_length_above_free_zone_is_error() {
+        let temp = fast_wconn_maker().connect_param().as_ref().clone();
+        let free_zone = temp.mtu().checked_sub(13).unwrap();
+
+        assert!(
+            get_pack_len_and_is_fake(
+                &temp,
+                Some(true),
+                Some(free_zone + 1),
+                true,
+                &10,
+                &13,
+                None,
+                None
+            )
+            .is_err()
         );
     }
 }
