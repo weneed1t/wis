@@ -12,6 +12,7 @@
 
 use crate::t1dumb_srct::{DumpEnc, DumpEndCrypt, DumpNonser};
 use crate::t1fields::crypt;
+use crate::t1queues::WSFbackQueue;
 use crate::t5conn_new::{FBACK_START_CTR, add_two};
 use crate::t5connecta::{PayloadErr, PayloadSource, SendKind, SendOutcome, get_any_payload};
 use crate::tests::harness_test::{TestConn, test_connection_with_trim, test_param};
@@ -165,6 +166,7 @@ fn fake_fback_preserves_queue_and_has_no_payload() {
     let mut conn = new_conn(None);
     fill_fback(&mut conn, QueueState::Many);
     let before = conn.fback_queue.test_get_state();
+    let first_before = conn.fback_queue.first_p_in_queue();
 
     let outcome = conn
         .send_fback(Some(false), |_gate| Ok(()), NOW)
@@ -175,6 +177,7 @@ fn fake_fback_preserves_queue_and_has_no_payload() {
     assert_eq!(outcome.sent_len, fback_overhead(&conn));
     assert_eq!(conn.my_ctr_fback(), FBACK_START_CTR + 2);
     assert_eq!(conn.fback_queue.test_get_state(), before);
+    assert_eq!(conn.fback_queue.first_p_in_queue(), first_before);
     assert_eq!(conn.fback_queue.elems_in_me(), 3);
     assert!(conn.wait_queue.is_empty());
 }
@@ -271,6 +274,7 @@ fn failed_build_restores_fback_queue_and_counter() {
     let mut conn = new_conn(None);
     fill_fback(&mut conn, QueueState::Many);
     let before = conn.fback_queue.test_get_state();
+    let first_before = conn.fback_queue.first_p_in_queue();
     conn.fuck_mut_struct.get_mut().crc_gener = None;
 
     let error = conn
@@ -284,6 +288,7 @@ fn failed_build_restores_fback_queue_and_counter() {
         )
     );
     assert_eq!(conn.fback_queue.test_get_state(), before);
+    assert_eq!(conn.fback_queue.first_p_in_queue(), first_before);
     assert_eq!(conn.fback_queue.elems_in_me(), 3);
     assert_eq!(conn.my_ctr_fback(), FBACK_START_CTR);
     assert!(conn.wait_queue.is_empty());
@@ -322,6 +327,28 @@ fn fback_counter_progression_is_odd_and_increases_by_two() {
         assert_eq!(conn.my_ctr_fback() & 1, 1);
         assert!(conn.wait_queue.is_empty());
     }
+}
+
+#[test]
+fn fback_serializes_hold_time_from_first_arrival() {
+    let mut conn = new_conn(None);
+    install_test_key(&mut conn);
+    conn.fback_queue.push(0, NOW - 10.0).unwrap();
+    conn.fback_queue.push(2, NOW - 1.0).unwrap();
+    assert_eq!(conn.fback_queue.first_p_in_queue(), Some(NOW - 10.0));
+
+    let serialized_len = conn.fback_queue.payload_len_in_bytes().unwrap();
+    let outcome = conn
+        .send_fback(Some(true), |_gate| Ok(()), NOW)
+        .unwrap()
+        .unwrap();
+    let payload = decrypt_fback_payload(&conn, &outcome, FBACK_START_CTR, serialized_len);
+    let counter_len = fback_topology(&conn).counter_slice().unwrap().2;
+    let (hold_time, _) =
+        WSFbackQueue::<f32>::split_byte_ctrs_pack_to_slice(&payload, counter_len, None).unwrap();
+
+    assert_eq!(hold_time, 10.0);
+    assert!(conn.fback_queue.is_empty());
 }
 
 #[test]

@@ -242,7 +242,10 @@ pub struct SendOutcome {
     pub is_fake: bool,
     /// Send path that produced the packet.
     pub sent_kind: SendKind,
-    /// Absolute time of the next retransmission, when the packet is reliable.
+    /// Absolute effective time of the next retransmission, when the packet is reliable.
+    ///
+    /// This includes `sleep_time_fback` and `rto_noise_filtering`; the raw RTO stored
+    /// in `wait_queue` includes neither.
     pub next_resend_at: Option<f64>,
 }
 #[cfg(debug_assertions)]

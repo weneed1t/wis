@@ -102,8 +102,19 @@ impl_ws_connection! {
         self.advance_handshake_after_empty_file()?;
 
         self.record_send();
-        outcome.next_resend_at = Some(f64::from(p_order));
+        outcome.next_resend_at = Some(f64::from(self.effective_resend_deadline(p_order)));
         Ok(Some(outcome))
+    }
+
+    /// Effective resend time: the raw RTO deadline plus batching and noise guards.
+    ///
+    /// `wait_queue` keeps the raw RTO in `p_order`. `sleep_time_fback` and
+    /// `rto_noise_filtering` are added only when deciding when a resend may actually
+    /// leave the library; neither is part of the stored RTO or the fback deadline.
+    fn effective_resend_deadline(&self, p_order: f32) -> f32 {
+        p_order
+            + self.connect_param().sleep_time_fback()
+            + self.connect_param().rto_noise_filtering()
     }
 
     /// Record one successful normal data send in the resend/send EMA.
@@ -426,11 +437,15 @@ impl_ws_connection! {
         result
     }
 
-    /// Retransmit every data packet whose retransmission time has expired.
+    /// Retransmit every data packet whose effective retransmission time has expired.
     ///
-    /// Packets keep their original counter and fake/real identity. A successful
-    /// resend removes and reinserts exactly one queue entry with an incremented
-    /// attempt count. The hint is the last successfully reinserted priority.
+    /// A packet is due when
+    /// `p_order + sleep_time_fback + rto_noise_filtering <= current_time`. The stored
+    /// `p_order` remains the raw RTO deadline; the two guards give the fback batch time
+    /// to return and absorb timer noise before an unnecessary resend is attempted.
+    /// Packets keep their original counter and fake/real identity. A successful resend
+    /// removes and reinserts exactly one queue entry with an incremented attempt count.
+    /// The hint is the effective deadline of the last successfully reinserted packet.
     pub fn send_resending<F>(
         &mut self,
         _force_no_edit_pack_type: Option<bool>,
@@ -453,8 +468,11 @@ impl_ws_connection! {
         due: &mut Vec<(u64, f32, UnconfirmedPacket)>,
         curent_time: f32,
     ) -> Result<Option<SendOutcome>, WTypeErr> {
+        let due_limit = curent_time
+            - self.connect_param().sleep_time_fback()
+            - self.connect_param().rto_noise_filtering();
         self.wait_queue
-            .get_elements_to(curent_time, Some(due))
+            .get_elements_to(due_limit, Some(due))
             .map_err(|error| {
                 WTypeErr::WorkTimeErr(format!("wait_queue.get_elements_to: {error:?}"))
             })?;
@@ -497,9 +515,11 @@ impl_ws_connection! {
                 .attempts
                 .checked_add(1)
                 .ok_or_else(|| WTypeErr::WorkTimeErr("resend attempts overflow".to_string()))?;
+            // Keep the queue priority as the raw RTO; the effective resend time adds
+            // sleep_time_fback + rto_noise_filtering for the public hint and due scan.
             let p_order = curent_time + self.network_latency;
             self.push_wait_packet(*ctr, p_order, stored)?;
-            outcome.next_resend_at = Some(f64::from(p_order));
+            outcome.next_resend_at = Some(f64::from(self.effective_resend_deadline(p_order)));
             last_reinserted = Some(outcome);
         }
 

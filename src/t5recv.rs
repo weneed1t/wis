@@ -252,9 +252,11 @@ impl_ws_connection! {
         if free == 0 {
             return Err(WTypeErr::WorkTimeErr("fback_queue is full".to_string()));
         }
-        let p_order = current_time + self.network_latency;
+        // Store raw local arrival time. The fback hold time is measured from the
+        // first packet in the batch, so adding network_latency here would make the
+        // receiver-side wait appear shorter by one one-way latency.
         self.fback_queue
-            .push(counter, p_order)
+            .push(counter, current_time)
             .map_err(|error| map_wis_err("fback_queue.push", error))?;
 
         if head.is_kill() {
@@ -294,7 +296,7 @@ impl_ws_connection! {
                     )
                 })?
                 .2;
-            let (removed, _min, max_removed, p_my) =
+            let (removed, min_removed, _max_removed, p_my) =
                 WSFbackQueue::<f32>::delete_ctrs_in_byte_pack_from_ws_wait_queue(
                     &payload,
                     counter_len,
@@ -303,12 +305,7 @@ impl_ws_connection! {
                 .map_err(|error| map_wis_err("fback payload", error))?;
 
             if removed > 0 {
-                self.update_timing_on_confirmation(
-                    current_time,
-                    removed,
-                    max_removed,
-                    p_my,
-                );
+                self.update_timing_on_confirmation(current_time, removed, min_removed, p_my);
             }
         }
 
@@ -326,27 +323,30 @@ impl_ws_connection! {
 
     /// Update RTT/jitter/RTO from one authenticated fback confirmation.
     ///
-    /// The sample is derived from the largest removed wait-queue deadline and the
-    /// timestamp delta carried by the fback payload. Invalid or negative samples leave
-    /// `srtt`, `jitter`, and `network_latency` unchanged.
+    /// The sample is derived from the earliest removed wait-queue deadline and the
+    /// fback hold time carried by the payload. The hold time is measured from the
+    /// first packet that arrived in the batch, so the earliest send deadline is the
+    /// closest available raw timestamp; it matches exactly for in-order delivery.
+    /// Invalid or negative samples leave `srtt`, `jitter`, and `network_latency`
+    /// unchanged.
     fn update_timing_on_confirmation(
         &mut self,
         now: f32,
         removed: usize,
-        max_removed_deadline: Option<f32>,
+        min_removed_deadline: Option<f32>,
         p_my: f32,
     ) {
         if removed == 0 {
             return;
         }
-        let Some(max_deadline) = max_removed_deadline else {
+        let Some(min_deadline) = min_removed_deadline else {
             return;
         };
-        if !now.is_finite() || !p_my.is_finite() || !max_deadline.is_finite() {
+        if !now.is_finite() || !p_my.is_finite() || !min_deadline.is_finite() {
             return;
         }
 
-        let sample = now - p_my - max_deadline + self.network_latency;
+        let sample = now - p_my - min_deadline + self.network_latency;
         if !sample.is_finite() || sample < 0.0 {
             return;
         }
@@ -381,10 +381,10 @@ impl_ws_connection! {
         &mut self,
         now: f32,
         removed: usize,
-        max_removed_deadline: Option<f32>,
+        min_removed_deadline: Option<f32>,
         p_my: f32,
     ) {
-        self.update_timing_on_confirmation(now, removed, max_removed_deadline, p_my);
+        self.update_timing_on_confirmation(now, removed, min_removed_deadline, p_my);
     }
 
     /// Whether every data counter through an observed close request has arrived in order.

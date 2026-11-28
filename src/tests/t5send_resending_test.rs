@@ -17,7 +17,8 @@ use crate::t1fields::{crypt, get_counter};
 use crate::t5conn_new::UnconfirmedPacket;
 use crate::t5connecta::{SendKind, SendOutcome};
 use crate::tests::harness_test::{
-    TestConn, test_connection, test_connection_with_random, test_param,
+    TestConn, test_connection, test_connection_with_random, test_connection_with_sleep_time_fback,
+    test_connection_with_timing, test_param,
 };
 use crate::w1types::{Cryptlag, EncWis, MyRole, PackType, PackTypeGroup, WTypeErr};
 
@@ -39,6 +40,19 @@ enum FakeMode {
 
 fn new_conn() -> TestConn {
     test_connection(MyRole::Initiator, 3001)
+}
+
+fn new_conn_with_sleep(sleep_time_fback: f32) -> TestConn {
+    test_connection_with_sleep_time_fback(MyRole::Initiator, 3001, sleep_time_fback)
+}
+
+fn new_conn_with_timing(sleep_time_fback: f32, rto_noise_filtering: f32) -> TestConn {
+    test_connection_with_timing(
+        MyRole::Initiator,
+        3001,
+        sleep_time_fback,
+        rto_noise_filtering,
+    )
 }
 
 fn data_overhead(conn: &TestConn) -> usize {
@@ -215,6 +229,65 @@ fn one_due_real_packet_is_resent_with_same_counter() {
     let (ctr, pack_type) = get_counter(&plain, &topology, 0, 0).unwrap();
     assert_eq!(ctr, 0);
     assert_eq!(pack_type, PackType::Data);
+}
+
+#[test]
+fn resend_due_uses_p_order_plus_sleep_time_fback() {
+    const SLEEP: f32 = 20.0;
+    let mut conn = new_conn_with_sleep(SLEEP);
+    let latency = conn.network_latency();
+    push_packet(&mut conn, 0, 50.0, 0, 4, false);
+
+    for now in [50.0, 69.0] {
+        let outcome = conn.send_resending(None, |_gate| Ok(()), now).unwrap();
+        assert!(
+            outcome.is_none(),
+            "raw RTO is expired at {now}, but p_order + sleep_time_fback is not"
+        );
+    }
+
+    let outcome = conn
+        .send_resending(None, |_gate| Ok(()), 70.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        outcome.next_resend_at,
+        Some(f64::from(70.0 + latency + SLEEP))
+    );
+
+    let (p_order, stored) = queue_entry(&mut conn, 0).unwrap();
+    assert_eq!(p_order, 70.0 + latency);
+    assert_eq!(stored.attempts, 1);
+}
+
+#[test]
+fn resend_due_uses_p_order_plus_sleep_and_noise_filtering() {
+    const SLEEP: f32 = 20.0;
+    const NOISE: f32 = 5.0;
+    let mut conn = new_conn_with_timing(SLEEP, NOISE);
+    let latency = conn.network_latency();
+    push_packet(&mut conn, 0, 50.0, 0, 4, false);
+
+    for now in [50.0, 69.0, 74.0] {
+        let outcome = conn.send_resending(None, |_gate| Ok(()), now).unwrap();
+        assert!(
+            outcome.is_none(),
+            "raw RTO plus guards is not expired at {now}"
+        );
+    }
+
+    let outcome = conn
+        .send_resending(None, |_gate| Ok(()), 75.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        outcome.next_resend_at,
+        Some(f64::from(75.0 + latency + SLEEP + NOISE))
+    );
+
+    let (p_order, stored) = queue_entry(&mut conn, 0).unwrap();
+    assert_eq!(p_order, 75.0 + latency);
+    assert_eq!(stored.attempts, 1);
 }
 
 #[test]

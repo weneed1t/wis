@@ -1024,6 +1024,84 @@ mod all_test {
             assert_eq!(p.max_ms_latency(), 111.0);
             assert_eq!(p.sleep_time_fback(), 8.0);
         }
+
+        #[test]
+        fn rto_noise_filtering_default_is_zero() {
+            let topo = __warning_get_topol(Some(1), 50, None);
+            let p = base_builder(topo).build().unwrap();
+            assert_eq!(p.rto_noise_filtering(), 0.0);
+        }
+
+        #[test]
+        fn rto_noise_filtering_accepts_zero_mid_and_half_max() {
+            let topo = __warning_get_topol(Some(1), 50, None);
+
+            for value in [0.0, 2.0, 50.0] {
+                let p = base_builder(topo.clone())
+                    .rto_noise_filtering(value)
+                    .build()
+                    .unwrap_or_else(|error| panic!("rto_noise_filtering={value}: {error}"));
+                assert_eq!(
+                    p.rto_noise_filtering(),
+                    value,
+                    "rto_noise_filtering={value}"
+                );
+            }
+        }
+
+        #[test]
+        fn rto_noise_filtering_rejects_negative() {
+            let topo = __warning_get_topol(Some(1), 50, None);
+            let error = base_builder(topo)
+                .rto_noise_filtering(-0.1)
+                .build()
+                .unwrap_err();
+            assert_eq!(error, "rto_noise_filtering must be non-negative");
+        }
+
+        #[test]
+        fn rto_noise_filtering_rejects_nan_and_infinity() {
+            let topo = __warning_get_topol(Some(1), 50, None);
+
+            for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let error = base_builder(topo.clone())
+                    .rto_noise_filtering(value)
+                    .build()
+                    .unwrap_err();
+                assert_eq!(
+                    error, "rto_noise_filtering must be finite",
+                    "rto_noise_filtering={value}"
+                );
+            }
+        }
+
+        #[test]
+        fn rto_noise_filtering_rejects_above_half_max_latency() {
+            let topo = __warning_get_topol(Some(1), 50, None);
+            let error = base_builder(topo)
+                .max_ms_latency(100.0)
+                .rto_noise_filtering(50.1)
+                .build()
+                .unwrap_err();
+            assert_eq!(
+                error,
+                "rto_noise_filtering must be no greater than half of max_ms_latency"
+            );
+        }
+
+        #[test]
+        fn rto_noise_filtering_works_with_different_max_latency() {
+            let topo = __warning_get_topol(Some(1), 50, None);
+            let p = base_builder(topo)
+                .max_ms_latency(111.0)
+                .min_ms_latency(10.0)
+                .start_ms_latency(50.0)
+                .rto_noise_filtering(55.5)
+                .build()
+                .unwrap();
+            assert_eq!(p.max_ms_latency(), 111.0);
+            assert_eq!(p.rto_noise_filtering(), 55.5);
+        }
     }
 
     mod tests_adaptation_coefficients {

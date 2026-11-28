@@ -98,6 +98,13 @@ pub struct WsConnectParam {
     /// Units match `current_time` (currently milliseconds). The delay starts when the
     /// first packet enters an empty fback queue; later packets do not move it.
     sleep_time_fback: f32,
+    /// Extra guard time added to the effective resend deadline.
+    ///
+    /// This value filters scheduling noise: it is not part of the raw RTO stored in
+    /// `wait_queue.p_order`, and it is not added to the fback deadline. Units match
+    /// `current_time` (currently milliseconds). Must be finite, non-negative, and no
+    /// greater than half of `max_ms_latency`.
+    rto_noise_filtering: f32,
     ttl: Option<Ttl>,
     maximum_length_udp_queue_packages: usize,
     maximum_length_fback_queue_packages: usize,
@@ -132,7 +139,8 @@ impl WsConnectParam {
         min_ms_latency: f32,   //>0
         start_ms_latency: f32, //>0
         latency_increase_coefficient: f32,
-        sleep_time_fback: f32, //>=0 and <= max_ms_latency
+        sleep_time_fback: f32,    //>=0 and <= max_ms_latency
+        rto_noise_filtering: f32, //>=0 and <= max_ms_latency / 2
         ttl: Option<Ttl>,
         //rands
         percent_fake_any_packets: Option<f32>,
@@ -172,6 +180,12 @@ impl WsConnectParam {
         }
         if sleep_time_fback < 0.0 {
             return Err("sleep_time_fback must be non-negative".to_string());
+        }
+        if !rto_noise_filtering.is_finite() {
+            return Err("rto_noise_filtering must be finite".to_string());
+        }
+        if rto_noise_filtering < 0.0 {
+            return Err("rto_noise_filtering must be non-negative".to_string());
         }
 
         if (maximum_length_udp_queue_packages < 1)
@@ -287,6 +301,11 @@ impl WsConnectParam {
         if sleep_time_fback > max_ms_latency {
             return Err("sleep_time_fback must be no greater than max_ms_latency".to_string());
         }
+        if rto_noise_filtering > max_ms_latency / 2.0 {
+            return Err(
+                "rto_noise_filtering must be no greater than half of max_ms_latency".to_string(),
+            );
+        }
 
         //0 xor 0 == 0
         //1 xor 1 == 0
@@ -372,6 +391,7 @@ impl WsConnectParam {
             max_num_attempts_resend_package, //
             /**/
             sleep_time_fback,
+            rto_noise_filtering,
             /**/
             ttl, //
             /**/
@@ -443,6 +463,10 @@ impl WsConnectParam {
     pub fn sleep_time_fback(&self) -> f32 {
         self.sleep_time_fback
     }
+    ///returns the extra guard time added to the effective resend deadline
+    pub fn rto_noise_filtering(&self) -> f32 {
+        self.rto_noise_filtering
+    }
     ///returns the corresponding value
     pub fn ttl_max_start_cost(&self) -> Option<Ttl> {
         self.ttl
@@ -496,6 +520,7 @@ pub struct WsConnectParamBuilder {
     start_ms_latency: f32,
     latency_increase_coefficient: f32,
     sleep_time_fback: f32,
+    rto_noise_filtering: f32,
 
     // Fields with no defaults → must be set by the user
     maximum_length_udp_queue_packages: Option<usize>,
@@ -526,6 +551,7 @@ impl WsConnectParamBuilder {
             start_ms_latency: 50.0,
             latency_increase_coefficient: 0.2,
             sleep_time_fback: 20.0,
+            rto_noise_filtering: 0.0,
             // Fields without defaults start as None
             maximum_length_udp_queue_packages: None,
             maximum_length_fback_queue_packages: None,
@@ -612,6 +638,16 @@ impl WsConnectParamBuilder {
     /// `max_ms_latency`.
     pub fn sleep_time_fback(mut self, value: f32) -> Self {
         self.sleep_time_fback = value;
+        self
+    }
+    /// Extra guard time added to the effective resend deadline.
+    ///
+    /// This filters scheduler/timer noise without changing the raw RTO stored in the
+    /// wait queue and without delaying fback serialization. The value must be finite,
+    /// non-negative, and no greater than half of `max_ms_latency`. The default is
+    /// `0.0`; `1.0..=5.0` is a reasonable range for millisecond clocks.
+    pub fn rto_noise_filtering(mut self, value: f32) -> Self {
+        self.rto_noise_filtering = value;
         self
     }
 
@@ -817,6 +853,7 @@ impl WsConnectParamBuilder {
             self.start_ms_latency,
             self.latency_increase_coefficient,
             self.sleep_time_fback,
+            self.rto_noise_filtering,
             ttl,
             self.percent_fake_any_packets,
             self.length_trimming_range,
@@ -837,7 +874,9 @@ pub fn base_builder_pub(topo: PackTopology) -> WsConnectParamBuilder {
         .start_ms_latency(50.0)
         .latency_increase_coefficient(0.5)
         .max_num_attempts_resend_package(3)
-        .sleep_time_fback(80.0)
+        // Legacy send/resend fixtures use an immediate fback deadline. Tests that
+        // exercise batching override this with an explicit nonzero value.
+        .sleep_time_fback(0.0)
         .maximum_length_udp_queue_packages(100)
         .maximum_length_fback_queue_packages(20)
         .maximum_length_queue_unconfirmed_packages(60)

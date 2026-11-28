@@ -174,11 +174,7 @@ pub fn test_param_with_trim(length_trimming_range: Option<usize>) -> t4param::Ws
     test_param_with_random(None, length_trimming_range)
 }
 
-/// Build the shared deterministic parameters with optional random send settings.
-pub fn test_param_with_random(
-    percent_fake_any_packets: Option<f32>,
-    length_trimming_range: Option<usize>,
-) -> t4param::WsConnectParam {
+fn test_param_builder() -> t4param::WsConnectParamBuilder {
     let fields = vec![
         PackFields::Counter(7),
         PackFields::IdConnect(6),
@@ -189,10 +185,37 @@ pub fn test_param_with_random(
     let topology = PackTopology::new(5, &fields, true, false).expect("test topology must build");
     let ttl = Ttl::new(100, -1, 20, false).expect("test ttl must build");
 
-    t4param::base_builder_pub(topology)
-        .ttl_max_start_cost(ttl)
+    t4param::base_builder_pub(topology).ttl_max_start_cost(ttl)
+}
+
+/// Build the shared deterministic parameters with optional random send settings.
+pub fn test_param_with_random(
+    percent_fake_any_packets: Option<f32>,
+    length_trimming_range: Option<usize>,
+) -> t4param::WsConnectParam {
+    test_param_builder()
         .percent_fake_any_packets(percent_fake_any_packets)
         .length_trimming_range(length_trimming_range)
+        .build()
+        .expect("test connection parameters must build")
+}
+
+/// Build deterministic parameters with an explicit fback batching delay.
+pub fn test_param_with_sleep_time_fback(sleep_time_fback: f32) -> t4param::WsConnectParam {
+    test_param_builder()
+        .sleep_time_fback(sleep_time_fback)
+        .build()
+        .expect("test connection parameters must build")
+}
+
+/// Build deterministic parameters with explicit fback and resend-noise guards.
+pub fn test_param_with_timing(
+    sleep_time_fback: f32,
+    rto_noise_filtering: f32,
+) -> t4param::WsConnectParam {
+    test_param_builder()
+        .sleep_time_fback(sleep_time_fback)
+        .rto_noise_filtering(rto_noise_filtering)
         .build()
         .expect("test connection parameters must build")
 }
@@ -211,6 +234,22 @@ pub fn test_connection_with_trim(
     test_connection_with_random(role, metal_id, None, length_trimming_range)
 }
 
+fn test_connection_with_param(
+    param: &t4param::WsConnectParam,
+    role: MyRole,
+    metal_id: u64,
+) -> TestConn {
+    let seeds = test_seeds();
+    let identified = Identified {
+        my_metall_id: metal_id,
+        my_s_r_id: None,
+        id_conn: Some((999, role)),
+    };
+
+    <TestConn>::new(param, &[1, 1, 1, 1], role, &seeds, &identified)
+        .expect("test connection must build")
+}
+
 /// Build one deterministic endpoint with caller-selected random send settings.
 pub fn test_connection_with_random(
     role: MyRole,
@@ -219,15 +258,28 @@ pub fn test_connection_with_random(
     length_trimming_range: Option<usize>,
 ) -> TestConn {
     let param = test_param_with_random(percent_fake_any_packets, length_trimming_range);
-    let seeds = test_seeds();
-    let identified = Identified {
-        my_metall_id: metal_id,
-        my_s_r_id: None,
-        id_conn: Some((999, role)),
-    };
+    test_connection_with_param(&param, role, metal_id)
+}
 
-    <TestConn>::new(&param, &[1, 1, 1, 1], role, &seeds, &identified)
-        .expect("test connection must build")
+/// Build one deterministic endpoint with an explicit fback batching delay.
+pub fn test_connection_with_sleep_time_fback(
+    role: MyRole,
+    metal_id: u64,
+    sleep_time_fback: f32,
+) -> TestConn {
+    let param = test_param_with_sleep_time_fback(sleep_time_fback);
+    test_connection_with_param(&param, role, metal_id)
+}
+
+/// Build one deterministic endpoint with explicit fback and resend-noise guards.
+pub fn test_connection_with_timing(
+    role: MyRole,
+    metal_id: u64,
+    sleep_time_fback: f32,
+    rto_noise_filtering: f32,
+) -> TestConn {
+    let param = test_param_with_timing(sleep_time_fback, rto_noise_filtering);
+    test_connection_with_param(&param, role, metal_id)
 }
 
 /// Remove any queued outgoing file, including the initiator's initial handshake file.
@@ -242,6 +294,34 @@ pub fn clear_send_file(conn: &mut TestConn) {
 /// "handshake not advanced yet" baseline. Construction itself is tested separately.
 pub fn test_connection_with_fresh_handshake(role: MyRole, metal_id: u64) -> TestConn {
     let mut conn = test_connection(role, metal_id);
+    clear_send_file(&mut conn);
+    conn.handshake =
+        DumpHandMaker::new(role, &test_seeds().handmaker).expect("handshake must build");
+    conn
+}
+
+/// Build a fresh-handshake endpoint with an explicit fback batching delay.
+pub fn test_connection_with_fresh_handshake_and_sleep(
+    role: MyRole,
+    metal_id: u64,
+    sleep_time_fback: f32,
+) -> TestConn {
+    let mut conn = test_connection_with_sleep_time_fback(role, metal_id, sleep_time_fback);
+    clear_send_file(&mut conn);
+    conn.handshake =
+        DumpHandMaker::new(role, &test_seeds().handmaker).expect("handshake must build");
+    conn
+}
+
+/// Build a fresh-handshake endpoint with fback and resend-noise guards.
+pub fn test_connection_with_fresh_handshake_and_timing(
+    role: MyRole,
+    metal_id: u64,
+    sleep_time_fback: f32,
+    rto_noise_filtering: f32,
+) -> TestConn {
+    let mut conn =
+        test_connection_with_timing(role, metal_id, sleep_time_fback, rto_noise_filtering);
     clear_send_file(&mut conn);
     conn.handshake =
         DumpHandMaker::new(role, &test_seeds().handmaker).expect("handshake must build");

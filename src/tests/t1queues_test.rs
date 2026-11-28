@@ -1275,8 +1275,8 @@ mod test_recv_queue_ctrs {
                     test_me.push(x.1, 0.2 * x.1 as f64).unwrap();
                     assert_eq!(test_me.free_space().unwrap(), 500 - 1 - x.0, "assert №9");
                     assert_eq!(
-                        test_me.get_min_max_and_max_p(),
-                        (iterata_ma, x.1, Some(0.2 * x.1 as f64)),
+                        test_me.get_min_max_and_first_p(),
+                        (iterata_ma, x.1, Some(0.2 * iterata_ma as f64)),
                         "assert №10"
                     );
                     assert_eq!(test_me.elems_in_me(), x.0 + 1, "assert №11");
@@ -1290,13 +1290,20 @@ mod test_recv_queue_ctrs {
 
                 assert_eq!(test_me.elems_in_me(), 256, "assert №13");
 
-                let p_in_test_me = test_me.get_min_max_and_max_p().2.unwrap();
+                let p_in_test_me = test_me.get_min_max_and_first_p().2.unwrap();
                 assert!(!test_me.is_empty(), "assert № 01 17");
 
-                let my_cur_p = test_me.get_min_max_and_max_p().2.unwrap();
+                let my_cur_p = test_me.get_min_max_and_first_p().2.unwrap();
                 {
                     let test_is = test_me.clone();
-                    let eps = my_cur_p.abs() * 0.01; // 1 %
+                    // The first arrival time can be exactly zero (iterata_ma == 0),
+                    // so use a positive step in that case to keep the below/above
+                    // boundary assertions meaningful.
+                    let eps = if my_cur_p.abs() > 0.0 {
+                        my_cur_p.abs() * 0.01 // 1 %
+                    } else {
+                        1.0
+                    };
                     let is_ok1 = test_is.clone().get_ctrs_as_byte_pack_vec(my_cur_p);
                     let is_ok2 = test_is.clone().get_ctrs_as_byte_pack_vec(my_cur_p - eps);
                     let is_err = test_is.clone().get_ctrs_as_byte_pack_vec(my_cur_p + eps);
@@ -1317,7 +1324,11 @@ mod test_recv_queue_ctrs {
 
                 assert_eq!(test_me.elems_in_me(), 0, "assert № 05 17");
                 assert!(test_me.is_empty(), "assert № 06 17");
-                assert_eq!(test_me.get_min_max_and_max_p(), (0, 0, None), "assert №15");
+                assert_eq!(
+                    test_me.get_min_max_and_first_p(),
+                    (0, 0, None),
+                    "assert №15"
+                );
 
                 assert_eq!(
                     test_me_old.payload_len_in_bytes().unwrap(),
@@ -1416,7 +1427,7 @@ mod test_recv_queue_ctrs {
 
                 let p_len_before_get = tc3.payload_len_in_bytes().unwrap();
 
-                let my_cur_p = tc2.get_min_max_and_max_p().2.unwrap();
+                let my_cur_p = tc2.get_min_max_and_first_p().2.unwrap();
 
                 {
                     let test_is = tc2.clone();
@@ -1478,7 +1489,7 @@ mod test_recv_queue_ctrs {
                     temp_vec_sl[size_payload..],
                     vec![0; temp_vec_sl.len() - size_payload]
                 );
-                let my_cur_p = test_me.get_min_max_and_max_p().2.unwrap();
+                let my_cur_p = test_me.get_min_max_and_first_p().2.unwrap();
 
                 let (vec_sl, opt_p) = test_me.get_ctrs_as_byte_pack_vec(my_cur_p).unwrap();
 
@@ -1516,21 +1527,21 @@ mod test_recv_queue_ctrs {
             test_me.push(1022, 0.12).unwrap(); //2
             test_me.push(1022, 0.13).unwrap(); //3
             test_me.push(10322, 0.14).unwrap(); //4
-            let my_cur_p = test_me.get_min_max_and_max_p().2.unwrap();
-            assert_eq!(my_cur_p, 0.14);
+            let my_cur_p = test_me.get_min_max_and_first_p().2.unwrap();
+            assert_eq!(my_cur_p, 0.11);
             test_me.push(10322, 0.15).unwrap(); //5
             test_me.push(10322, 0.16).unwrap(); //6
-            let my_cur_p = test_me.get_min_max_and_max_p().2.unwrap();
-            assert_eq!(my_cur_p, 0.14);
+            let my_cur_p = test_me.get_min_max_and_first_p().2.unwrap();
+            assert_eq!(my_cur_p, 0.11);
             test_me.push(1430, 0.17).unwrap(); //7
             test_me.push(18876, 0.18).unwrap(); //8 
             test_me.push(652, 0.9).unwrap(); //9
             test_me.push(11, 1.1).unwrap(); //10
-            let my_cur_p = test_me.get_min_max_and_max_p().2.unwrap();
-            assert_eq!(my_cur_p, 1.1);
+            let my_cur_p = test_me.get_min_max_and_first_p().2.unwrap();
+            assert_eq!(my_cur_p, 0.11);
             let (vet, opt_p) = test_me.get_ctrs_as_byte_pack_vec(20.0).unwrap();
 
-            assert_eq!(opt_p, Some(20.0 - 1.1));
+            assert_eq!(opt_p, Some(20.0 - 0.11));
             assert_eq!(22 + 8, vet.len());
 
             let (my_p, temp1) = WSFbackQueue::<f64>::split_byte_ctrs_pack_to_slice(
@@ -1540,7 +1551,7 @@ mod test_recv_queue_ctrs {
             )
             .unwrap();
 
-            assert_eq!(my_p, 20.0 - 1.1);
+            assert_eq!(my_p, 20.0 - 0.11);
 
             let temp1 = if let Some(xxx) = temp1 {
                 xxx.clone()
@@ -1556,7 +1567,7 @@ mod test_recv_queue_ctrs {
             )
             .unwrap();
 
-            assert_eq!(my_p, 20.0 - 1.1);
+            assert_eq!(my_p, 20.0 - 0.11);
             let temp1 = if let Some(xxx) = temp1 {
                 xxx.clone()
             } else {
@@ -1785,7 +1796,7 @@ mod test_collab {
                 if ctrs_que.elems_in_me() > 6 + randr(time_soon.rotate_left(8)) as usize % 10 {
                     let mut ret = vec![0; ctrs_que.payload_len_in_bytes().unwrap()];
 
-                    let my_cur_p = ctrs_que.get_min_max_and_max_p().2.unwrap();
+                    let my_cur_p = ctrs_que.get_min_max_and_first_p().2.unwrap();
 
                     ctrs_que
                         .copy_ctrs_pack_to_slice(my_cur_p, &mut ret, false)

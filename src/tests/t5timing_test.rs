@@ -12,7 +12,10 @@
 use std::rc::Rc;
 
 use crate::t5conn_new::UnconfirmedPacket;
-use crate::tests::harness_test::{TestConn, test_connection_with_fresh_handshake};
+use crate::tests::harness_test::{
+    TestConn, test_connection_with_fresh_handshake, test_connection_with_fresh_handshake_and_sleep,
+    test_connection_with_fresh_handshake_and_timing,
+};
 use crate::tests::t5recv_helpers::{
     NEW_KEY, build_packet, fback_payload, install_new_key, one_topology, parse_info, parsed_from,
 };
@@ -24,6 +27,19 @@ fn new_conn() -> TestConn {
     test_connection_with_fresh_handshake(MyRole::Initiator, 1101)
 }
 
+fn new_conn_with_sleep(sleep_time_fback: f32) -> TestConn {
+    test_connection_with_fresh_handshake_and_sleep(MyRole::Initiator, 1101, sleep_time_fback)
+}
+
+fn new_conn_with_timing(sleep_time_fback: f32, rto_noise_filtering: f32) -> TestConn {
+    test_connection_with_fresh_handshake_and_timing(
+        MyRole::Initiator,
+        1101,
+        sleep_time_fback,
+        rto_noise_filtering,
+    )
+}
+
 fn write_body(conn: &mut TestConn, body: &[u8]) {
     conn.file_splitter
         .write_new_rc_file(Rcc::new(body.to_vec().into_boxed_slice()))
@@ -32,6 +48,51 @@ fn write_body(conn: &mut TestConn, body: &[u8]) {
 
 fn expected_instability(share: f64) -> f32 {
     share.clamp(0.0, 1.0) as f32
+}
+
+#[test]
+fn send_data_next_resend_at_includes_sleep_time_fback() {
+    const SLEEP: f32 = 20.0;
+    let mut conn = new_conn_with_sleep(SLEEP);
+    write_body(&mut conn, b"timing");
+    let latency = conn.network_latency();
+
+    let outcome = conn
+        .send_data(Some(false), |_gate| Ok(()), NOW)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        outcome.next_resend_at,
+        Some(f64::from(NOW + latency + SLEEP))
+    );
+    let (_, p_order) = conn.wait_queue.min_elem_id_and_p().unwrap();
+    assert_eq!(p_order, NOW + latency);
+}
+
+#[test]
+fn send_data_next_resend_at_includes_rto_noise_filtering() {
+    const SLEEP: f32 = 20.0;
+    const NOISE: f32 = 5.0;
+    let mut conn = new_conn_with_timing(SLEEP, NOISE);
+    write_body(&mut conn, b"timing");
+    let latency = conn.network_latency();
+
+    let outcome = conn
+        .send_data(Some(false), |_gate| Ok(()), NOW)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        outcome.next_resend_at,
+        Some(f64::from(NOW + latency + SLEEP + NOISE))
+    );
+    let (_, p_order) = conn.wait_queue.min_elem_id_and_p().unwrap();
+    assert_eq!(
+        p_order,
+        NOW + latency,
+        "the raw RTO must not include the noise guard"
+    );
 }
 
 #[test]
@@ -236,8 +297,8 @@ fn alternating_rtt_samples_raise_jitter_and_keep_rto_in_range() {
     for sample in [10.0_f32, 100.0, 10.0, 100.0, 10.0, 100.0] {
         let now = 100.0;
         let p_my = 50.0;
-        let max_deadline = now - p_my - sample + conn.network_latency();
-        conn.f_update_timing(now, 1, Some(max_deadline), p_my);
+        let min_deadline = now - p_my - sample + conn.network_latency();
+        conn.f_update_timing(now, 1, Some(min_deadline), p_my);
     }
 
     assert!(conn.network_jitter() > 0.0);
@@ -266,8 +327,8 @@ fn invalid_or_empty_rtt_samples_leave_timing_unchanged() {
         (NOW, 1, None, 5.0),
         (0.0, 1, Some(1000.0), 1000.0),
     ];
-    for (now, removed, max, p_my) in cases {
-        conn.f_update_timing(now, removed, max, p_my);
+    for (now, removed, deadline, p_my) in cases {
+        conn.f_update_timing(now, removed, deadline, p_my);
         assert_eq!(
             (
                 conn.f_srtt(),
@@ -276,7 +337,7 @@ fn invalid_or_empty_rtt_samples_leave_timing_unchanged() {
                 conn.network_unstability(),
             ),
             before,
-            "now={now} removed={removed} max={max:?} p_my={p_my}"
+            "now={now} removed={removed} deadline={deadline:?} p_my={p_my}"
         );
     }
 }
@@ -382,4 +443,51 @@ fn authenticated_fback_updates_rtt_and_jitter() {
     assert!(conn.f_srtt() > srtt_before);
     assert!(conn.network_jitter() > jitter_before);
     assert_eq!(conn.f_resend_share_share(), share_before);
+}
+
+#[test]
+fn authenticated_fback_uses_the_earliest_removed_deadline() {
+    let mut expected = new_conn();
+    expected.f_update_timing(NOW, 2, Some(0.0), 1.0);
+
+    let mut conn = new_conn();
+    install_new_key(&mut conn, &NEW_KEY, None);
+    for (counter, p_order) in [(0u64, 0.0_f32), (2, 20.0)] {
+        conn.wait_queue
+            .push(
+                counter,
+                p_order,
+                UnconfirmedPacket {
+                    attempts: 0,
+                    payload: Rc::from(vec![counter as u8].into_boxed_slice()),
+                    is_fake: false,
+                },
+            )
+            .unwrap();
+    }
+
+    // The payload was built at t=1.0 from a batch whose first packet arrived at
+    // t=0.0, so its serialized hold time is 1.0. With the earliest removed
+    // deadline (0.0) the sample is NOW - 1.0 - 0.0 + network_latency.
+    let payload = fback_payload(&[0, 2]);
+    let mut bytes = build_packet(
+        1,
+        PackType::Fback,
+        false,
+        false,
+        false,
+        false,
+        &NEW_KEY,
+        &payload,
+    );
+    let topology = one_topology();
+    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let parsed = parsed_from(&mut bytes, &topology, info);
+
+    let outcome = conn.recv_data(parsed).unwrap();
+    assert!(outcome.fback_processed);
+    assert_eq!(conn.wait_queue.elems_in_me(), 0);
+    assert_eq!(conn.f_srtt(), expected.f_srtt());
+    assert_eq!(conn.network_jitter(), expected.network_jitter());
+    assert_eq!(conn.network_latency(), expected.network_latency());
 }

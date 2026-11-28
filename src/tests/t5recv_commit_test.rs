@@ -82,6 +82,9 @@ fn fake_data_is_authenticated_and_acknowledged_without_file_bytes() {
     assert_eq!(conn.ctrs.frend_data, 0);
     assert!(conn.incoming_data_seen);
     assert_eq!(conn.fback_queue.elems_in_me(), 1);
+    // The fback hold time must be measured from the raw local arrival time, not
+    // from arrival + network_latency.
+    assert_eq!(conn.fback_queue.first_p_in_queue(), Some(NOW));
     assert_eq!(conn.udp_queue.how_items_in_me(), 0);
 }
 

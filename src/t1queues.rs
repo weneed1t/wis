@@ -1332,7 +1332,7 @@ pub struct WSFbackQueue<P> {
     max: u64,
     min: u64,
     ptr_of_min: usize,
-    last_p_in_queue: Option<P>,
+    first_p_in_queue: Option<P>,
 }
 #[allow(private_bounds)]
 impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFbackQueue<P> {
@@ -1398,7 +1398,7 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
             max: 0,
             min: 0,
             ptr_of_min: 0,
-            last_p_in_queue: None,
+            first_p_in_queue: None,
         })
     }
 
@@ -1410,15 +1410,15 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
     /// to save space,  which means that some counters in the queue may be
     /// duplicated.
     ///
-    ///  max_p_in_queue — the point in time (most likely of type double)
-    ///  at which the last packet was received;
-    /// since the packet is stored for a certain amount of time before being sent,
-    /// the send time must be calculated at the end. RecvQueueCtrs is the time when
-    /// the Ctr was received,  RecvQueueCtrs stores only one <P> that belongs
-    /// to the last added packet. ; if ctr_elem turns out to be
-    /// larger than the current one,  then when writing, the old value of <P>
-    /// will be replaced with the <P> belonging to the new ctr_elem
-    pub fn push(&mut self, ctr_elem: u64, max_p_in_queue: P) -> Result<(), WisErr<String, String>> {
+    /// `arrival_time` is the local time at which this counter was received.
+    ///
+    /// The queue keeps only the first arrival time of the current clean batch. It is
+    /// set when the queue changes from empty to non-empty and is not moved by later
+    /// pushes. `copy_ctrs_pack_to_slice` serializes
+    /// `current_time - first_p_in_queue`, i.e. how long the fback waited before it was
+    /// built. A push that is ignored as a duplicate does not create or move the first
+    /// timestamp.
+    pub fn push(&mut self, ctr_elem: u64, arrival_time: P) -> Result<(), WisErr<String, String>> {
         if self.ptr >= self.data.len() {
             return Err(WisErr::warning("the queue is full"));
         }
@@ -1469,9 +1469,19 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
         self.min = new_min;
         self.ptr_of_min = new_ptr_of_min;
         self.ptr = new_ptr;
-        self.last_p_in_queue = Some(max_p_in_queue);
+        if self.first_p_in_queue.is_none() {
+            self.first_p_in_queue = Some(arrival_time);
+        }
+
         Ok(())
     }
+    /// Returns the raw arrival time of the first counter in the current clean batch.
+    ///
+    /// `None` means the queue is empty. Later pushes do not move this timestamp.
+    pub fn first_p_in_queue(&self) -> Option<P> {
+        self.first_p_in_queue.clone()
+    }
+
     ///calculates how many more times counters can be push()
     pub fn free_space(&self) -> Result<usize, WisErr<String, String>> {
         self.data.len().checked_sub(self.ptr).ok_or_else(|| {
@@ -1528,20 +1538,18 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
 
     ///get_ctrs_as_byte_pack_vec is a wrapper for  copy_ctrs_pack_to_slice.<br><br>
     ///
-    ///`current_time` is the minuend: the stored P is subtracted from it before the
-    ///result is serialized into the byte array (`current_time - last_p_in_queue`).
-    ///This makes the serialized time mark represent the elapsed time since P was
-    ///set, so a receiver can reconstruct the absolute P by subtracting the decoded
-    ///value from its own clock (assuming synchronized `current_time`).
+    ///`current_time` is the fback serialization time. The stored first arrival time
+    ///of the current batch is subtracted from it (`current_time - first_p_in_queue`)
+    ///before the result is serialized into the byte array. The serialized value is
+    ///therefore the elapsed fback hold time, not an absolute timestamp.
     ///
-    ///Returns `Err` if the stored P is greater than `current_time` (the difference
-    ///would be negative). For an empty queue no subtraction is performed and the
-    ///serialized P field is just `P::zero()`.
+    ///Returns `Err` if `first_p_in_queue` is greater than `current_time` (the
+    ///difference would be negative). For an empty queue no subtraction is performed
+    ///and the serialized P field is just `P::zero()`.
     ///
-    ///`Option<P>` in the return value from the function is the raw stored P of the
-    ///last push (i.e. `self.last_p_in_queue`, *before* the
-    ///`current_time - last_p_in_queue` subtraction). If the structure contains no
-    ///counters, it returns an array of zero length and `None`: `([], None)`.
+    ///`Option<P>` in the return value is the serialized elapsed value
+    ///`current_time - first_p_in_queue`, or `None` for an empty queue. Use
+    ///`first_p_in_queue()` when the raw first arrival timestamp is needed.
     ///
     ///The queue is completely cleared of internal objects on return.
     pub fn get_ctrs_as_byte_pack_vec(
@@ -1560,19 +1568,23 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
             ))
         })?;
         ret_vec.resize(payload_len, 0);
-        let ret =
-            self.copy_ctrs_pack_to_slice_priv(self.get_my_p(current_time)?, &mut ret_vec, false)?;
+        let ret = self.copy_ctrs_pack_to_slice_priv(
+            self.elapsed_since_first_arrival(current_time)?,
+            &mut ret_vec,
+            false,
+        )?;
 
         debug_assert!(self.ptr == 0);
         debug_assert!(self.min == 0);
         debug_assert!(self.max == 0);
-        debug_assert!(self.last_p_in_queue.is_none());
+        debug_assert!(self.first_p_in_queue.is_none());
 
         Ok((ret_vec.into_boxed_slice(), ret.1))
     }
 
-    fn get_my_p(&self, current_time: P) -> Result<P, WisErr<String, String>> {
-        let p_my = if let Some(x) = self.last_p_in_queue.as_ref() {
+    /// Elapsed time from the first arrival in this batch to fback serialization.
+    fn elapsed_since_first_arrival(&self, current_time: P) -> Result<P, WisErr<String, String>> {
+        let p_my = if let Some(x) = self.first_p_in_queue.as_ref() {
             debug_assert!(
                 self.ptr != 0,
                 "an impossible state, since if there are no objects in the queue (ptr == 0, then no objects were added, which means p should be None)"
@@ -1580,7 +1592,7 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
 
             if x.clone() > current_time {
                 return Err(WisErr::warning(format!(
-                    "err last P > current_time ; current_time: {:?}  last_p {:?}",
+                    "err first P > current_time ; current_time: {:?}  first_p {:?}",
                     current_time, x,
                 )));
             }
@@ -1608,23 +1620,24 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
     ///
     /// # `current_time`
     ///
-    /// Only applies when the queue is non-empty: `last_p_in_queue` is subtracted
+    /// Only applies when the queue is non-empty: `first_p_in_queue` is subtracted
     /// **from** `current_time` before the result is serialized
-    /// (`current_time - last_p_in_queue`), so the receiver can reconstruct the
-    /// absolute P by subtracting the decoded value from its own clock. If
-    /// `last_p_in_queue > current_time`, returns `Err` before mutating anything.
+    /// (`current_time - first_p_in_queue`). The serialized value is the fback hold
+    /// time measured from the first counter in the current batch. If
+    /// `first_p_in_queue > current_time`, returns `Err` before mutating anything.
     /// For an empty queue nothing is subtracted.
     ///
     /// # Layout written to `pack_payload_slice`
     ///
     /// ```text
-    /// |--------------|--------------------|-----|-----|-----|----|-----|
-    /// |p of last u64 |8 bytes u64 main ctr|ctr_1|ctr_2|ctr_3|....|ctr_N|
-    /// |--------------|--------------------|-----|-----|-----|----|-----|
+    /// |-----------------|--------------------|-----|-----|-----|----|-----|
+    /// |fback hold time  |8 bytes u64 main ctr|ctr_1|ctr_2|ctr_3|....|ctr_N|
+    /// |-----------------|--------------------|-----|-----|-----|----|-----|
     /// ```
     ///
-    /// * `p of last u64` — `Self::P_SIZE` bytes, `(current_time - last_p_in_queue)`
-    ///   big-endian when non-empty, or `P::zero()` when the queue is empty.
+    /// * `fback hold time` — `Self::P_SIZE` bytes,
+    ///   `(current_time - first_p_in_queue)` big-endian when non-empty, or
+    ///   `P::zero()` when the queue is empty.
     /// * `8 bytes u64 main ctr` — `self.min` via `u64_to_1_8bytes`.
     /// * `ctr_1..ctr_N` — `(ctr - self.min)` in `self.ctr_slice_len` bytes each;
     ///   `ctr_N` is always `0` (min is swapped into the last slot first).
@@ -1632,8 +1645,8 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
     /// # Return
     ///
     /// * `.0` — bytes used (`payload_len_in_bytes()` or `0` for empty queue).
-    /// * `.1` — raw `last_p_in_queue` (before the
-    ///   `current_time - last_p_in_queue` subtraction), or `None` for empty queue.
+    /// * `.1` — serialized elapsed value `current_time - first_p_in_queue`, or
+    ///   `None` for an empty queue.
 
     pub fn copy_ctrs_pack_to_slice(
         &mut self,
@@ -1642,7 +1655,7 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
         fill_tail_zeros: bool,
     ) -> Result<(usize, Option<P>), WisErr<String, String>> {
         self.copy_ctrs_pack_to_slice_priv(
-            self.get_my_p(current_time)?,
+            self.elapsed_since_first_arrival(current_time)?,
             pack_payload_slice,
             fill_tail_zeros,
         )
@@ -1758,7 +1771,7 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
         self.ptr = 0;
         self.max = 0;
         self.min = 0;
-        self.last_p_in_queue = None;
+        self.first_p_in_queue = None;
         Ok((payload_len_in_bytes, Some(p_my)))
     }
 
@@ -1832,7 +1845,8 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
     ///If there are no elements in the queue that are less than the specified value,
     ///the function will return None, and if pre_created_vec == Some, it will perform a
     /// .clear() operation on the value inside.
-    /// P in return is a time mark or largest ctr u64
+    /// The returned P is the serialized fback hold time (elapsed since the first
+    /// arrival in the batch), not an absolute timestamp.
     pub fn split_byte_ctrs_pack_to_slice(
         payload_bytes: &[u8],
         len_ctr_field: usize,
@@ -1924,9 +1938,9 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
     ///
     ///  Option<maximum P of the removed element from &mut WSWaitQueue<T, P>>,
     ///
-    ///  Option<minimum P of the removed element from &mut WSWaitQueue<T, P>>
+    ///  Option<minimum P of the removed element from &mut WSWaitQueue<T, P>>,
     ///
-    ///  P is the timestamp of the largest counter in payload_ctrs
+    ///  serialized fback hold time (elapsed since the first arrival in the batch)
     ///
     /// )
     pub fn delete_ctrs_in_byte_pack_from_ws_wait_queue<T>(
@@ -1999,8 +2013,8 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
 
         Ok((how_was_deleted, min_del, max_del, pre_pross.0))
     }
-    ///get the maximum and minimum counters currently in the queue
-    pub fn get_min_max_and_max_p(&self) -> (u64, u64, Option<P>) {
-        (self.min, self.max, self.last_p_in_queue.clone())
+    /// Returns the minimum/maximum counters and the first arrival timestamp.
+    pub fn get_min_max_and_first_p(&self) -> (u64, u64, Option<P>) {
+        (self.min, self.max, self.first_p_in_queue.clone())
     }
 }
