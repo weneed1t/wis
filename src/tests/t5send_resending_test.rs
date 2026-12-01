@@ -1,5 +1,6 @@
-//! Tests for `send_resending`: due-packet scan, fake/real identity, attempt
-//! limits, exact payload preservation, key boundaries, and queue bookkeeping.
+//! Tests for `send_resending`: due-packet scan, transport callback delivery,
+//! fake/real identity, attempt limits, exact payload preservation, key boundaries,
+//! callback failure recovery, EMA/backoff wiring, and queue bookkeeping.
 
 #![allow(clippy::indexing_slicing)]
 #![allow(clippy::unwrap_used)]
@@ -13,7 +14,7 @@
 use std::rc::Rc;
 
 use crate::t1dumb_srct::{DumpEnc, DumpEndCrypt, DumpNonser};
-use crate::t1fields::{crypt, get_counter};
+use crate::t1fields::{crypt, get_counter, get_headbyte};
 use crate::t5conn_new::UnconfirmedPacket;
 use crate::t5connecta::{SendKind, SendOutcome};
 use crate::tests::harness_test::{
@@ -21,6 +22,7 @@ use crate::tests::harness_test::{
     test_connection_with_timing, test_param,
 };
 use crate::w1types::{Cryptlag, EncWis, MyRole, PackType, PackTypeGroup, WTypeErr};
+use crate::w1utils::Ema;
 
 const NOW: f32 = 30.0;
 
@@ -36,6 +38,14 @@ enum DueState {
 enum FakeMode {
     Real,
     Fake,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CallbackMode {
+    Ok,
+    FailFirst,
+    FailMiddle,
+    FailLast,
 }
 
 fn new_conn() -> TestConn {
@@ -121,13 +131,26 @@ fn queue_entry(conn: &mut TestConn, ctr: u64) -> Option<(f32, UnconfirmedPacket)
         .map(|(_, p_order, packet)| (p_order, packet))
 }
 
-fn expected_outcome(sent_len: usize, is_fake: bool, p_order: f32) -> Option<SendOutcome> {
+fn expected_outcome(
+    sent_len: usize,
+    is_fake: bool,
+    p_order: f32,
+    secwake: f32,
+) -> Option<SendOutcome> {
     Some(SendOutcome {
         sent_len,
         is_fake,
         sent_kind: SendKind::Resending,
         next_resend_at: Some(f64::from(p_order)),
+        secwake: Some(f64::from(secwake)),
     })
+}
+
+/// Expected RTO after the first successful callback in a resend scan.
+fn backed_off_latency(conn: &TestConn, before: f32) -> f32 {
+    let param = conn.connect_param();
+    (before * (1.0 + param.latency_increase_coefficient()))
+        .clamp(param.min_ms_latency(), param.max_ms_latency())
 }
 
 fn limit_error(ctr: u64, attempts: usize, limit: usize) -> WTypeErr {
@@ -150,14 +173,14 @@ fn data_topology(conn: &TestConn) -> crate::t0pology::PackTopology {
         .clone()
 }
 
-fn try_decrypt(
+fn try_decrypt_bytes(
     conn: &TestConn,
     ctr: u64,
-    sent_len: usize,
+    bytes: &[u8],
     key: &DumpEnc,
 ) -> Result<Vec<u8>, WTypeErr> {
     let topology = data_topology(conn);
-    let mut packet = conn.non_alloc_buf[..sent_len].to_vec();
+    let mut packet = bytes.to_vec();
     crypt::<DumpEnc, DumpNonser, DumpEndCrypt>(
         &mut packet,
         &topology,
@@ -169,14 +192,29 @@ fn try_decrypt(
     Ok(packet)
 }
 
+fn assert_callback_packet(
+    conn: &TestConn,
+    ctr: u64,
+    bytes: &[u8],
+    is_fake: bool,
+    expected_payload: &[u8],
+) {
+    let key = conn.encrypt.outgoing_data_key(ctr).unwrap().clone();
+    let mut plain = try_decrypt_bytes(conn, ctr, bytes, &key).unwrap();
+    let topology = data_topology(conn);
+    let (got_ctr, pack_type) = get_counter(&plain, &topology, 0, 0).unwrap();
+    assert_eq!(got_ctr, ctr);
+    assert_eq!(pack_type, PackType::Data);
+    assert_eq!(
+        get_headbyte(&mut plain, &topology).unwrap().is_fake(),
+        is_fake
+    );
+    assert_eq!(payload_slice(conn, bytes.len(), &plain), expected_payload);
+}
+
 fn payload_slice<'a>(conn: &TestConn, sent_len: usize, plain: &'a [u8]) -> &'a [u8] {
     let topology = data_topology(conn);
     &plain[topology.content_start_pos()..sent_len - topology.tag_len()]
-}
-
-fn decrypt_with_queue_key(conn: &TestConn, ctr: u64, sent_len: usize) -> Vec<u8> {
-    let key = conn.encrypt.outgoing_data_key(ctr).unwrap().clone();
-    try_decrypt(conn, ctr, sent_len, &key).unwrap()
 }
 
 fn old_key() -> DumpEnc {
@@ -200,35 +238,43 @@ fn one_due_real_packet_is_resent_with_same_counter() {
     push_payload(&mut conn, 0, NOW - 1.0, 0, payload.clone(), false);
     let buffer_capacity = conn.prealoc_buf_wait_queue.capacity();
     let data_before = conn.my_ctr_data();
+    let latency_before = conn.network_latency();
+    let latency_after = backed_off_latency(&conn, latency_before);
+    let mut sent = Vec::new();
 
     let outcome = conn
-        .send_resending(Some(false), |_gate| Ok(()), NOW)
+        .send_resending(
+            |bytes| {
+                sent.push(bytes.to_vec());
+                Ok(())
+            },
+            NOW,
+        )
         .unwrap()
         .unwrap();
 
     assert!(!outcome.is_fake);
     assert_eq!(outcome.sent_kind, SendKind::Resending);
     assert_eq!(outcome.sent_len, data_overhead(&conn) + payload.len());
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].len(), outcome.sent_len);
+    assert_callback_packet(&conn, 0, &sent[0], false, &payload);
+    assert_eq!(outcome.next_resend_at, Some(f64::from(NOW + latency_after)));
     assert_eq!(
-        outcome.next_resend_at,
-        Some(f64::from(NOW + conn.network_latency()))
+        outcome.secwake,
+        Some(f64::from(latency_after)),
+        "the only reinserted packet is the next deadline"
     );
+    assert_eq!(conn.network_latency(), latency_after);
     assert_eq!(conn.my_ctr_data(), data_before);
     assert_eq!(conn.prealoc_buf_wait_queue.capacity(), buffer_capacity);
     assert!(conn.prealoc_buf_wait_queue.is_empty());
 
     let (p_order, stored) = queue_entry(&mut conn, 0).unwrap();
-    assert_eq!(p_order, NOW + conn.network_latency());
+    assert_eq!(p_order, NOW + latency_after);
     assert_eq!(stored.attempts, 1);
     assert!(!stored.is_fake);
     assert_eq!(stored.payload.as_ref(), payload.as_slice());
-
-    let plain = decrypt_with_queue_key(&conn, 0, outcome.sent_len);
-    assert_eq!(payload_slice(&conn, outcome.sent_len, &plain), payload);
-    let topology = data_topology(&conn);
-    let (ctr, pack_type) = get_counter(&plain, &topology, 0, 0).unwrap();
-    assert_eq!(ctr, 0);
-    assert_eq!(pack_type, PackType::Data);
 }
 
 #[test]
@@ -236,10 +282,20 @@ fn resend_due_uses_p_order_plus_sleep_time_fback() {
     const SLEEP: f32 = 20.0;
     let mut conn = new_conn_with_sleep(SLEEP);
     let latency = conn.network_latency();
+    let latency_after = backed_off_latency(&conn, latency);
     push_packet(&mut conn, 0, 50.0, 0, 4, false);
+    let mut callbacks = 0usize;
 
     for now in [50.0, 69.0] {
-        let outcome = conn.send_resending(None, |_gate| Ok(()), now).unwrap();
+        let outcome = conn
+            .send_resending(
+                |_bytes| {
+                    callbacks += 1;
+                    Ok(())
+                },
+                now,
+            )
+            .unwrap();
         assert!(
             outcome.is_none(),
             "raw RTO is expired at {now}, but p_order + sleep_time_fback is not"
@@ -247,16 +303,24 @@ fn resend_due_uses_p_order_plus_sleep_time_fback() {
     }
 
     let outcome = conn
-        .send_resending(None, |_gate| Ok(()), 70.0)
+        .send_resending(
+            |_bytes| {
+                callbacks += 1;
+                Ok(())
+            },
+            70.0,
+        )
         .unwrap()
         .unwrap();
+    assert_eq!(callbacks, 1);
     assert_eq!(
         outcome.next_resend_at,
-        Some(f64::from(70.0 + latency + SLEEP))
+        Some(f64::from(70.0 + latency_after + SLEEP))
     );
+    assert_eq!(conn.network_latency(), latency_after);
 
     let (p_order, stored) = queue_entry(&mut conn, 0).unwrap();
-    assert_eq!(p_order, 70.0 + latency);
+    assert_eq!(p_order, 70.0 + latency_after);
     assert_eq!(stored.attempts, 1);
 }
 
@@ -266,10 +330,20 @@ fn resend_due_uses_p_order_plus_sleep_and_noise_filtering() {
     const NOISE: f32 = 5.0;
     let mut conn = new_conn_with_timing(SLEEP, NOISE);
     let latency = conn.network_latency();
+    let latency_after = backed_off_latency(&conn, latency);
     push_packet(&mut conn, 0, 50.0, 0, 4, false);
+    let mut callbacks = 0usize;
 
     for now in [50.0, 69.0, 74.0] {
-        let outcome = conn.send_resending(None, |_gate| Ok(()), now).unwrap();
+        let outcome = conn
+            .send_resending(
+                |_bytes| {
+                    callbacks += 1;
+                    Ok(())
+                },
+                now,
+            )
+            .unwrap();
         assert!(
             outcome.is_none(),
             "raw RTO plus guards is not expired at {now}"
@@ -277,30 +351,39 @@ fn resend_due_uses_p_order_plus_sleep_and_noise_filtering() {
     }
 
     let outcome = conn
-        .send_resending(None, |_gate| Ok(()), 75.0)
+        .send_resending(
+            |_bytes| {
+                callbacks += 1;
+                Ok(())
+            },
+            75.0,
+        )
         .unwrap()
         .unwrap();
+    assert_eq!(callbacks, 1);
     assert_eq!(
         outcome.next_resend_at,
-        Some(f64::from(75.0 + latency + SLEEP + NOISE))
+        Some(f64::from(75.0 + latency_after + SLEEP + NOISE))
     );
+    assert_eq!(conn.network_latency(), latency_after);
 
     let (p_order, stored) = queue_entry(&mut conn, 0).unwrap();
-    assert_eq!(p_order, 75.0 + latency);
+    assert_eq!(p_order, 75.0 + latency_after);
     assert_eq!(stored.attempts, 1);
 }
 
 #[test]
-fn fake_packet_stays_fake_and_skips_payload_callback() {
+fn resend_secwake_uses_the_earliest_remaining_packet() {
     let mut conn = new_conn();
+    let latency_after = backed_off_latency(&conn, conn.network_latency());
     push_packet(&mut conn, 0, NOW - 1.0, 0, 0, true);
-    let mut callback_called = false;
+    push_packet(&mut conn, 2, NOW + 1.0, 0, 0, true);
 
+    let mut callbacks = 0usize;
     let outcome = conn
         .send_resending(
-            Some(true),
-            |_gate| {
-                callback_called = true;
+            |_bytes| {
+                callbacks += 1;
                 Ok(())
             },
             NOW,
@@ -308,11 +391,40 @@ fn fake_packet_stays_fake_and_skips_payload_callback() {
         .unwrap()
         .unwrap();
 
-    assert!(!callback_called);
+    assert_eq!(callbacks, 1);
+    assert_eq!(outcome.next_resend_at, Some(f64::from(NOW + latency_after)));
+    assert_eq!(
+        outcome.secwake,
+        Some(1.0),
+        "the non-due packet at +1 is earlier than the reinserted packet"
+    );
+}
+
+#[test]
+fn fake_packet_stays_fake_and_invokes_transport_callback() {
+    let mut conn = new_conn();
+    push_packet(&mut conn, 0, NOW - 1.0, 0, 0, true);
+    let latency_after = backed_off_latency(&conn, conn.network_latency());
+    let mut sent = Vec::new();
+
+    let outcome = conn
+        .send_resending(
+            |bytes| {
+                sent.push(bytes.to_vec());
+                Ok(())
+            },
+            NOW,
+        )
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(sent.len(), 1, "fake data must still reach the transport");
     assert!(outcome.is_fake);
     assert_eq!(outcome.sent_len, data_overhead(&conn));
+    assert_eq!(sent[0].len(), outcome.sent_len);
+    assert_callback_packet(&conn, 0, &sent[0], true, &[]);
     let (p_order, stored) = queue_entry(&mut conn, 0).unwrap();
-    assert_eq!(p_order, NOW + conn.network_latency());
+    assert_eq!(p_order, NOW + latency_after);
     assert_eq!(stored.attempts, 1);
     assert!(stored.is_fake);
     assert!(stored.payload.is_empty());
@@ -321,17 +433,34 @@ fn fake_packet_stays_fake_and_skips_payload_callback() {
 #[test]
 fn multiple_due_packets_keep_order_and_return_last_hint() {
     let mut conn = new_conn();
+    let latency_after = backed_off_latency(&conn, conn.network_latency());
     push_packet(&mut conn, 0, NOW - 3.0, 0, 0, true);
     push_packet(&mut conn, 2, NOW - 2.0, 0, 3, false);
     push_packet(&mut conn, 4, NOW - 1.0, 0, 0, true);
-    let expected_hint = NOW + conn.network_latency();
+    let expected_hint = NOW + latency_after;
+    let mut sent = Vec::new();
 
     let outcome = conn
-        .send_resending(None, |_gate| Ok(()), NOW)
+        .send_resending(
+            |bytes| {
+                sent.push(bytes.to_vec());
+                Ok(())
+            },
+            NOW,
+        )
         .unwrap()
         .unwrap();
 
+    assert_eq!(sent.len(), 3, "every due packet must reach the transport");
+    assert_callback_packet(&conn, 0, &sent[0], true, &[]);
+    assert_callback_packet(&conn, 2, &sent[1], false, &[0x5A, 0x5A, 0x5A]);
+    assert_callback_packet(&conn, 4, &sent[2], true, &[]);
     assert_eq!(outcome.next_resend_at, Some(f64::from(expected_hint)));
+    assert_eq!(
+        outcome.secwake,
+        Some(f64::from(latency_after)),
+        "secwake must use the earliest remaining deadline"
+    );
     assert!(outcome.is_fake);
     assert_eq!(outcome.sent_len, data_overhead(&conn));
 
@@ -345,39 +474,209 @@ fn multiple_due_packets_keep_order_and_return_last_hint() {
 }
 
 #[test]
+fn send_resending_backs_off_once_for_the_whole_scan() {
+    let mut conn = new_conn();
+    let latency_before = conn.network_latency();
+    let one_backoff = backed_off_latency(&conn, latency_before);
+    let two_backoffs = backed_off_latency(&conn, one_backoff);
+    for ctr in [0u64, 2, 4] {
+        push_packet(&mut conn, ctr, NOW - 1.0, 0, 1, false);
+    }
+
+    let mut callbacks = 0usize;
+    conn.send_resending(
+        |_bytes| {
+            callbacks += 1;
+            Ok(())
+        },
+        NOW,
+    )
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(callbacks, 3);
+    assert_eq!(conn.network_latency(), one_backoff);
+    assert_ne!(one_backoff, two_backoffs, "the fixture must not clamp");
+    assert_eq!(conn.network_unstability(), expected_unstability(&conn, 3));
+}
+
+#[test]
+fn callback_failure_keeps_the_current_packet_and_retry_finishes() {
+    let mut conn = new_conn();
+    let latency_before = conn.network_latency();
+    let latency_first = backed_off_latency(&conn, latency_before);
+    let latency_second = backed_off_latency(&conn, latency_first);
+    for (ctr, payload_len) in [(0u64, 1usize), (2, 2), (4, 3)] {
+        push_packet(
+            &mut conn,
+            ctr,
+            NOW - 3.0 + (ctr / 2) as f32,
+            0,
+            payload_len,
+            false,
+        );
+    }
+
+    let mut first_scan = Vec::new();
+    let error = conn
+        .send_resending(
+            |bytes| {
+                first_scan.push(bytes.to_vec());
+                if first_scan.len() == 2 {
+                    Err("middle failure".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            NOW,
+        )
+        .unwrap_err();
+
+    assert_eq!(
+        error,
+        WTypeErr::WorkTimeErr("send_api: middle failure".to_string())
+    );
+    assert_eq!(first_scan.len(), 2);
+    assert_eq!(queue_entry(&mut conn, 0).unwrap().0, NOW + latency_first);
+    assert_eq!(queue_entry(&mut conn, 0).unwrap().1.attempts, 1);
+    assert_eq!(queue_entry(&mut conn, 2).unwrap().0, NOW - 2.0);
+    assert_eq!(queue_entry(&mut conn, 2).unwrap().1.attempts, 0);
+    assert_eq!(queue_entry(&mut conn, 4).unwrap().0, NOW - 1.0);
+    assert_eq!(queue_entry(&mut conn, 4).unwrap().1.attempts, 0);
+    assert_eq!(conn.network_latency(), latency_first);
+    assert_eq!(conn.network_unstability(), expected_unstability(&conn, 1));
+    assert_eq!(conn.next_wake_in(NOW), Some(0.0));
+
+    let mut retry = Vec::new();
+    let outcome = conn
+        .send_resending(
+            |bytes| {
+                retry.push(bytes.to_vec());
+                Ok(())
+            },
+            NOW,
+        )
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(retry.len(), 2, "only the remaining due packets are retried");
+    assert_callback_packet(&conn, 2, &retry[0], false, &[0x5A, 0x5A]);
+    assert_callback_packet(&conn, 4, &retry[1], false, &[0x5A, 0x5A, 0x5A]);
+    assert_eq!(conn.network_latency(), latency_second);
+    assert_eq!(queue_entry(&mut conn, 0).unwrap().0, NOW + latency_first);
+    assert_eq!(queue_entry(&mut conn, 2).unwrap().0, NOW + latency_second);
+    assert_eq!(queue_entry(&mut conn, 4).unwrap().0, NOW + latency_second);
+    assert_eq!(queue_entry(&mut conn, 2).unwrap().1.attempts, 1);
+    assert_eq!(queue_entry(&mut conn, 4).unwrap().1.attempts, 1);
+    assert_eq!(
+        outcome.next_resend_at,
+        Some(f64::from(NOW + latency_second))
+    );
+    assert_eq!(
+        outcome.secwake,
+        Some(f64::from(latency_first)),
+        "the already reinserted packet is now the earliest deadline"
+    );
+}
+
+#[test]
+fn callback_failure_at_first_leaves_the_queue_untouched() {
+    let mut conn = new_conn();
+    let latency_before = conn.network_latency();
+    push_packet(&mut conn, 0, NOW - 1.0, 0, 1, false);
+    push_packet(&mut conn, 2, NOW - 2.0, 0, 2, false);
+    let before = scan_wait(&mut conn);
+
+    let error = conn
+        .send_resending(|_bytes| Err("first failure".to_string()), NOW)
+        .unwrap_err();
+
+    assert_eq!(
+        error,
+        WTypeErr::WorkTimeErr("send_api: first failure".to_string())
+    );
+    assert_eq!(scan_wait(&mut conn), before);
+    assert_eq!(conn.network_latency(), latency_before);
+    assert_eq!(conn.network_unstability(), 0.0);
+    assert_eq!(conn.next_wake_in(NOW), Some(0.0));
+}
+
+#[test]
 fn empty_and_not_due_queues_return_none_without_changes() {
     let mut conn = new_conn();
+    let mut callbacks = 0usize;
     assert!(
-        conn.send_resending(None, |_gate| Ok(()), NOW)
-            .unwrap()
-            .is_none()
+        conn.send_resending(
+            |_bytes| {
+                callbacks += 1;
+                Ok(())
+            },
+            NOW,
+        )
+        .unwrap()
+        .is_none()
     );
+    assert_eq!(conn.next_wake_in(NOW), None);
 
     push_packet(&mut conn, 0, NOW + 1.0, 0, 2, false);
     let before = scan_wait(&mut conn);
     assert!(
-        conn.send_resending(None, |_gate| Ok(()), NOW)
-            .unwrap()
-            .is_none()
+        conn.send_resending(
+            |_bytes| {
+                callbacks += 1;
+                Ok(())
+            },
+            NOW,
+        )
+        .unwrap()
+        .is_none()
     );
+    assert_eq!(callbacks, 0);
     assert_eq!(scan_wait(&mut conn), before);
+    assert_eq!(
+        conn.next_wake_in(NOW),
+        Some(1.0),
+        "a not-due queue must still re-arm the external timer"
+    );
 }
 
 #[test]
 fn attempt_limit_is_reached_before_the_next_build() {
     let mut conn = new_conn();
     let limit = conn.connect_param().max_num_attempts_resend_package();
+    let latency_after = backed_off_latency(&conn, conn.network_latency());
     push_packet(&mut conn, 0, NOW - 1.0, limit - 1, 1, false);
+    let mut callbacks = 0usize;
 
-    conn.send_resending(None, |_gate| Ok(()), NOW)
-        .unwrap()
-        .unwrap();
+    conn.send_resending(
+        |_bytes| {
+            callbacks += 1;
+            Ok(())
+        },
+        NOW,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(callbacks, 1);
     assert_eq!(queue_entry(&mut conn, 0).unwrap().1.attempts, limit);
 
-    let due = NOW + conn.network_latency();
-    let error = conn.send_resending(None, |_gate| Ok(()), due).unwrap_err();
+    let due = NOW + latency_after;
+    let error = conn
+        .send_resending(
+            |_bytes| {
+                callbacks += 1;
+                Ok(())
+            },
+            due,
+        )
+        .unwrap_err();
 
     assert_eq!(error, limit_error(0, limit, limit));
+    assert_eq!(
+        callbacks, 1,
+        "the rejected packet must not be built or sent"
+    );
+    assert_eq!(conn.network_latency(), latency_after);
     assert!(conn.was_killed);
     assert_eq!(queue_entry(&mut conn, 0).unwrap().1.attempts, limit);
 }
@@ -386,12 +685,24 @@ fn attempt_limit_is_reached_before_the_next_build() {
 fn oversized_real_payload_fails_without_queue_change() {
     let mut conn = new_conn();
     let free = max_payload_len(&conn);
+    let latency_before = conn.network_latency();
     push_packet(&mut conn, 0, NOW - 1.0, 0, free + 1, false);
     let before = scan_wait(&mut conn);
+    let mut callbacks = 0usize;
 
-    let error = conn.send_resending(None, |_gate| Ok(()), NOW).unwrap_err();
+    let error = conn
+        .send_resending(
+            |_bytes| {
+                callbacks += 1;
+                Ok(())
+            },
+            NOW,
+        )
+        .unwrap_err();
 
     assert_eq!(error, oversize_error(free + 1, free));
+    assert_eq!(callbacks, 0);
+    assert_eq!(conn.network_latency(), latency_before);
     assert!(!conn.was_killed);
     assert_eq!(scan_wait(&mut conn), before);
 }
@@ -399,11 +710,21 @@ fn oversized_real_payload_fails_without_queue_change() {
 #[test]
 fn build_failure_after_payload_fill_keeps_the_packet() {
     let mut conn = new_conn();
+    let latency_before = conn.network_latency();
     push_packet(&mut conn, 0, NOW - 1.0, 0, 3, false);
     let before = scan_wait(&mut conn);
     conn.fuck_mut_struct.get_mut().crc_gener = None;
+    let mut callbacks = 0usize;
 
-    let error = conn.send_resending(None, |_gate| Ok(()), NOW).unwrap_err();
+    let error = conn
+        .send_resending(
+            |_bytes| {
+                callbacks += 1;
+                Ok(())
+            },
+            NOW,
+        )
+        .unwrap_err();
 
     assert_eq!(
         error,
@@ -411,6 +732,8 @@ fn build_failure_after_payload_fill_keeps_the_packet() {
             "topology.head_crc_slice().is_some()  but crc is none".to_string()
         )
     );
+    assert_eq!(callbacks, 0);
+    assert_eq!(conn.network_latency(), latency_before);
     assert_eq!(scan_wait(&mut conn), before);
 }
 
@@ -420,13 +743,23 @@ fn random_fake_and_trim_settings_do_not_change_resend_identity() {
     for is_fake in [false, true] {
         let mut conn = test_connection_with_random(MyRole::Initiator, 3002, Some(1.0), Some(mtu));
         let payload_len = if is_fake { 0 } else { 5 };
+        let payload = vec![0x5A; payload_len];
+        let latency_after = backed_off_latency(&conn, conn.network_latency());
         push_packet(&mut conn, 0, NOW - 1.0, 0, payload_len, is_fake);
+        let mut sent = Vec::new();
 
         let outcome = conn
-            .send_resending(None, |_gate| Ok(()), NOW)
+            .send_resending(
+                |bytes| {
+                    sent.push(bytes.to_vec());
+                    Ok(())
+                },
+                NOW,
+            )
             .unwrap()
             .unwrap();
 
+        assert_eq!(sent.len(), 1, "is_fake={is_fake}");
         assert_eq!(outcome.is_fake, is_fake, "is_fake={is_fake}");
         let expected_len = if is_fake {
             data_overhead(&conn)
@@ -434,7 +767,9 @@ fn random_fake_and_trim_settings_do_not_change_resend_identity() {
             data_overhead(&conn) + payload_len
         };
         assert_eq!(outcome.sent_len, expected_len, "is_fake={is_fake}");
-        let stored = queue_entry(&mut conn, 0).unwrap().1;
+        assert_callback_packet(&conn, 0, &sent[0], is_fake, &payload);
+        let (p_order, stored) = queue_entry(&mut conn, 0).unwrap();
+        assert_eq!(p_order, NOW + latency_after, "is_fake={is_fake}");
         assert_eq!(stored.attempts, 1, "is_fake={is_fake}");
         assert_eq!(stored.is_fake, is_fake, "is_fake={is_fake}");
         assert_eq!(stored.payload.len(), payload_len, "is_fake={is_fake}");
@@ -448,21 +783,30 @@ fn resend_key_selection_uses_the_queue_counter_boundary() {
         let mut conn = new_conn();
         install_new_key(&mut conn, boundary);
         push_packet(&mut conn, ctr, NOW - 1.0, 0, 3, false);
+        let mut sent = Vec::new();
 
         let outcome = conn
-            .send_resending(None, |_gate| Ok(()), NOW)
+            .send_resending(
+                |bytes| {
+                    sent.push(bytes.to_vec());
+                    Ok(())
+                },
+                NOW,
+            )
             .unwrap()
             .unwrap();
 
+        assert_eq!(sent.len(), 1, "ctr={ctr} use_old={use_old}");
+        assert_eq!(sent[0].len(), outcome.sent_len);
         let expected_key = if use_old { old_key() } else { new_key() };
         let wrong_key = if use_old { new_key() } else { old_key() };
-        let plain = try_decrypt(&conn, ctr, outcome.sent_len, &expected_key).unwrap();
+        let plain = try_decrypt_bytes(&conn, ctr, &sent[0], &expected_key).unwrap();
         assert_eq!(
             payload_slice(&conn, outcome.sent_len, &plain),
             &[0x5A, 0x5A, 0x5A],
             "ctr={ctr} use_old={use_old}"
         );
-        let wrong_plain = try_decrypt(&conn, ctr, outcome.sent_len, &wrong_key).unwrap();
+        let wrong_plain = try_decrypt_bytes(&conn, ctr, &sent[0], &wrong_key).unwrap();
         assert_ne!(
             payload_slice(&conn, outcome.sent_len, &wrong_plain),
             &[0x5A, 0x5A, 0x5A],
@@ -481,30 +825,93 @@ fn fback_is_never_present_in_the_resend_queue() {
         .unwrap();
 
     assert!(conn.wait_queue.is_empty());
+    let latency_before = conn.network_latency();
+    let mut callbacks = 0usize;
     assert!(
-        conn.send_resending(None, |_gate| Ok(()), NOW)
-            .unwrap()
-            .is_none()
+        conn.send_resending(
+            |_bytes| {
+                callbacks += 1;
+                Ok(())
+            },
+            NOW,
+        )
+        .unwrap()
+        .is_none()
     );
+    assert_eq!(callbacks, 0);
+    assert_eq!(conn.network_latency(), latency_before);
 }
 
 #[test]
 fn resend_matrix_checks_outcomes_errors_and_side_effects() {
     let max_free = max_payload_len(&new_conn());
+    let limit = new_conn().connect_param().max_num_attempts_resend_package();
     for due_state in [
         DueState::Empty,
         DueState::NoneDue,
         DueState::OneDue,
         DueState::ManyDue,
     ] {
-        for attempts in [0usize, 2, 3, 4] {
+        for attempts in [0usize, limit - 1, limit, limit + 1] {
             for fake_mode in [FakeMode::Real, FakeMode::Fake] {
                 for payload_len in [0usize, 1, max_free, max_free + 1] {
-                    check_matrix_case(due_state, attempts, fake_mode, payload_len);
+                    for callback_mode in [
+                        CallbackMode::Ok,
+                        CallbackMode::FailFirst,
+                        CallbackMode::FailMiddle,
+                        CallbackMode::FailLast,
+                    ] {
+                        check_matrix_case(
+                            due_state,
+                            attempts,
+                            fake_mode,
+                            payload_len,
+                            callback_mode,
+                            limit,
+                        );
+                    }
                 }
             }
         }
     }
+}
+
+fn due_count(due_state: DueState) -> usize {
+    match due_state {
+        DueState::Empty | DueState::NoneDue => 0,
+        DueState::OneDue => 1,
+        DueState::ManyDue => 3,
+    }
+}
+
+fn due_counters(due_state: DueState) -> &'static [u64] {
+    match due_state {
+        DueState::Empty | DueState::NoneDue => &[],
+        DueState::OneDue => &[0],
+        DueState::ManyDue => &[0, 2, 4],
+    }
+}
+
+fn callback_failure(mode: CallbackMode, count: usize) -> Option<usize> {
+    match mode {
+        CallbackMode::Ok => None,
+        CallbackMode::FailFirst => Some(0),
+        CallbackMode::FailMiddle => Some(count / 2),
+        CallbackMode::FailLast => count.checked_sub(1),
+    }
+}
+
+fn callback_error(index: usize) -> WTypeErr {
+    WTypeErr::WorkTimeErr(format!("send_api: injected failure {index}"))
+}
+
+fn expected_unstability(conn: &TestConn, events: usize) -> f32 {
+    let mut ema = Ema::new(conn.fback_queue.capacity());
+    let mut value = 0.0;
+    for _ in 0..events {
+        value = ema.next(1.0);
+    }
+    value.clamp(0.0, 1.0) as f32
 }
 
 fn prepare_queue(
@@ -552,16 +959,42 @@ fn check_matrix_case(
     attempts: usize,
     fake_mode: FakeMode,
     payload_len: usize,
+    callback_mode: CallbackMode,
+    limit: usize,
 ) {
     let mut conn = new_conn();
     let free = max_payload_len(&conn);
     let overhead = data_overhead(&conn);
-    let limit = conn.connect_param().max_num_attempts_resend_package();
-    let latency = conn.network_latency();
+    let latency_before = conn.network_latency();
     let is_fake = matches!(fake_mode, FakeMode::Fake);
     let before = prepare_queue(&mut conn, due_state, attempts, payload_len, is_fake);
     let data_before = conn.my_ctr_data();
-    let expected = expected_matrix(
+    let count = due_count(due_state);
+    let build_error = if count == 0 {
+        None
+    } else if attempts >= limit {
+        Some(limit_error(0, attempts, limit))
+    } else if !is_fake && payload_len > free {
+        Some(oversize_error(payload_len, free))
+    } else {
+        None
+    };
+    let failure_at = if build_error.is_none() && count > 0 {
+        callback_failure(callback_mode, count)
+    } else {
+        None
+    };
+    let prefix = if build_error.is_some() {
+        0
+    } else {
+        failure_at.unwrap_or(count)
+    };
+    let latency_after = if prefix > 0 {
+        backed_off_latency(&conn, latency_before)
+    } else {
+        latency_before
+    };
+    let expected = expected_matrix(MatrixParams {
         due_state,
         attempts,
         is_fake,
@@ -569,13 +1002,28 @@ fn check_matrix_case(
         limit,
         free,
         overhead,
-        latency,
+        latency_after,
+        failure_at,
+    });
+    let mut callbacks = Vec::new();
+    let mut callback_index = 0usize;
+    let actual = conn.send_resending(
+        |bytes| {
+            let index = callback_index;
+            callback_index += 1;
+            callbacks.push(bytes.to_vec());
+            if Some(index) == failure_at {
+                Err(format!("injected failure {index}"))
+            } else {
+                Ok(())
+            }
+        },
+        NOW,
     );
-    let actual = conn.send_resending(None, |_gate| Ok(()), NOW);
 
     let context = format!(
         "due_state={due_state:?} attempts={attempts} fake_mode={fake_mode:?} \
-         payload_len={payload_len} free={free} limit={limit}"
+         payload_len={payload_len} callback_mode={callback_mode:?} free={free} limit={limit}"
     );
     assert_eq!(actual, expected, "{context}");
     assert_eq!(conn.my_ctr_data(), data_before, "{context}");
@@ -584,19 +1032,38 @@ fn check_matrix_case(
         conn.prealoc_buf_wait_queue.capacity() >= conn.wait_queue.capacity(),
         "{context}"
     );
+    assert_eq!(conn.network_latency(), latency_after, "{context}");
+    assert_eq!(
+        conn.network_unstability(),
+        expected_unstability(&conn, prefix),
+        "{context}"
+    );
 
-    let success = matches!(actual, Ok(Some(_)));
-    let expected_killed =
-        matches!(due_state, DueState::OneDue | DueState::ManyDue) && attempts >= limit;
-    assert_eq!(conn.was_killed, expected_killed, "{context}");
-    if success {
-        check_successful_matrix_queue(&mut conn, &before, attempts, latency, &context);
+    let expected_callbacks = if build_error.is_some() {
+        0
     } else {
-        assert_eq!(scan_wait(&mut conn), before, "{context}");
+        failure_at.map_or(count, |index| index + 1)
+    };
+    assert_eq!(callbacks.len(), expected_callbacks, "{context}");
+    if build_error.is_none() {
+        check_matrix_callbacks(&conn, &callbacks, due_state, is_fake, payload_len, &context);
     }
+
+    let expected_killed = count > 0 && attempts >= limit;
+    assert_eq!(conn.was_killed, expected_killed, "{context}");
+    check_matrix_queue(
+        &mut conn,
+        &before,
+        attempts,
+        prefix,
+        latency_after,
+        &context,
+    );
+    let has_wake = !conn.wait_queue.is_empty() || !conn.fback_queue.is_empty();
+    assert_eq!(conn.next_wake_in(NOW).is_some(), has_wake, "{context}");
 }
 
-fn expected_matrix(
+struct MatrixParams {
     due_state: DueState,
     attempts: usize,
     is_fake: bool,
@@ -604,51 +1071,97 @@ fn expected_matrix(
     limit: usize,
     free: usize,
     overhead: usize,
-    latency: f32,
-) -> Result<Option<SendOutcome>, WTypeErr> {
-    if matches!(due_state, DueState::Empty | DueState::NoneDue) {
-        return Ok(None);
-    }
-    if attempts >= limit {
-        return Err(limit_error(0, attempts, limit));
-    }
-    if !is_fake && payload_len > free {
-        return Err(oversize_error(payload_len, free));
-    }
-
-    let sent_len = if is_fake {
-        overhead
-    } else {
-        overhead + payload_len
-    };
-    Ok(expected_outcome(sent_len, is_fake, NOW + latency))
+    latency_after: f32,
+    failure_at: Option<usize>,
 }
 
-fn check_successful_matrix_queue(
+fn expected_matrix(params: MatrixParams) -> Result<Option<SendOutcome>, WTypeErr> {
+    if due_count(params.due_state) == 0 {
+        return Ok(None);
+    }
+    if params.attempts >= params.limit {
+        return Err(limit_error(0, params.attempts, params.limit));
+    }
+    if !params.is_fake && params.payload_len > params.free {
+        return Err(oversize_error(params.payload_len, params.free));
+    }
+    if let Some(index) = params.failure_at {
+        return Err(callback_error(index));
+    }
+
+    let sent_len = if params.is_fake {
+        params.overhead
+    } else {
+        params.overhead + params.payload_len
+    };
+    Ok(expected_outcome(
+        sent_len,
+        params.is_fake,
+        NOW + params.latency_after,
+        params.latency_after,
+    ))
+}
+
+fn check_matrix_callbacks(
+    conn: &TestConn,
+    callbacks: &[Vec<u8>],
+    due_state: DueState,
+    is_fake: bool,
+    payload_len: usize,
+    context: &str,
+) {
+    let expected_payload = if is_fake {
+        Vec::new()
+    } else {
+        vec![0x5A; payload_len]
+    };
+    for (index, bytes) in callbacks.iter().enumerate() {
+        let ctr = due_counters(due_state)[index];
+        assert_callback_packet(conn, ctr, bytes, is_fake, &expected_payload);
+        let expected_len = if is_fake {
+            data_overhead(conn)
+        } else {
+            data_overhead(conn) + payload_len
+        };
+        assert_eq!(
+            bytes.len(),
+            expected_len,
+            "callback={index} ctr={ctr} {context}"
+        );
+    }
+}
+
+fn check_matrix_queue(
     conn: &mut TestConn,
     before: &[(u64, f32, UnconfirmedPacket)],
     attempts: usize,
-    latency: f32,
+    prefix: usize,
+    latency_after: f32,
     context: &str,
 ) {
     let after = scan_wait(conn);
     assert_eq!(after.len(), before.len(), "{context}");
-    for (ctr, _old_p, old_packet) in before {
+    for (index, (ctr, old_p, old_packet)) in before.iter().enumerate() {
         let (p_order, new_packet) = after
             .iter()
             .find(|(id, _, _)| id == ctr)
             .map(|(_, p, packet)| (*p, packet))
             .unwrap_or_else(|| panic!("missing ctr={ctr} {context}"));
         assert_eq!(ctr & 1, 0, "ctr={ctr} {context}");
-        assert_eq!(p_order, NOW + latency, "ctr={ctr} {context}");
-        assert_eq!(new_packet.attempts, attempts + 1, "ctr={ctr} {context}");
-        assert_eq!(
-            new_packet.is_fake, old_packet.is_fake,
-            "ctr={ctr} {context}"
-        );
-        assert_eq!(
-            new_packet.payload, old_packet.payload,
-            "ctr={ctr} {context}"
-        );
+        if index < prefix {
+            assert_eq!(p_order, NOW + latency_after, "ctr={ctr} {context}");
+            assert_eq!(new_packet.attempts, attempts + 1, "ctr={ctr} {context}");
+            assert_eq!(
+                new_packet.is_fake, old_packet.is_fake,
+                "ctr={ctr} {context}"
+            );
+            assert_eq!(
+                new_packet.payload, old_packet.payload,
+                "ctr={ctr} {context}"
+            );
+        } else {
+            assert_eq!(p_order, *old_p, "ctr={ctr} {context}");
+            assert_eq!(new_packet, old_packet, "ctr={ctr} {context}");
+        }
     }
 }

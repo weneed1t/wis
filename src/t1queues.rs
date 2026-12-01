@@ -956,11 +956,17 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
     /// * If the provided `p_order` is smaller than the current maximum priority, it is automatically
     ///   clamped (promoted) to equal the current maximum priority value to maintain queue consistency.
     ///
+    /// # Returns
+    /// The priority actually stored in the queue. This is the input `p_order` when it is
+    /// greater than or equal to the current maximum, or the current maximum when the input
+    /// was promoted. Callers that publish a deadline must use this returned value, not the
+    /// requested argument.
+    ///
     /// # Errors
     /// Returns an error if:
     /// * The queue has reached its maximum capacity (`max_capacity_elems`).
     /// * The element with the given `id` already exists in the table.
-    pub fn push(&mut self, id: u64, p_order: P, elem: T) -> Result<(), WisErr<String, String>> {
+    pub fn push(&mut self, id: u64, p_order: P, elem: T) -> Result<P, WisErr<String, String>> {
         if self.elems_in_me >= self.max_capacity_elems {
             return Err(WisErr::warning("queue is full"));
         }
@@ -994,12 +1000,13 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
             .checked_add(1)
             .ok_or_else(|| WisErr::critical("err 1+ self.elems_in_me"))?;
 
-        let mut p_order = p_order;
-        if let Some(mp) = &mut self.of_max_p
+        let p_order = if let Some(mp) = &mut self.of_max_p
             && mp.1 > p_order
         {
-            p_order = mp.1.clone();
-        }
+            mp.1.clone()
+        } else {
+            p_order
+        };
 
         match self.data_map.entry(id) {
             std::collections::hash_map::Entry::Occupied(_) => {
@@ -1030,7 +1037,7 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
             self.of_min_p = Some((id, p_order.clone()));
         }
 
-        Ok(())
+        Ok(p_order)
     }
 
     ///take an element by its id value and delete it from the table

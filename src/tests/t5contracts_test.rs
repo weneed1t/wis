@@ -24,9 +24,12 @@ fn fill_gate(gate: &mut [u8]) -> Result<(), WTypeErr> {
 
 #[allow(dead_code)]
 fn assert_send_signatures(connection: &mut TestConn) -> Result<(), WTypeErr> {
-    let _data: Option<SendOutcome> = connection.send_data(None, |_out| Ok(()), 0.0)?;
-    let _fback: Option<SendOutcome> = connection.send_fback(None, |_out| Ok(()), 0.0)?;
-    let _resending: Option<SendOutcome> = connection.send_resending(None, |_out| Ok(()), 0.0)?;
+    let _data: Option<SendOutcome> =
+        connection.send_data(None, |_out: &[u8]| Ok::<(), String>(()), 0.0)?;
+    let _fback: Option<SendOutcome> =
+        connection.send_fback(None, |_out: &[u8]| Ok::<(), String>(()), 0.0)?;
+    let _resending: Option<SendOutcome> =
+        connection.send_resending(|_out: &[u8]| Ok::<(), String>(()), 0.0)?;
     Ok(())
 }
 
@@ -82,12 +85,14 @@ fn send_outcome_exposes_public_fields() {
         is_fake: false,
         sent_kind: SendKind::Resending,
         next_resend_at: Some(12.5),
+        secwake: Some(3.0),
     };
 
     assert_eq!(outcome.sent_len, 42);
     assert!(!outcome.is_fake);
     assert_eq!(outcome.sent_kind, SendKind::Resending);
     assert_eq!(outcome.next_resend_at, Some(12.5));
+    assert_eq!(outcome.secwake, Some(3.0));
 }
 
 #[test]
@@ -99,6 +104,7 @@ fn recv_outcome_defaults_to_no_file_and_accepts_completed_file() {
     assert!(outcome.completed_file.is_none());
     assert!(outcome.handshake_progressed);
     assert!(!outcome.fback_processed);
+    assert_eq!(outcome.secwake, None);
 
     let file: Rcc<Box<[u8]>> = Rcc::new(vec![1u8, 2, 3].into_boxed_slice());
     outcome.completed_file = Some(file.clone());

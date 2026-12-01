@@ -59,6 +59,8 @@ impl_ws_connection! {
     /// Authentication is the first mutating boundary. A failed authentication returns a
     /// recoverable `PackageDamaged` warning and, only during an unfinished handshake with
     /// a non-full intermediate queue, retains the untouched packet for a later retry.
+    /// On success, `RecvOutcome::secwake` reports the relative fback deadline; a gap
+    /// with instant feedback reports `Some(0.0)`.
     pub fn recv_data(
         &mut self,
         parsed: ParsedPacket<'_, '_>,
@@ -152,6 +154,11 @@ impl_ws_connection! {
 
         outcome.file_splitter_has_send_data = self.file_splitter.i_have_some_send();
         outcome.completed_file = self.completed_files.pop_front();
+        outcome.secwake = if outcome.missing_packet_detected {
+            Some(0.0)
+        } else {
+            self.next_fback_in(current_time)
+        };
         Ok(outcome)
     }
 }

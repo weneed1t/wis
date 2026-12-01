@@ -24,7 +24,7 @@ mod test_wait {
 
             for x in addrt..max_x + addrt {
                 let res = waa.push(x * 2, x as u32, true);
-                assert_eq!(res, Ok(()));
+                assert_eq!(res, Ok(x as u32));
 
                 assert_eq!(waa.max_elem_id_and_p(), Some((x * 2, x as u32)));
                 assert_eq!(waa.min_elem_id_and_p(), Some((addrt * 2, addrt as u32)));
@@ -77,7 +77,7 @@ mod test_wait {
 
                 for x in 0..max_x {
                     let res = waa.push(x, x as u32, true);
-                    assert_eq!(res, Ok(()));
+                    assert_eq!(res, Ok(x as u32));
 
                     assert_eq!(waa.max_elem_id_and_p(), Some((x, x as u32)));
                     assert_eq!(waa.min_elem_id_and_p(), Some((0, 0)));
@@ -189,16 +189,21 @@ mod test_wait {
                 waa.push(10, 10, true).unwrap();
                 waa.push(20, 1000, true).unwrap();
 
-                assert!(waa.push(30, 999, true).is_ok());
-                assert!(waa.push(30, 1000, true).is_err()); // id 30 == 30 
-
-                assert!(waa.push(30, 1000000, true).is_err());
-                assert!(waa.push(31, 1001, true).is_ok());
+                assert!(waa.push(30, 99, true).is_ok());
+                assert!(waa.push(30, 100, true).is_err()); // id 30 == 30
+                let chech = 1001;
+                let chech_id = 32;
+                assert!(waa.push(30, chech * 2, true).is_err()); //the limit should not increase
+                assert_eq!(waa.push(31, chech, true), Ok(chech)); //limit increase review
+                assert_eq!(waa.push(chech_id, 102, true), Ok(chech));
 
                 waa.remove(2).unwrap().unwrap();
                 waa.remove(20).unwrap().unwrap();
                 waa.remove(6).unwrap().unwrap();
                 waa.remove(10).unwrap().unwrap();
+                let ch = waa.remove(chech_id).unwrap().unwrap();
+
+                assert_eq!(ch.1, chech);
 
                 assert!(waa.push(50, 0, true).is_ok());
                 assert!(waa.push(51, 43, true).is_ok());
@@ -237,7 +242,7 @@ mod test_wait {
                 };
                 assert_eq!(
                     final_vec.iter().map(|x| x.1).collect::<Vec<u32>>(),
-                    vec![3, 1000, 1001, 1001, 1001, 1001]
+                    vec![3, 1000, chech, chech, chech, chech]
                 );
 
                 waa.remove(31).unwrap().unwrap();
@@ -1534,7 +1539,7 @@ mod test_recv_queue_ctrs {
             let my_cur_p = test_me.get_min_max_and_first_p().2.unwrap();
             assert_eq!(my_cur_p, 0.11);
             test_me.push(1430, 0.17).unwrap(); //7
-            test_me.push(18876, 0.18).unwrap(); //8 
+            test_me.push(18876, 0.18).unwrap(); //8
             test_me.push(652, 0.9).unwrap(); //9
             test_me.push(11, 1.1).unwrap(); //10
             let my_cur_p = test_me.get_min_max_and_first_p().2.unwrap();

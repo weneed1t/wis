@@ -187,6 +187,14 @@ pub struct WsConnection<
     pub(crate) intermediate_questionable_packages_queue:
         Option<IntermediatePackets<DeferredPacket>>,
 
+    /// Reusable single-packet build buffer.
+    ///
+    /// `send_any_pack` writes the header bytes, the useful payload at its topology
+    /// offset, and the authentication tag at the end. `SendOutcome::sent_len` is the
+    /// exact used length. `send_data`, `send_fback`, and `send_resending` pass exactly
+    /// `non_alloc_buf[..sent_len]`, never the full MTU, to the caller's transport
+    /// callback. The callback must copy or consume those bytes before returning; the
+    /// next build overwrites the buffer.
     pub(crate) non_alloc_buf: Box<[u8]>,
     /// Fully reassembled user files waiting for the next `recv_data` outcome.
     ///

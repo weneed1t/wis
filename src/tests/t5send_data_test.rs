@@ -196,13 +196,156 @@ fn expected_outcome(
     sent_len: usize,
     is_fake: bool,
     next_resend_at: f32,
+    secwake: f64,
 ) -> Option<crate::t5connecta::SendOutcome> {
     Some(crate::t5connecta::SendOutcome {
         sent_len,
         is_fake,
         sent_kind: SendKind::Data,
         next_resend_at: Some(f64::from(next_resend_at)),
+        secwake: Some(secwake),
     })
+}
+
+#[test]
+fn send_data_transport_receives_exact_packet() {
+    let mut conn = new_conn();
+    install_test_key(&mut conn);
+    let body = [1u8, 2, 3, 4, 5, 6, 7];
+    write_file(&mut conn, &body);
+
+    let mut sent = Vec::new();
+    let outcome = conn
+        .send_data(
+            Some(true),
+            |bytes| {
+                sent.push(bytes.to_vec());
+                Ok(())
+            },
+            NOW,
+        )
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].len(), outcome.sent_len);
+    assert_eq!(sent[0].as_slice(), &conn.non_alloc_buf[..outcome.sent_len]);
+}
+
+#[test]
+fn send_data_empty_file_does_not_call_transport() {
+    let mut conn = new_conn();
+    let mut calls = 0;
+
+    let result = conn
+        .send_data(
+            Some(true),
+            |_bytes| {
+                calls += 1;
+                Ok(())
+            },
+            NOW,
+        )
+        .unwrap();
+
+    assert!(result.is_none());
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn send_data_transport_error_restores_file_and_state() {
+    let mut conn = new_conn();
+    install_test_key(&mut conn);
+    let body = [1u8, 2, 3, 4, 5, 6, 7];
+    write_file(&mut conn, &body);
+    let remaining_before = conn.file_splitter.remaining_len_of_send_file().unwrap();
+    let ctr_before = conn.my_ctr_data();
+    let ema_before = conn.f_resend_share_share();
+    let handshake_before = conn.handshake_is_end();
+
+    let error = conn
+        .send_data(Some(true), |_bytes| Err("link down".to_string()), NOW)
+        .unwrap_err();
+
+    assert_eq!(
+        error,
+        WTypeErr::WorkTimeErr("send_api: link down".to_string())
+    );
+    assert_eq!(
+        conn.file_splitter.remaining_len_of_send_file().unwrap(),
+        remaining_before
+    );
+    assert_eq!(conn.my_ctr_data(), ctr_before);
+    assert!(conn.wait_queue.is_empty());
+    assert_eq!(conn.f_resend_share_share(), ema_before);
+    assert_eq!(conn.handshake_is_end(), handshake_before);
+
+    let mut sent = Vec::new();
+    let outcome = conn
+        .send_data(
+            Some(true),
+            |bytes| {
+                sent.push(bytes.to_vec());
+                Ok(())
+            },
+            NOW,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].len(), outcome.sent_len);
+}
+
+#[test]
+fn send_data_transport_error_keeps_existing_wait_queue_entries() {
+    let mut conn = new_conn();
+    install_test_key(&mut conn);
+    write_body(&mut conn, 4);
+    conn.wait_queue.push(999, 1000.0, empty_packet()).unwrap();
+    let len_before = conn.wait_queue.elems_in_me();
+    let min_before = conn.wait_queue.min_elem_id_and_p();
+    let max_before = conn.wait_queue.max_elem_id_and_p();
+    let ctr_before = conn.my_ctr_data();
+
+    let error = conn
+        .send_data(Some(true), |_bytes| Err("link down".to_string()), NOW)
+        .unwrap_err();
+
+    assert_eq!(
+        error,
+        WTypeErr::WorkTimeErr("send_api: link down".to_string())
+    );
+    assert_eq!(conn.wait_queue.elems_in_me(), len_before);
+    assert_eq!(conn.wait_queue.min_elem_id_and_p(), min_before);
+    assert_eq!(conn.wait_queue.max_elem_id_and_p(), max_before);
+    assert_eq!(conn.my_ctr_data(), ctr_before);
+}
+
+#[test]
+fn send_data_fake_packet_reaches_transport_without_consuming_file() {
+    let mut conn = new_conn();
+    write_body(&mut conn, 4);
+    let remaining_before = conn.file_splitter.remaining_len_of_send_file().unwrap();
+    let mut sent_len = 0;
+
+    let outcome = conn
+        .send_data(
+            Some(false),
+            |bytes| {
+                sent_len = bytes.len();
+                Ok(())
+            },
+            NOW,
+        )
+        .unwrap()
+        .unwrap();
+
+    assert!(outcome.is_fake);
+    assert_eq!(sent_len, outcome.sent_len);
+    assert_eq!(
+        conn.file_splitter.remaining_len_of_send_file().unwrap(),
+        remaining_before
+    );
 }
 
 #[test]
@@ -241,7 +384,13 @@ fn real_packet_consumes_file_and_stores_exact_payload() {
     );
     assert_eq!(
         outcome,
-        expected_outcome(outcome.sent_len, false, NOW + conn.network_latency()).unwrap()
+        expected_outcome(
+            outcome.sent_len,
+            false,
+            NOW + conn.network_latency(),
+            conn.next_resend_in(NOW).unwrap(),
+        )
+        .unwrap()
     );
 }
 
@@ -635,5 +784,12 @@ fn expected_matrix(
     } else {
         overhead + remaining.min(free)
     };
-    Ok(expected_outcome(sent_len, is_fake, p_order))
+    // `WaitFree::One` already has older entries with priority 0.0, so the earliest
+    // wake is already due. Otherwise the newly pushed packet is the only entry.
+    let secwake = if matches!(wait_free, WaitFree::One) {
+        0.0
+    } else {
+        f64::from(p_order) - f64::from(NOW)
+    };
+    Ok(expected_outcome(sent_len, is_fake, p_order, secwake))
 }

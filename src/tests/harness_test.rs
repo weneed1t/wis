@@ -220,6 +220,30 @@ pub fn test_param_with_timing(
         .expect("test connection parameters must build")
 }
 
+/// Build deterministic parameters with an explicit instant-feedback mode.
+pub fn test_param_with_instant_feedback(
+    instant_feedback_on_packet_loss: bool,
+) -> t4param::WsConnectParam {
+    test_param_builder()
+        .instant_feedback_on_packet_loss(instant_feedback_on_packet_loss)
+        .build()
+        .expect("test connection parameters must build")
+}
+
+/// Build deterministic parameters with timing guards and instant feedback.
+pub fn test_param_with_timing_and_instant_feedback(
+    sleep_time_fback: f32,
+    rto_noise_filtering: f32,
+    instant_feedback_on_packet_loss: bool,
+) -> t4param::WsConnectParam {
+    test_param_builder()
+        .sleep_time_fback(sleep_time_fback)
+        .rto_noise_filtering(rto_noise_filtering)
+        .instant_feedback_on_packet_loss(instant_feedback_on_packet_loss)
+        .build()
+        .expect("test connection parameters must build")
+}
+
 /// Build one deterministic connection endpoint.
 pub fn test_connection(role: MyRole, metal_id: u64) -> TestConn {
     test_connection_with_trim(role, metal_id, None)
@@ -322,6 +346,40 @@ pub fn test_connection_with_fresh_handshake_and_timing(
 ) -> TestConn {
     let mut conn =
         test_connection_with_timing(role, metal_id, sleep_time_fback, rto_noise_filtering);
+    clear_send_file(&mut conn);
+    conn.handshake =
+        DumpHandMaker::new(role, &test_seeds().handmaker).expect("handshake must build");
+    conn
+}
+
+/// Build a fresh-handshake endpoint with an explicit instant-feedback mode.
+pub fn test_connection_with_fresh_handshake_and_instant_feedback(
+    role: MyRole,
+    metal_id: u64,
+    instant_feedback_on_packet_loss: bool,
+) -> TestConn {
+    let param = test_param_with_instant_feedback(instant_feedback_on_packet_loss);
+    let mut conn = test_connection_with_param(&param, role, metal_id);
+    clear_send_file(&mut conn);
+    conn.handshake =
+        DumpHandMaker::new(role, &test_seeds().handmaker).expect("handshake must build");
+    conn
+}
+
+/// Build a fresh-handshake endpoint with timing guards and instant feedback.
+pub fn test_connection_with_fresh_handshake_and_timing_instant_feedback(
+    role: MyRole,
+    metal_id: u64,
+    sleep_time_fback: f32,
+    rto_noise_filtering: f32,
+    instant_feedback_on_packet_loss: bool,
+) -> TestConn {
+    let param = test_param_with_timing_and_instant_feedback(
+        sleep_time_fback,
+        rto_noise_filtering,
+        instant_feedback_on_packet_loss,
+    );
+    let mut conn = test_connection_with_param(&param, role, metal_id);
     clear_send_file(&mut conn);
     conn.handshake =
         DumpHandMaker::new(role, &test_seeds().handmaker).expect("handshake must build");

@@ -117,6 +117,7 @@ fn expected_outcome(sent_len: usize, is_fake: bool) -> Option<SendOutcome> {
         is_fake,
         sent_kind: SendKind::Fback,
         next_resend_at: None,
+        secwake: None,
     })
 }
 
@@ -144,6 +145,10 @@ fn real_fback_serializes_exact_bytes_and_clears_queue() {
         assert!(!outcome.is_fake, "state={state:?}");
         assert_eq!(outcome.sent_kind, SendKind::Fback, "state={state:?}");
         assert_eq!(outcome.next_resend_at, None, "state={state:?}");
+        assert_eq!(
+            outcome.secwake, None,
+            "fback is best-effort and must not schedule a wake, state={state:?}"
+        );
         assert_eq!(
             fback_counter_type_bit(&conn),
             PackType::Fback.sate_to_bit(),
@@ -445,4 +450,118 @@ fn expected_matrix(
         overhead + serialized_len
     };
     Ok(expected_outcome(sent_len, is_fake))
+}
+
+#[test]
+fn fback_transport_receives_exact_packet() {
+    let mut conn = new_conn(None);
+    fill_fback(&mut conn, QueueState::Many);
+
+    let mut sent = Vec::new();
+    let outcome = conn
+        .send_fback(
+            Some(true),
+            |bytes| {
+                sent.push(bytes.to_vec());
+                Ok(())
+            },
+            NOW,
+        )
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].len(), outcome.sent_len);
+    assert_eq!(sent[0].as_slice(), &conn.non_alloc_buf[..outcome.sent_len]);
+    assert!(conn.fback_queue.is_empty());
+}
+
+#[test]
+fn fback_empty_queue_does_not_call_transport() {
+    let mut conn = new_conn(None);
+    let mut calls = 0;
+
+    let result = conn
+        .send_fback(
+            Some(true),
+            |_bytes| {
+                calls += 1;
+                Ok(())
+            },
+            NOW,
+        )
+        .unwrap();
+
+    assert!(result.is_none());
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn fback_transport_error_restores_queue_and_counter() {
+    let mut conn = new_conn(None);
+    fill_fback(&mut conn, QueueState::Many);
+    let before = conn.fback_queue.test_get_state();
+    let first_before = conn.fback_queue.first_p_in_queue();
+    let ctr_before = conn.my_ctr_fback();
+
+    let error = conn
+        .send_fback(Some(true), |_bytes| Err("link down".to_string()), NOW)
+        .unwrap_err();
+
+    assert_eq!(
+        error,
+        WTypeErr::WorkTimeErr("send_api: link down".to_string())
+    );
+    assert_eq!(conn.fback_queue.test_get_state(), before);
+    assert_eq!(conn.fback_queue.first_p_in_queue(), first_before);
+    assert_eq!(conn.my_ctr_fback(), ctr_before);
+
+    let outcome = conn
+        .send_fback(Some(true), |_bytes| Ok(()), NOW)
+        .unwrap()
+        .unwrap();
+    assert!(!outcome.is_fake);
+    assert!(conn.fback_queue.is_empty());
+    assert_eq!(conn.my_ctr_fback(), ctr_before + 2);
+}
+
+#[test]
+fn fake_fback_transport_error_keeps_queue_and_counter() {
+    let mut conn = new_conn(None);
+    fill_fback(&mut conn, QueueState::One);
+    let before = conn.fback_queue.test_get_state();
+    let ctr_before = conn.my_ctr_fback();
+
+    let error = conn
+        .send_fback(Some(false), |_bytes| Err("link down".to_string()), NOW)
+        .unwrap_err();
+
+    assert_eq!(
+        error,
+        WTypeErr::WorkTimeErr("send_api: link down".to_string())
+    );
+    assert_eq!(conn.fback_queue.test_get_state(), before);
+    assert_eq!(conn.my_ctr_fback(), ctr_before);
+}
+
+#[test]
+fn empty_fake_fback_reaches_transport() {
+    let mut conn = new_conn(None);
+    let mut sent_len = 0;
+
+    let outcome = conn
+        .send_fback(
+            Some(false),
+            |bytes| {
+                sent_len = bytes.len();
+                Ok(())
+            },
+            NOW,
+        )
+        .unwrap()
+        .unwrap();
+
+    assert!(outcome.is_fake);
+    assert_eq!(sent_len, outcome.sent_len);
+    assert!(conn.fback_queue.is_empty());
 }

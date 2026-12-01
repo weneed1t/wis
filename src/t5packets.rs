@@ -233,10 +233,13 @@ pub enum SendKind {
     Resending,
 }
 
-/// Result of building one outbound packet.
+/// Result of building and delivering one outbound packet.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SendOutcome {
     /// Number of valid bytes in the connection's non-allocating send buffer.
+    ///
+    /// The transport callback received exactly `[..sent_len]`; the buffer still holds
+    /// those bytes when this value is returned, but the next build overwrites it.
     pub sent_len: usize,
     /// Whether the packet carries no useful payload.
     pub is_fake: bool,
@@ -247,6 +250,13 @@ pub struct SendOutcome {
     /// This includes `sleep_time_fback` and `rto_noise_filtering`; the raw RTO stored
     /// in `wait_queue` includes neither.
     pub next_resend_at: Option<f64>,
+    /// Relative time until the caller should wake this connection again.
+    ///
+    /// The value is `max(0.0, earliest_deadline - current_time)` in the same units as
+    /// `current_time`. `Some(0.0)` means work is already due and the caller should
+    /// continue or yield immediately; the library never loops or sleeps internally.
+    /// `None` means this send path did not schedule a wake.
+    pub secwake: Option<f64>,
 }
 #[cfg(debug_assertions)]
 #[derive(Clone, Debug)]
@@ -548,6 +558,7 @@ impl_ws_connection! {
             is_fake: sp.is_fake,
             sent_kind: what_should_send.send_kind(),
             next_resend_at: None,
+            secwake: None,
         })
     }
 

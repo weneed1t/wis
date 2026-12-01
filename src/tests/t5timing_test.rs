@@ -66,6 +66,13 @@ fn send_data_next_resend_at_includes_sleep_time_fback() {
         outcome.next_resend_at,
         Some(f64::from(NOW + latency + SLEEP))
     );
+    assert_eq!(outcome.secwake, Some(f64::from(latency + SLEEP)));
+    assert_eq!(conn.next_resend_in(NOW), Some(f64::from(latency + SLEEP)));
+    assert_eq!(
+        conn.next_resend_in(NOW + latency + SLEEP),
+        Some(0.0),
+        "a past resend deadline is clamped to zero"
+    );
     let (_, p_order) = conn.wait_queue.min_elem_id_and_p().unwrap();
     assert_eq!(p_order, NOW + latency);
 }
@@ -87,12 +94,150 @@ fn send_data_next_resend_at_includes_rto_noise_filtering() {
         outcome.next_resend_at,
         Some(f64::from(NOW + latency + SLEEP + NOISE))
     );
+    assert_eq!(outcome.secwake, Some(f64::from(latency + SLEEP + NOISE)));
+    assert_eq!(
+        conn.next_resend_in(NOW),
+        Some(f64::from(latency + SLEEP + NOISE))
+    );
     let (_, p_order) = conn.wait_queue.min_elem_id_and_p().unwrap();
     assert_eq!(
         p_order,
         NOW + latency,
         "the raw RTO must not include the noise guard"
     );
+}
+
+#[test]
+fn send_data_secwake_uses_the_promoted_oldest_deadline() {
+    let mut conn = new_conn();
+    write_body(&mut conn, &[0x5A; 4096]);
+    let latency = conn.network_latency();
+    let first = conn
+        .send_data(Some(false), |_gate| Ok(()), NOW)
+        .unwrap()
+        .unwrap();
+    let oldest_p_order = NOW + latency;
+    assert_eq!(first.next_resend_at, Some(f64::from(oldest_p_order)));
+    assert_eq!(first.secwake, Some(f64::from(latency)));
+
+    // The second request is earlier, but WSWaitQueue promotes it to the current
+    // maximum. Both the returned hint and secwake must use the applied deadline.
+    conn.network_latency = 10.0;
+    let second = conn
+        .send_data(Some(false), |_gate| Ok(()), NOW + 1.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.next_resend_at, Some(f64::from(oldest_p_order)));
+    assert_eq!(
+        second.secwake,
+        Some(f64::from(oldest_p_order - (NOW + 1.0)))
+    );
+    assert_eq!(
+        conn.next_resend_in(NOW + 1.0),
+        Some(f64::from(oldest_p_order - (NOW + 1.0)))
+    );
+}
+
+#[test]
+fn next_resend_in_uses_the_earliest_wait_packet() {
+    const SLEEP: f32 = 20.0;
+    const NOISE: f32 = 5.0;
+    let mut conn = new_conn_with_timing(SLEEP, NOISE);
+    for (ctr, p_order) in [(0u64, NOW + 1.0), (2, NOW + 100.0)] {
+        conn.wait_queue
+            .push(
+                ctr,
+                p_order,
+                UnconfirmedPacket {
+                    attempts: 0,
+                    payload: Rc::from(vec![0u8].into_boxed_slice()),
+                    is_fake: false,
+                },
+            )
+            .unwrap();
+    }
+
+    assert_eq!(
+        conn.next_resend_in(NOW),
+        Some(f64::from(1.0 + SLEEP + NOISE)),
+        "the earliest packet, not the latest insertion, must win"
+    );
+}
+
+#[test]
+fn wake_helpers_return_none_only_when_both_queues_are_empty() {
+    let conn = new_conn();
+    assert_eq!(conn.next_resend_in(NOW), None);
+    assert_eq!(conn.next_fback_in(NOW), None);
+    assert_eq!(conn.next_wake_in(NOW), None);
+}
+
+#[test]
+fn next_fback_in_uses_first_arrival_and_ignores_noise() {
+    const SLEEP: f32 = 20.0;
+    const NOISE: f32 = 5.0;
+    let mut conn = new_conn_with_timing(SLEEP, NOISE);
+    conn.fback_queue.push(0, NOW).unwrap();
+    conn.fback_queue.push(2, NOW + 10.0).unwrap();
+
+    assert_eq!(conn.next_fback_in(NOW), Some(f64::from(SLEEP)));
+    assert_eq!(conn.next_fback_in(NOW + 5.0), Some(f64::from(SLEEP - 5.0)));
+    assert_eq!(conn.next_fback_in(NOW + SLEEP), Some(0.0));
+    assert_eq!(
+        conn.next_resend_in(NOW),
+        None,
+        "the wait queue is still empty"
+    );
+    assert_eq!(conn.next_wake_in(NOW), Some(f64::from(SLEEP)));
+}
+
+#[test]
+fn next_wake_in_chooses_the_earliest_of_both_queues() {
+    const SLEEP: f32 = 20.0;
+    const NOISE: f32 = 5.0;
+    let mut conn = new_conn_with_timing(SLEEP, NOISE);
+    conn.fback_queue.push(0, NOW + 5.0).unwrap();
+    conn.wait_queue
+        .push(
+            0,
+            NOW + 10.0,
+            UnconfirmedPacket {
+                attempts: 0,
+                payload: Rc::from(vec![0u8].into_boxed_slice()),
+                is_fake: false,
+            },
+        )
+        .unwrap();
+
+    assert_eq!(conn.next_fback_in(NOW), Some(25.0));
+    assert_eq!(conn.next_resend_in(NOW), Some(35.0));
+    assert_eq!(conn.next_wake_in(NOW), Some(25.0));
+
+    conn.fback_queue.push(2, NOW + 30.0).unwrap();
+    assert_eq!(
+        conn.next_fback_in(NOW),
+        Some(25.0),
+        "later arrivals must not move the first deadline"
+    );
+    assert_eq!(conn.next_wake_in(NOW), Some(25.0));
+
+    let mut second = new_conn_with_timing(SLEEP, NOISE);
+    second.fback_queue.push(0, NOW + 30.0).unwrap();
+    second
+        .wait_queue
+        .push(
+            0,
+            NOW - 10.0,
+            UnconfirmedPacket {
+                attempts: 0,
+                payload: Rc::from(vec![0u8].into_boxed_slice()),
+                is_fake: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(second.next_resend_in(NOW), Some(15.0));
+    assert_eq!(second.next_fback_in(NOW), Some(50.0));
+    assert_eq!(second.next_wake_in(NOW), Some(15.0));
 }
 
 #[test]

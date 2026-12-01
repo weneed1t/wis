@@ -1,6 +1,22 @@
 //! Connection-level send orchestration and public send/receive contracts.
 //!
 //! Low-level payload adapters and packet construction live in `t5packets`.
+//!
+//! # Wake contract
+//!
+//! The caller owns the timer. `next_wake_in(now)` watches both the resend and fback
+//! queues and returns a relative duration; `next_resend_in(now)` and
+//! `next_fback_in(now)` identify the due path. `secwake` is a convenience hint from the
+//! call that just ran. `Some(0.0)` means continue or yield immediately; the library
+//! never runs an internal timer loop, thread, sleep, or yield.
+//!
+//! # Transport contract
+//!
+//! Every outbound path takes `send_api: FnMut(&[u8]) -> Result<(), String>`. The
+//! callback is the caller's physical transport: it receives exactly
+//! `non_alloc_buf[..sent_len]`, must copy or consume those bytes synchronously, and
+//! must not borrow the connection or call back into it. The library never opens a
+//! socket, spawns a thread, or retains a reference to the callback.
 
 #[allow(unused_imports)]
 pub(crate) use crate::t5packets::build_head_byte;
@@ -29,6 +45,13 @@ pub struct RecvOutcome {
     pub missing_packet_detected: bool,
     /// Whether the file splitter still has outgoing file data.
     pub file_splitter_has_send_data: bool,
+    /// Relative time until the next fback deadline.
+    ///
+    /// The value is `max(0.0, first_arrival + sleep_time_fback - current_time)` in the
+    /// same units as `current_time`. A gap with instant feedback reports `Some(0.0)`.
+    /// `None` means no fback wake is pending. The library never loops or sleeps
+    /// internally.
+    pub secwake: Option<f64>,
 }
 
 #[macro_export]
@@ -56,19 +79,27 @@ macro_rules! impl_ws_connection {
 }
 
 impl_ws_connection! {
-    /// Build one data packet when the file splitter has payload to send.
+    /// Build and physically send one data packet when the file splitter has payload.
     ///
-    /// Returns `Ok(None)` when there is nothing to send. A successful real or fake
-    /// packet is stored in `wait_queue` under its data counter and the counter
-    /// advances only after the packet has been built.
+    /// Returns `Ok(None)` when there is nothing to send. `send_api` is the physical
+    /// transport sink: it is called exactly once with `non_alloc_buf[..sent_len]` and
+    /// must copy or consume those bytes synchronously. It must not borrow the
+    /// connection or call back into it.
+    ///
+    /// A successful real or fake packet is stored in `wait_queue` under its data
+    /// counter and the counter advances only after the callback accepts the packet.
+    /// On callback error the file splitter and wait queue are restored, and the
+    /// counter, handshake, and EMA are unchanged. `next_resend_at` and `secwake` use
+    /// the priority actually stored by the queue, which may be promoted to an older
+    /// packet's deadline.
     pub fn send_data<F>(
         &mut self,
         force_no_edit_pack_type: Option<bool>,
-        _paste_api: F,
+        mut send_api: F,
         curent_time: f32,
     ) -> Result<Option<SendOutcome>, WTypeErr>
     where
-        F: FnMut(&mut [u8]) -> Result<(), PayloadErr>,
+        F: FnMut(&[u8]) -> Result<(), String>,
     {
         let Some(remaining) = self
             .file_splitter
@@ -87,22 +118,56 @@ impl_ws_connection! {
         let mut next_ctr = packet_ctr;
         add_two(&mut next_ctr).map_err(WTypeErr::WorkTimeErr)?;
 
+        let splitter_backup = self.file_splitter.clone();
         let (mut outcome, payload) =
-            self.build_file_data_packet(force_no_edit_pack_type, remaining, packet_ctr)?;
+            match self.build_file_data_packet(force_no_edit_pack_type, remaining, packet_ctr) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.file_splitter = splitter_backup;
+                    return Err(error);
+                },
+            };
 
-        self.ctrs.my_data = next_ctr;
         let p_order = curent_time + self.network_latency;
         let packet = UnconfirmedPacket {
             attempts: 0,
             payload: Rc::from(payload.into_boxed_slice()),
             is_fake: outcome.is_fake,
         };
-        self.push_wait_packet(packet_ctr, p_order, packet)?;
+        let applied_p_order = match self.push_wait_packet(packet_ctr, p_order, packet) {
+            Ok(value) => value,
+            Err(error) => {
+                self.file_splitter = splitter_backup;
+                return Err(error);
+            },
+        };
 
+        if let Err(error) = send_api(&self.non_alloc_buf[..outcome.sent_len]) {
+            self.file_splitter = splitter_backup;
+            match self.wait_queue.remove(packet_ctr) {
+                Ok(Some(_)) => {},
+                Ok(None) => {
+                    return Err(WTypeErr::WorkTimeErr(format!(
+                        "send_api: {error}; wait_queue packet {packet_ctr} disappeared"
+                    )));
+                },
+                Err(remove_error) => {
+                    return Err(WTypeErr::WorkTimeErr(format!(
+                        "send_api: {error}; wait_queue.remove({packet_ctr}): {remove_error:?}"
+                    )));
+                },
+            }
+            return Err(WTypeErr::WorkTimeErr(format!("send_api: {error}")));
+        }
+
+        self.ctrs.my_data = next_ctr;
         self.advance_handshake_after_empty_file()?;
 
         self.record_send();
-        outcome.next_resend_at = Some(f64::from(self.effective_resend_deadline(p_order)));
+        outcome.next_resend_at = Some(f64::from(
+            self.effective_resend_deadline(applied_p_order),
+        ));
+        outcome.secwake = self.next_resend_in(curent_time);
         Ok(Some(outcome))
     }
 
@@ -117,6 +182,44 @@ impl_ws_connection! {
             + self.connect_param().rto_noise_filtering()
     }
 
+    /// Relative time until the earliest wait-queue packet may be resent.
+    ///
+    /// The scan uses the queue's earliest applied `p_order`. `WSWaitQueue::push`
+    /// promotes a smaller requested priority to the current maximum, so this is the
+    /// actual deadline of the oldest packet, not necessarily the newest request.
+    /// `None` means the wait queue is empty; a past deadline is clamped to `Some(0.0)`.
+    pub fn next_resend_in(&self, now: f32) -> Option<f64> {
+        let (_, p_order) = self.wait_queue.min_elem_id_and_p()?;
+        let deadline = f64::from(self.effective_resend_deadline(p_order));
+        Some((deadline - f64::from(now)).max(0.0))
+    }
+
+    /// Relative time until the current fback batch should be sent.
+    ///
+    /// The deadline is based on the first packet that arrived in the current batch:
+    /// `first_p_in_queue + sleep_time_fback`. Later arrivals do not move it, and
+    /// `rto_noise_filtering` is deliberately not added. `None` means the fback queue
+    /// is empty; a past deadline is clamped to `Some(0.0)`.
+    pub fn next_fback_in(&self, now: f32) -> Option<f64> {
+        let first = self.fback_queue.first_p_in_queue()?;
+        let deadline = f64::from(first + self.connect_param().sleep_time_fback());
+        Some((deadline - f64::from(now)).max(0.0))
+    }
+
+    /// Relative time until either the resend or the fback queue needs attention.
+    ///
+    /// This is the minimum of [`Self::next_resend_in`] and [`Self::next_fback_in`].
+    /// It is `None` only when both queues are empty. `Some(0.0)` means the caller
+    /// should continue or yield immediately; the library does not run an internal loop.
+    pub fn next_wake_in(&self, now: f32) -> Option<f64> {
+        match (self.next_resend_in(now), self.next_fback_in(now)) {
+            (Some(resend), Some(fback)) => Some(resend.min(fback)),
+            (Some(resend), None) => Some(resend),
+            (None, Some(fback)) => Some(fback),
+            (None, None) => None,
+        }
+    }
+
     /// Record one successful normal data send in the resend/send EMA.
     fn record_send(&mut self) {
         self.resend_share.next(0.0);
@@ -125,8 +228,7 @@ impl_ws_connection! {
 
     /// Record one successful physical resend in the resend/send EMA.
     ///
-    /// Wired by the transport callback in step 11_3.
-    #[allow(dead_code)]
+    /// Called once per packet whose bytes were accepted by the transport callback.
     fn record_resend(&mut self) {
         self.resend_share.next(1.0);
         self.refresh_unstability();
@@ -147,8 +249,9 @@ impl_ws_connection! {
 
     /// Apply one multiplicative RTO backoff for a resend scan.
     ///
-    /// The caller applies this once per scan, not once per packet. Wired by step 11_3.
-    #[allow(dead_code)]
+    /// The scan calls this at the first successful transport callback, not once per
+    /// packet. Reinserted packets therefore use the backed-off RTO in their new
+    /// `p_order`.
     fn backoff_latency_after_resend(&mut self) {
         let param = self.connect_param();
         let factor = 1.0 + param.latency_increase_coefficient();
@@ -236,12 +339,18 @@ impl_ws_connection! {
     }
 
     /// Insert a data packet using the packet counter as the queue id.
+    ///
+    /// Returns the `p_order` actually stored by `WSWaitQueue`. The queue is ordered by
+    /// insertion and promotes a smaller priority to the current maximum, so a packet
+    /// requested for an earlier deadline may be stored at the later deadline already in
+    /// the queue. Use the returned value for `next_resend_at` and `secwake`; the input
+    /// argument is only a request, not necessarily the applied deadline.
     fn push_wait_packet(
         &mut self,
         ctr: u64,
         p_order: f32,
         packet: UnconfirmedPacket,
-    ) -> Result<(), WTypeErr> {
+    ) -> Result<f32, WTypeErr> {
         self.wait_queue
             .push(ctr, p_order, packet)
             .map_err(|error| WTypeErr::WorkTimeErr(format!("wait_queue.push: {error:?}")))
@@ -355,20 +464,26 @@ impl_ws_connection! {
         Ok(())
     }
 
-    /// Build one feedback packet from the fback queue.
+    /// Build and physically send one feedback packet from the fback queue.
     ///
     /// Returns `Ok(None)` when the queue is empty and no fake fback was requested.
-    /// A real fback consumes the queue only after a successful packet build; a fake
-    /// fback never consumes it. Fback packets are best-effort and never enter
-    /// `wait_queue`.
+    /// `send_api` is the physical transport sink: it is called exactly once with
+    /// `non_alloc_buf[..sent_len]` and must copy or consume those bytes synchronously.
+    /// It must not borrow the connection or call back into it.
+    ///
+    /// A real fback consumes the queue only after the callback accepts the packet; a
+    /// fake fback never consumes it. On callback error the queue, including its first
+    /// arrival timestamp, is restored and the fback counter does not advance. Fback
+    /// packets are best-effort, never enter `wait_queue`, and therefore return
+    /// `secwake: None`.
     pub fn send_fback<F>(
         &mut self,
         force_no_edit_pack_type: Option<bool>,
-        _paste_api: F,
+        mut send_api: F,
         curent_time: f32,
     ) -> Result<Option<SendOutcome>, WTypeErr>
     where
-        F: FnMut(&mut [u8]) -> Result<(), PayloadErr>,
+        F: FnMut(&[u8]) -> Result<(), String>,
     {
         let explicit_fake = matches!(force_no_edit_pack_type, Some(false));
         if self.fback_queue.is_empty() && !explicit_fake {
@@ -396,22 +511,28 @@ impl_ws_connection! {
             serialized_len,
             packet_ctr,
             curent_time,
+            &mut send_api,
         )?;
         self.ctrs.my_fback = next_ctr;
         Ok(Some(outcome))
     }
 
-    /// Build one fback packet and restore the queue if the build fails.
+    /// Build and send one fback packet, restoring the queue on any error.
     ///
     /// The queue is moved out so the payload callback can borrow it while
-    /// `send_any_pack` borrows the connection mutably.
-    fn build_fback_packet(
+    /// `send_any_pack` borrows the connection mutably. A successful build clears the
+    /// queue; `backup` restores it if the transport callback rejects the packet.
+    fn build_fback_packet<F>(
         &mut self,
         force_no_edit_pack_type: Option<bool>,
         serialized_len: usize,
         packet_ctr: u64,
         curent_time: f32,
-    ) -> Result<SendOutcome, WTypeErr> {
+        send_api: &mut F,
+    ) -> Result<SendOutcome, WTypeErr>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
         let placeholder = self.fback_queue.clone();
         let mut queue = std::mem::replace(&mut self.fback_queue, placeholder);
         let backup = queue.clone();
@@ -433,8 +554,21 @@ impl_ws_connection! {
             },
         );
 
-        self.fback_queue = if result.is_ok() { queue } else { backup };
-        result
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.fback_queue = backup;
+                return Err(error);
+            },
+        };
+
+        if let Err(error) = send_api(&self.non_alloc_buf[..outcome.sent_len]) {
+            self.fback_queue = backup;
+            return Err(WTypeErr::WorkTimeErr(format!("send_api: {error}")));
+        }
+
+        self.fback_queue = queue;
+        Ok(outcome)
     }
 
     /// Retransmit every data packet whose effective retransmission time has expired.
@@ -443,31 +577,48 @@ impl_ws_connection! {
     /// `p_order + sleep_time_fback + rto_noise_filtering <= current_time`. The stored
     /// `p_order` remains the raw RTO deadline; the two guards give the fback batch time
     /// to return and absorb timer noise before an unnecessary resend is attempted.
-    /// Packets keep their original counter and fake/real identity. A successful resend
-    /// removes and reinserts exactly one queue entry with an incremented attempt count.
-    /// The hint is the effective deadline of the last successfully reinserted packet.
+    /// Packets keep their original counter and fake/real identity; the stored packet is
+    /// the only source of truth, so there is no force-real/force-fake argument.
+    ///
+    /// `send_api` is the physical transport sink. It is called exactly once for every
+    /// rebuilt packet, including fake data, with exactly the bytes in
+    /// `non_alloc_buf[..sent_len]`; it must copy or consume those bytes synchronously.
+    /// It must not borrow the connection mutably or call back into it. A callback error
+    /// is mapped to `WTypeErr::WorkTimeErr("send_api: ...")` and leaves the current
+    /// packet queued with unchanged attempts.
+    ///
+    /// A successful callback records one EMA resend event; the first success in the
+    /// scan also applies the one-scan RTO backoff. Then the packet is removed, its
+    /// attempts are incremented, and it is reinserted under the same counter. If the
+    /// packet was already acknowledged and queue removal returns `None`, it is not
+    /// reinserted; sending that duplicate is a documented stale-snapshot limitation.
+    /// `next_resend_at` is the effective deadline of the last reinserted packet;
+    /// `secwake` is the earliest remaining deadline after the whole scan.
     pub fn send_resending<F>(
         &mut self,
-        _force_no_edit_pack_type: Option<bool>,
-        _paste_api: F,
+        mut send_api: F,
         curent_time: f32,
     ) -> Result<Option<SendOutcome>, WTypeErr>
     where
-        F: FnMut(&mut [u8]) -> Result<(), PayloadErr>,
+        F: FnMut(&[u8]) -> Result<(), String>,
     {
         let mut due = std::mem::take(&mut self.prealoc_buf_wait_queue);
-        let result = self.resend_due_packets(&mut due, curent_time);
+        let result = self.resend_due_packets(&mut due, &mut send_api, curent_time);
         due.clear();
         self.prealoc_buf_wait_queue = due;
         result
     }
 
-    /// Scan the wait queue and rebuild each expired packet.
-    fn resend_due_packets(
+    /// Scan the wait queue, rebuild each expired packet, and deliver it to `send_api`.
+    fn resend_due_packets<F>(
         &mut self,
         due: &mut Vec<(u64, f32, UnconfirmedPacket)>,
+        send_api: &mut F,
         curent_time: f32,
-    ) -> Result<Option<SendOutcome>, WTypeErr> {
+    ) -> Result<Option<SendOutcome>, WTypeErr>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
         let due_limit = curent_time
             - self.connect_param().sleep_time_fback()
             - self.connect_param().rto_noise_filtering();
@@ -482,6 +633,7 @@ impl_ws_connection! {
 
         let attempt_limit = self.connect_param().max_num_attempts_resend_package();
         let mut last_reinserted: Option<SendOutcome> = None;
+        let mut backed_off = false;
 
         for (ctr, _p_order, packet) in due.iter() {
             if packet.attempts >= attempt_limit {
@@ -492,38 +644,72 @@ impl_ws_connection! {
                     packet.attempts
                 )));
             }
-
-            let payload_len = packet.payload.len();
-            let is_fake = packet.is_fake;
-            let mut outcome = self.send_any_pack(
-                WhatSend::DataResending,
-                Some(!is_fake),
-                Some(payload_len),
-                payload_len,
-                *ctr,
-                |gate| get_any_payload(&mut PayloadSource::Resend(packet.payload.as_ref()), gate),
-            )?;
-
-            let removed = self.wait_queue.remove(*ctr).map_err(|error| {
-                WTypeErr::WorkTimeErr(format!("wait_queue.remove({ctr}): {error:?}"))
-            })?;
-            let Some((mut stored, _old_p_order)) = removed else {
-                continue;
-            };
-
-            stored.attempts = stored
-                .attempts
-                .checked_add(1)
-                .ok_or_else(|| WTypeErr::WorkTimeErr("resend attempts overflow".to_string()))?;
-            // Keep the queue priority as the raw RTO; the effective resend time adds
-            // sleep_time_fback + rto_noise_filtering for the public hint and due scan.
-            let p_order = curent_time + self.network_latency;
-            self.push_wait_packet(*ctr, p_order, stored)?;
-            outcome.next_resend_at = Some(f64::from(self.effective_resend_deadline(p_order)));
-            last_reinserted = Some(outcome);
+            let outcome = self.send_one_resend(*ctr, packet, send_api, curent_time, &mut backed_off)?;
+            if outcome.is_some() {
+                last_reinserted = outcome;
+            }
         }
 
+        if let Some(outcome) = last_reinserted.as_mut() {
+            outcome.secwake = self.next_resend_in(curent_time);
+        }
         Ok(last_reinserted)
+    }
+
+    /// Build, physically send, and reinsert one due packet.
+    ///
+    /// The queue update happens only after the transport callback accepts the bytes.
+    /// A callback failure therefore leaves the current packet with its old attempts and
+    /// `p_order`; earlier successful packets in the same scan stay processed.
+    fn send_one_resend<F>(
+        &mut self,
+        ctr: u64,
+        packet: &UnconfirmedPacket,
+        send_api: &mut F,
+        curent_time: f32,
+        backed_off: &mut bool,
+    ) -> Result<Option<SendOutcome>, WTypeErr>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
+        let payload_len = packet.payload.len();
+        let is_fake = packet.is_fake;
+        let mut outcome = self.send_any_pack(
+            WhatSend::DataResending,
+            Some(!is_fake),
+            Some(payload_len),
+            payload_len,
+            ctr,
+            |gate| get_any_payload(&mut PayloadSource::Resend(packet.payload.as_ref()), gate),
+        )?;
+
+        send_api(&self.non_alloc_buf[..outcome.sent_len])
+            .map_err(|error| WTypeErr::WorkTimeErr(format!("send_api: {error}")))?;
+
+        self.record_resend();
+        if !*backed_off {
+            self.backoff_latency_after_resend();
+            *backed_off = true;
+        }
+
+        let removed = self
+            .wait_queue
+            .remove(ctr)
+            .map_err(|error| WTypeErr::WorkTimeErr(format!("wait_queue.remove({ctr}): {error:?}")))?;
+        let Some((mut stored, _old_p_order)) = removed else {
+            return Ok(None);
+        };
+
+        stored.attempts = stored
+            .attempts
+            .checked_add(1)
+            .ok_or_else(|| WTypeErr::WorkTimeErr("resend attempts overflow".to_string()))?;
+        let p_order = curent_time + self.network_latency;
+        let applied_p_order = self.push_wait_packet(ctr, p_order, stored)?;
+        outcome.next_resend_at = Some(f64::from(
+            self.effective_resend_deadline(applied_p_order),
+        ));
+        Ok(Some(outcome))
     }
 }
 

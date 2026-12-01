@@ -10,6 +10,10 @@
 #![allow(clippy::todo)]
 
 use super::t5recv_helpers::*;
+use crate::tests::harness_test::{
+    test_connection_with_fresh_handshake_and_timing,
+    test_connection_with_fresh_handshake_and_timing_instant_feedback,
+};
 
 #[test]
 fn data_key_boundary_success_matrix() {
@@ -86,6 +90,56 @@ fn fake_data_is_authenticated_and_acknowledged_without_file_bytes() {
     // from arrival + network_latency.
     assert_eq!(conn.fback_queue.first_p_in_queue(), Some(NOW));
     assert_eq!(conn.udp_queue.how_items_in_me(), 0);
+}
+
+#[test]
+fn recv_data_reports_relative_fback_deadline_without_noise() {
+    const SLEEP: f32 = 20.0;
+    const NOISE: f32 = 5.0;
+    let mut conn =
+        test_connection_with_fresh_handshake_and_timing(MyRole::Initiator, 1000, SLEEP, NOISE);
+    install_new_key(&mut conn, &NEW_KEY, None);
+    let mut bytes = build_packet(0, PackType::Data, true, false, false, false, &NEW_KEY, &[]);
+    let topology = one_topology();
+    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let parsed = parsed_from(&mut bytes, &topology, info);
+
+    let outcome = conn.recv_data(parsed).unwrap();
+    assert_eq!(conn.fback_queue.first_p_in_queue(), Some(NOW));
+    assert_eq!(outcome.secwake, Some(f64::from(SLEEP)));
+    assert_eq!(conn.next_fback_in(NOW), Some(f64::from(SLEEP)));
+    assert_eq!(conn.next_fback_in(NOW + 5.0), Some(f64::from(SLEEP - 5.0)));
+    assert_eq!(
+        conn.next_fback_in(NOW + SLEEP),
+        Some(0.0),
+        "the noise guard must not delay fback"
+    );
+}
+
+#[test]
+fn gap_with_instant_feedback_reports_immediate_secwake() {
+    const SLEEP: f32 = 20.0;
+    let mut conn = test_connection_with_fresh_handshake_and_timing_instant_feedback(
+        MyRole::Initiator,
+        1000,
+        SLEEP,
+        5.0,
+        true,
+    );
+    install_new_key(&mut conn, &NEW_KEY, None);
+    let mut bytes = build_packet(2, PackType::Data, true, false, false, false, &NEW_KEY, &[]);
+    let topology = one_topology();
+    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let parsed = parsed_from(&mut bytes, &topology, info);
+
+    let outcome = conn.recv_data(parsed).unwrap();
+    assert!(outcome.missing_packet_detected);
+    assert_eq!(outcome.secwake, Some(0.0));
+    assert_eq!(
+        conn.next_fback_in(NOW),
+        Some(f64::from(SLEEP)),
+        "the helper still reports the normal fback deadline"
+    );
 }
 
 #[test]
