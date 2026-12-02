@@ -45,7 +45,7 @@ use std::rc::Rc;
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RecvOutcome {
     /// Fully reassembled user file, when this call completed one.
-    pub completed_file: Option<Rcc<Box<[u8]>>>,
+    pub completed_file: Option<Vec<u8>>,
     /// Whether the handshake state advanced during this call.
     pub handshake_progressed: bool,
     /// Whether an fback payload was processed.
@@ -135,7 +135,7 @@ impl_ws_connection! {
         let p_order = curent_time + self.network_latency;
         let packet = UnconfirmedPacket {
             attempts: 0,
-            payload: Rc::from(payload.into_boxed_slice()),
+            payload,
             is_fake: outcome.is_fake,
         };
         let applied_p_order = self.push_wait_packet(packet_ctr, p_order, packet)?;
@@ -157,6 +157,9 @@ impl_ws_connection! {
         if !outcome.is_fake {
             self.file_splitter.commit_send_from(&mut staging);
         }
+        //check
+        debug_assert!(self.file_splitter == staging);
+
         self.ctrs.my_data = next_ctr;
         self.advance_handshake_after_empty_file()?;
 
@@ -233,7 +236,10 @@ impl_ws_connection! {
     /// `rto_noise_filtering` is deliberately not added. `None` means the fback queue
     /// is empty; a past deadline is clamped to `Some(0.0)`.
     pub fn next_fback_in(&self, now: f32) -> Option<f64> {
-        let first = self.fback_queue.first_p_in_queue()?;
+        // This read-only path never nests another fback borrow. A borrow conflict is
+        // treated as "no deadline" instead of panicking.
+        let queue = self.fback_queue.try_borrow().ok()?;
+        let first = queue.first_p_in_queue()?;
         let deadline = f64::from(first + self.connect_param().sleep_time_fback());
         Some((deadline - f64::from(now)).max(0.0))
     }
@@ -332,9 +338,9 @@ impl_ws_connection! {
         force_no_edit_pack_type: Option<bool>,
         real_payload_len: usize,
         packet_ctr: u64,
-    ) -> Result<(SendOutcome, Vec<u8>, WSFileSplitter), WTypeErr> {
+    ) -> Result<(SendOutcome, Rc<[u8]>, WSFileSplitter), WTypeErr> {
         let mut staging = self.file_splitter.fork_send();
-        let mut captured = Vec::new();
+        let mut captured = None;
 
         let result = {
             let mut source = PayloadSource::File(&mut staging);
@@ -345,15 +351,22 @@ impl_ws_connection! {
                 real_payload_len,
                 packet_ctr,
                 |gate| {
-                    captured.clear();
+                    if  captured.is_some(){
+                        return Err(PayloadErr::FileSplitter("The error in `build_file_data_packet` indicates an impossible state or an invalid usage, because `get_payload: F (|gate|)` can only be called once. The variable `let mut captured = None;` has already become `Some`.".to_string()));
+                    }
                     get_any_payload(&mut source, gate)?;
-                    captured.extend_from_slice(gate);
+                    captured = Some(Rc::from(gate));
                     Ok(())
                 },
             )
         };
 
-        result.map(|outcome| (outcome, captured, staging))
+        result.and_then(|outcome| {
+            let payload = captured.ok_or(WTypeErr::WorkTimeErr(
+                "impossible state payload was not captured in build_file_data_packet".to_string(),
+            ))?;
+            Ok((outcome, payload, staging))
+        })
     }
 
     /// Reject a data send when the retransmission queue has no free slot.
@@ -519,25 +532,27 @@ impl_ws_connection! {
         F: FnMut(&[u8]) -> Result<(), String>,
     {
         let explicit_fake = matches!(force_no_edit_pack_type, Some(false));
-        if self.fback_queue.is_empty() && !explicit_fake {
-            return Ok(None);
-        }
-
-        let packet_ctr = self.ctrs.my_fback;
-        let mut next_ctr = packet_ctr;
-        add_two(&mut next_ctr).map_err(WTypeErr::WorkTimeErr)?;
-
-        let serialized_len = if self.fback_queue.is_empty() {
-            0
-        } else {
-            self.fback_queue
-                .payload_len_in_bytes()
-                .map_err(|error| {
+        let serialized_len = {
+            let queue = self.fback_queue.try_borrow().map_err(|_| {
+                WTypeErr::WorkTimeErr("fback_queue is already mutably borrowed".to_string())
+            })?;
+            if queue.is_empty() && !explicit_fake {
+                return Ok(None);
+            }
+            if queue.is_empty() {
+                0
+            } else {
+                queue.payload_len_in_bytes().map_err(|error| {
                     WTypeErr::WorkTimeErr(format!(
                         "fback_queue payload_len_in_bytes: {error:?}"
                     ))
                 })?
+            }
         };
+
+        let packet_ctr = self.ctrs.my_fback;
+        let mut next_ctr = packet_ctr;
+        add_two(&mut next_ctr).map_err(WTypeErr::WorkTimeErr)?;
 
         let outcome = self.build_fback_packet(
             force_no_edit_pack_type,
@@ -550,11 +565,13 @@ impl_ws_connection! {
         Ok(Some(outcome))
     }
 
-    /// Build and send one fback packet, restoring the queue on any error.
+    /// Build and send one fback packet.
     ///
-    /// The queue is moved out so the payload callback can borrow it while
-    /// `send_any_pack` borrows the connection mutably. A successful build clears the
-    /// queue; `backup` restores it if the transport callback rejects the packet.
+    /// The queue is read-only while the packet is built. It is cleared through
+    /// `WSFbackQueue::clear()` only after the transport callback accepts the packet;
+    /// build, length, or callback errors leave the batch untouched. The `Rc` handle is
+    /// cloned so the payload closure can borrow the queue without borrowing `self`
+    /// while `send_any_pack` holds `&mut self`.
     fn build_fback_packet<F>(
         &mut self,
         force_no_edit_pack_type: Option<bool>,
@@ -566,48 +583,42 @@ impl_ws_connection! {
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
-        let placeholder = self.fback_queue.clone();
-        let mut queue = std::mem::replace(&mut self.fback_queue, placeholder);
-        let backup = queue.clone();
-
-        let result = self.send_any_pack(
+        let fback_queue = Rc::clone(&self.fback_queue);
+        let outcome = self.send_any_pack(
             WhatSend::Fback,
             force_no_edit_pack_type,
             Some(serialized_len),
             serialized_len,
             packet_ctr,
             |gate| {
+                let queue = fback_queue.try_borrow().map_err(|_| {
+                    PayloadErr::FbackQueue(
+                        "fback_queue is already mutably borrowed".to_string(),
+                    )
+                })?;
                 get_any_payload(
                     &mut PayloadSource::Fback {
-                        queue: &mut queue,
+                        queue: &queue,
                         current_time: curent_time,
                     },
                     gate,
                 )
             },
-        );
+        )?;
 
-        let outcome = match result {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                self.fback_queue = backup;
-                return Err(error);
-            },
-        };
-
-        let packet_bytes = match self.sent_packet(outcome.sent_len) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                self.fback_queue = backup;
-                return Err(error);
-            },
-        };
+        let packet_bytes = self.sent_packet(outcome.sent_len)?;
         if let Err(error) = send_api(packet_bytes) {
-            self.fback_queue = backup;
             return Err(WTypeErr::WorkTimeErr(format!("send_api: {error}")));
         }
 
-        self.fback_queue = queue;
+        if !outcome.is_fake {
+            self.fback_queue
+                .try_borrow_mut()
+                .map_err(|_| {
+                    WTypeErr::WorkTimeErr("fback_queue is already borrowed".to_string())
+                })?
+                .clear();
+        }
         Ok(outcome)
     }
 
@@ -763,9 +774,14 @@ impl_ws_connection! {
         ctr_p: f32,
         data_pack: Rc<[u8]>,
     ) -> Result<PackAddedStatus, WisErr<String, String>> {
-        if self.fback_queue.free_space()? > 0 {
+        let fback_queue = Rc::clone(&self.fback_queue);
+        let mut fback_queue = fback_queue.try_borrow_mut().map_err(|_| {
+            WisErr::Critical("fback_queue is already borrowed".to_string())
+        })?;
+
+        if fback_queue.free_space()? > 0 {
             if WSQueueState::ElemIdIsBig != self.udp_queue.insert(ctr, &data_pack) {
-                self.fback_queue.push(ctr, ctr_p).map_err(|err| match err {
+                fback_queue.push(ctr, ctr_p).map_err(|err| match err {
                     WisErr::Warning(message) => {
                         WisErr::Warning(format!("fback_queue err: {message}"))
                     }

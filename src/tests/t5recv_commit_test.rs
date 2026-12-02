@@ -51,13 +51,17 @@ fn data_key_boundary_success_matrix() {
 
         let outcome = conn.recv_data(parsed).unwrap();
         assert_eq!(
-            outcome.completed_file.as_deref().map(|file| &**file),
+            outcome.completed_file.as_deref().map(|file| file),
             Some(body.as_slice()),
             "{context}"
         );
         assert_eq!(conn.ctrs.frend_data, counter, "{context}");
         assert!(conn.incoming_data_seen, "{context}");
-        assert_eq!(conn.fback_queue.elems_in_me(), 1, "{context}");
+        assert_eq!(
+            conn.fback_queue.try_borrow().unwrap().elems_in_me(),
+            1,
+            "{context}"
+        );
         assert_eq!(conn.udp_queue.how_items_in_me(), 0, "{context}");
         assert_eq!(
             t1fields::get_ttl(
@@ -85,10 +89,13 @@ fn fake_data_is_authenticated_and_acknowledged_without_file_bytes() {
     assert!(outcome.completed_file.is_none());
     assert_eq!(conn.ctrs.frend_data, 0);
     assert!(conn.incoming_data_seen);
-    assert_eq!(conn.fback_queue.elems_in_me(), 1);
+    assert_eq!(conn.fback_queue.try_borrow().unwrap().elems_in_me(), 1);
     // The fback hold time must be measured from the raw local arrival time, not
     // from arrival + network_latency.
-    assert_eq!(conn.fback_queue.first_p_in_queue(), Some(NOW));
+    assert_eq!(
+        conn.fback_queue.try_borrow().unwrap().first_p_in_queue(),
+        Some(NOW)
+    );
     assert_eq!(conn.udp_queue.how_items_in_me(), 0);
 }
 
@@ -105,7 +112,10 @@ fn recv_data_reports_relative_fback_deadline_without_noise() {
     let parsed = parsed_from(&mut bytes, &topology, info);
 
     let outcome = conn.recv_data(parsed).unwrap();
-    assert_eq!(conn.fback_queue.first_p_in_queue(), Some(NOW));
+    assert_eq!(
+        conn.fback_queue.try_borrow().unwrap().first_p_in_queue(),
+        Some(NOW)
+    );
     assert_eq!(outcome.secwake, Some(f64::from(SLEEP)));
     assert_eq!(conn.next_fback_in(NOW), Some(f64::from(SLEEP)));
     assert_eq!(conn.next_fback_in(NOW + 5.0), Some(f64::from(SLEEP - 5.0)));
@@ -335,7 +345,7 @@ fn nedt_trims_padding_before_file_reassembly() {
         .recv_data(parsed_from(&mut bytes, &topology, info))
         .unwrap();
     assert_eq!(
-        outcome.completed_file.as_deref().map(|file| &**file),
+        outcome.completed_file.as_deref().map(|file| file),
         Some(body.as_slice())
     );
 }
@@ -439,7 +449,7 @@ fn deferred_packet_is_replayed_only_after_key_install_and_reauth() {
     assert!(conn.intermediate_questionable_packages_queue.is_none());
     assert_eq!(conn.completed_files.len(), 1);
     assert_eq!(
-        conn.completed_files.front().map(|file| &***file),
+        conn.completed_files.front().map(|file| &**file),
         Some(body.as_slice())
     );
 }
@@ -487,7 +497,7 @@ fn out_of_order_real_data_reassembles_one_file() {
         .recv_data(parsed_from(&mut first, &topology, info))
         .unwrap();
     assert_eq!(
-        outcome.completed_file.as_deref().map(|file| &**file),
+        outcome.completed_file.as_deref().map(|file| file),
         Some(body.as_slice())
     );
     assert_eq!(conn.udp_queue.how_items_in_me(), 0);

@@ -143,7 +143,7 @@ fn process_handshake_step(conn: &mut TestConn) {
         conn.handshake.send().unwrap();
     } else {
         conn.handshake
-            .recv(Rcc::new(vec![1u8; file_len].into_boxed_slice()))
+            .recv(&vec![1u8; file_len].into_boxed_slice())
             .unwrap();
     }
 }
@@ -623,10 +623,7 @@ fn local_and_peer_handshake_size_steps() {
     let mut passive = test_connection(MyRole::Passive, 1002);
     assert!(!passive.advance_handshake_after_empty_file().unwrap());
     assert!(!passive.file_splitter.i_have_some_send());
-    passive
-        .handshake
-        .recv(Rcc::new(vec![1u8; 2].into_boxed_slice()))
-        .unwrap();
+    passive.handshake.recv(&[1u8; 2]).unwrap();
     assert!(passive.advance_handshake_after_empty_file().unwrap());
     assert!(passive.file_splitter.i_have_some_send());
 }

@@ -61,7 +61,7 @@ pub(crate) struct UnconfirmedPacket {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DeferredPacket {
     /// Complete packet bytes exactly as received.
-    pub(crate) bytes: Rc<[u8]>,
+    pub(crate) bytes: Box<[u8]>,
     /// Packet topology selected from the public tricky byte / scheme.
     pub(crate) topology: PackTopology,
     /// Publicly parsed identifiers, retained for the retry path.
@@ -170,7 +170,13 @@ pub struct WsConnection<
     /// (`connect_param.maximum_length_queue_unconfirmed_packages()`), and its element
     /// type matches the elements stored in `wait_queue`.
     pub(crate) prealoc_buf_wait_queue: Vec<(u64, f32, UnconfirmedPacket)>,
-    pub(crate) fback_queue: WSFbackQueue<f32>,
+    /// Feedback queue.
+    ///
+    /// The `Rc<RefCell<_>>` handle lets `build_fback_packet` keep a read-only queue
+    /// handle across the mutable `send_any_pack` call without cloning the queue.
+    /// Access it only through `try_borrow` / `try_borrow_mut`, and reset a consumed
+    /// batch through `WSFbackQueue::clear()`.
+    pub(crate) fback_queue: Rc<RefCell<WSFbackQueue<f32>>>,
     /// Holds pre-authentication packets that failed decryption during an unfinished
     /// handshake, so they can be retried after the new key is installed.
     ///
@@ -212,7 +218,7 @@ pub struct WsConnection<
     /// Normally a file is returned by the same `recv_data` call that completed it.
     /// A queued deferred packet can complete a file during key installation, where
     /// there is no outcome to return yet; such files wait here.
-    pub(crate) completed_files: VecDeque<Rcc<Box<[u8]>>>,
+    pub(crate) completed_files: VecDeque<Vec<u8>>,
     pub(crate) ctrs: Countrs,
     /// Whether at least one incoming data packet has been accepted.
     ///
@@ -382,12 +388,14 @@ impl_ws_connection! {
             end_key: None,
         };
 
-        let fback_queue = WSFbackQueue::new(
-            pack_sheme.counter_slice_any,
-            connect_param.maximum_length_fback_queue_packages(),
-            connect_param.mtu(),
-        )
-        .map_err(WisErr::Critical)?;
+        let fback_queue = Rc::new(RefCell::new(
+            WSFbackQueue::new(
+                pack_sheme.counter_slice_any,
+                connect_param.maximum_length_fback_queue_packages(),
+                connect_param.mtu(),
+            )
+            .map_err(WisErr::Critical)?,
+        ));
 
         let file_splitter = WSFileSplitter::new(connect_param.max_len_file())
             .map_err(WisErr::Critical)?;
@@ -405,7 +413,16 @@ impl_ws_connection! {
             };
 
         let tenk: Tencrer = Tencrer::new(default_enc_key, None).map_err(WisErr::Critical)?;
-        let resend_share = Ema::new(fback_queue.capacity());
+        let resend_share = Ema::new(
+            fback_queue
+                .try_borrow()
+                .map_err(|_| {
+                    WisErr::Critical(
+                        "fback_queue borrow failed during connection construction".to_string(),
+                    )
+                })?
+                .capacity(),
+        );
         let mut connection = Self {
             tricky_byter,
 

@@ -1558,7 +1558,8 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
     ///`current_time - first_p_in_queue`, or `None` for an empty queue. Use
     ///`first_p_in_queue()` when the raw first arrival timestamp is needed.
     ///
-    ///The queue is completely cleared of internal objects on return.
+    ///On success the consumed batch is reset through [`Self::clear`]. On any error the
+    ///queue is left untouched.
     pub fn get_ctrs_as_byte_pack_vec(
         &mut self,
         current_time: P,
@@ -1580,11 +1581,7 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
             &mut ret_vec,
             false,
         )?;
-
-        debug_assert!(self.ptr == 0);
-        debug_assert!(self.min == 0);
-        debug_assert!(self.max == 0);
-        debug_assert!(self.first_p_in_queue.is_none());
+        self.clear();
 
         Ok((ret_vec.into_boxed_slice(), ret.1))
     }
@@ -1620,7 +1617,8 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
     /// Get the full set of reverse counters, copied into a byte array to avoid extra
     /// allocation. Required slice length: `self.payload_len_in_bytes()`; longer
     /// slices are allowed and their tail is zeroed iff `fill_tail_zeros == true`.
-    /// The queue is fully cleared on return.
+    /// Serialization is read-only. After a successful send, the caller must reset the
+    /// consumed batch through [`Self::clear`].
     ///
     /// If the queue is empty, no subtraction is performed and the serialized P field
     /// is just `P::zero()`; the function returns `Ok((0, None))`.
@@ -1647,7 +1645,8 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
     ///   `P::zero()` when the queue is empty.
     /// * `8 bytes u64 main ctr` — `self.min` via `u64_to_1_8bytes`.
     /// * `ctr_1..ctr_N` — `(ctr - self.min)` in `self.ctr_slice_len` bytes each;
-    ///   `ctr_N` is always `0` (min is swapped into the last slot first).
+    ///   `ctr_N` is always `0` because the minimum is emitted in the last slot. The
+    ///   queue itself is not reordered; the swap is applied only to the output.
     ///
     /// # Return
     ///
@@ -1656,7 +1655,7 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
     ///   `None` for an empty queue.
 
     pub fn copy_ctrs_pack_to_slice(
-        &mut self,
+        &self,
         current_time: P,
         pack_payload_slice: &mut [u8],
         fill_tail_zeros: bool,
@@ -1669,7 +1668,7 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
     }
 
     fn copy_ctrs_pack_to_slice_priv(
-        &mut self,
+        &self,
         p_my: P,
         pack_payload_slice: &mut [u8],
         fill_tail_zeros: bool,
@@ -1725,7 +1724,9 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
             .checked_sub(1)
             .ok_or_else(|| WisErr::critical("impossible state overflow when subtracting"))?;
 
-        // Read values first using safe indexing to avoid overlapping mutable borrows
+        // Preserve the old wire layout without mutating the queue: the minimum is
+        // logically swapped into the last slot and the last value takes its slot.
+        // The caller clears the consumed batch explicitly with `clear()`.
         let min_val = *self
             .data
             .get(self.ptr_of_min)
@@ -1734,18 +1735,7 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
             .data
             .get(last_idx)
             .ok_or_else(|| WisErr::critical("invalid last index"))?;
-
-        // Write back using separate mutable borrows to satisfy borrow checker
-        if self.ptr_of_min != last_idx {
-            *self
-                .data
-                .get_mut(self.ptr_of_min)
-                .ok_or_else(|| WisErr::critical("invalid min index"))? = last_val;
-            *self
-                .data
-                .get_mut(last_idx)
-                .ok_or_else(|| WisErr::critical("invalid last index"))? = min_val;
-        }
+        let swap_min_and_last = self.ptr_of_min != last_idx;
 
         let payload_rest = pack_payload_real
             .get_mut(
@@ -1759,11 +1749,19 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
             .ok_or_else(|| WisErr::critical("invalid payload rest slice"))?;
 
         // Use iterator with take() instead of slicing [..] to avoid direct indexing
-        for (sls, ctr_val) in payload_rest
+        for (index, (sls, ctr_val)) in payload_rest
             .chunks_exact_mut(self.ctr_slice_len)
             .zip(self.data.iter().take(self.ptr))
+            .enumerate()
         {
-            let diff = (*ctr_val).checked_sub(self.min).ok_or_else(|| {
+            let effective_ctr = if swap_min_and_last && index == self.ptr_of_min {
+                last_val
+            } else if swap_min_and_last && index == last_idx {
+                min_val
+            } else {
+                *ctr_val
+            };
+            let diff = effective_ctr.checked_sub(self.min).ok_or_else(|| {
                 WisErr::critical(
                     "algorithm error, the minimum value must be less than any value in the array",
                 )
@@ -1775,11 +1773,23 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
             })?;
         }
 
+        Ok((payload_len_in_bytes, Some(p_my)))
+    }
+
+    /// Reset the consumed batch and make the queue empty.
+    ///
+    /// `copy_ctrs_pack_to_slice` is read-only; after its output has been accepted by
+    /// the transport, call this method to drop the batch. Do not reset `ptr`, `min`,
+    /// `max`, or `first_p_in_queue` at call sites.
+    pub fn clear(&mut self) {
         self.ptr = 0;
         self.max = 0;
         self.min = 0;
         self.first_p_in_queue = None;
-        Ok((payload_len_in_bytes, Some(p_my)))
+        debug_assert!(self.ptr == 0);
+        debug_assert!(self.min == 0);
+        debug_assert!(self.max == 0);
+        debug_assert!(self.first_p_in_queue.is_none());
     }
 
     fn len_check<'a>(

@@ -758,7 +758,7 @@ pub trait HandMaker<T: Clone + EndCryptStuctor>: Sized {
     ///
     fn send(&mut self) -> Result<Rcc<Box<[u8]>>, String>;
     ///
-    fn recv(&mut self, file: Rcc<Box<[u8]>>) -> Result<(), String>;
+    fn recv(&mut self, file: &[u8]) -> Result<(), String>;
 }
 
 ///It's too complicated to explain. I hope I don't forget to add this as an example for
@@ -872,7 +872,7 @@ where
                         // clone the passive BEFORE recv(), so its pointer still
                         // points at the current step, and its send() must fail.
                         let mut temp_passive = passve.clone();
-                        passve.recv(intua.send()?)?;
+                        passve.recv(intua.send().as_ref()?)?;
                         if temp_passive.send().is_ok() {
                             return Err("Passive send() returned Ok while the Initiator's \
                                  send() was the one in queue at that moment. On an \
@@ -887,7 +887,7 @@ where
                         // Passive sends, initiator receives. Inverse check:
                         // the initiator must NOT be allowed to send on this step.
                         let mut temp_init = intua.clone();
-                        intua.recv(passve.send()?)?;
+                        intua.recv(passve.send().as_ref()?)?;
                         if temp_init.send().is_ok() {
                             return Err("Initiator send() returned Ok while the Passive's \
                                  send() was the one in queue at that moment. On a \

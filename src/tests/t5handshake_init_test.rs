@@ -10,7 +10,6 @@
 #![allow(clippy::todo)]
 
 use std::marker::PhantomData;
-use std::rc::Rc;
 
 use crate::t1dumb_srct::{
     DumpCrcser, DumpEnc, DumpEndCrypt, DumpHandMaker, DumpNonser, DumpRandomer, DumpThrasher,
@@ -107,7 +106,7 @@ where
         Ok(Rcc::new(self.send_payload.clone().into_boxed_slice()))
     }
 
-    fn recv(&mut self, _file: Rcc<Box<[u8]>>) -> Result<(), String> {
+    fn recv(&mut self, _file: &[u8]) -> Result<(), String> {
         let step = self
             .steps
             .get(self.ptr)
@@ -151,7 +150,7 @@ where
         Err("bad-first handmaker must not send".to_string())
     }
 
-    fn recv(&mut self, _file: Rcc<Box<[u8]>>) -> Result<(), String> {
+    fn recv(&mut self, _file: &[u8]) -> Result<(), String> {
         Ok(())
     }
 }
@@ -216,7 +215,7 @@ fn deferred_for(bytes: &[u8]) -> DeferredPacket {
         PackScheme::GroupPack(_) => panic!("test parameters use one topology"),
     };
     DeferredPacket {
-        bytes: Rc::from(bytes.to_vec().into_boxed_slice()),
+        bytes: bytes.to_vec().into_boxed_slice(),
         topology,
         identified: Identified {
             my_metall_id: 4001,
@@ -460,7 +459,7 @@ fn full_dump_handshake_installs_the_same_key_on_both_sides() {
     let mut first_maker =
         DumpHandMaker::<DumpEndCrypt>::new(MyRole::Initiator, &test_seeds().handmaker).unwrap();
     let first_file = first_maker.send().unwrap();
-    passive.handshake.recv(first_file).unwrap();
+    passive.handshake.recv(first_file.as_ref()).unwrap();
     clear_send_file(&mut initiator);
 
     for _ in 0..4 {
@@ -469,11 +468,11 @@ fn full_dump_handshake_installs_the_same_key_on_both_sides() {
         match (initiator_step, passive_step) {
             (AtomHandFile::InitiatorFileSize(_), AtomHandFile::InitiatorFileSize(_)) => {
                 let file = initiator.handshake.send().unwrap();
-                passive.handshake.recv(file).unwrap();
+                passive.handshake.recv(file.as_ref()).unwrap();
             },
             (AtomHandFile::PassiveFileSize(_), AtomHandFile::PassiveFileSize(_)) => {
                 let file = passive.handshake.send().unwrap();
-                initiator.handshake.recv(file).unwrap();
+                initiator.handshake.recv(file.as_ref()).unwrap();
             },
             (left, right) => panic!("handshake steps diverged: {left:?} vs {right:?}"),
         }

@@ -4,7 +4,7 @@
 
 use crate::t5connecta::{PayloadErr, RecvOutcome, SendKind, SendOutcome};
 use crate::tests::harness_test::{TestConn, test_connection_with_fresh_handshake};
-use crate::w1types::{MyRole, Rcc, WTypeErr};
+use crate::w1types::{MyRole, WTypeErr};
 
 fn fill_gate(gate: &mut [u8]) -> Result<(), WTypeErr> {
     let filler = |out: &mut [u8]| -> Result<(), PayloadErr> {
@@ -124,7 +124,7 @@ fn recv_outcome_defaults_to_no_file_and_accepts_completed_file() {
     assert!(!outcome.fback_processed);
     assert_eq!(outcome.secwake, None);
 
-    let file: Rcc<Box<[u8]>> = Rcc::new(vec![1u8, 2, 3].into_boxed_slice());
+    let file = vec![1u8, 2, 3];
     outcome.completed_file = Some(file.clone());
     outcome.fback_processed = true;
     outcome.missing_packet_detected = true;

@@ -644,7 +644,11 @@ macro_rules! recv_state_body {
             final_close_received: $conn.final_close_received,
             wait_queue,
             udp_queue: $conn.udp_queue.test_get_state(),
-            fback_queue: $conn.fback_queue.test_get_state(),
+            fback_queue: $conn
+                .fback_queue
+                .try_borrow()
+                .expect("fback_queue must not be mutably borrowed")
+                .test_get_state(),
             file_splitter: $conn.file_splitter.clone(),
             completed_files_len: $conn.completed_files.len(),
             active_is_new: $conn.encrypt.active_is_new_key(),

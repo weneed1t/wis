@@ -176,9 +176,17 @@ fn wake_helpers_return_none_only_when_both_queues_are_empty() {
 fn next_fback_in_uses_first_arrival_and_ignores_noise() {
     const SLEEP: f32 = 20.0;
     const NOISE: f32 = 5.0;
-    let mut conn = new_conn_with_timing(SLEEP, NOISE);
-    conn.fback_queue.push(0, NOW).unwrap();
-    conn.fback_queue.push(2, NOW + 10.0).unwrap();
+    let conn = new_conn_with_timing(SLEEP, NOISE);
+    conn.fback_queue
+        .try_borrow_mut()
+        .unwrap()
+        .push(0, NOW)
+        .unwrap();
+    conn.fback_queue
+        .try_borrow_mut()
+        .unwrap()
+        .push(2, NOW + 10.0)
+        .unwrap();
 
     assert_eq!(conn.next_fback_in(NOW), Some(f64::from(SLEEP)));
     assert_eq!(conn.next_fback_in(NOW + 5.0), Some(f64::from(SLEEP - 5.0)));
@@ -196,7 +204,11 @@ fn next_wake_in_chooses_the_earliest_of_both_queues() {
     const SLEEP: f32 = 20.0;
     const NOISE: f32 = 5.0;
     let mut conn = new_conn_with_timing(SLEEP, NOISE);
-    conn.fback_queue.push(0, NOW + 5.0).unwrap();
+    conn.fback_queue
+        .try_borrow_mut()
+        .unwrap()
+        .push(0, NOW + 5.0)
+        .unwrap();
     conn.wait_queue
         .push(
             0,
@@ -213,7 +225,11 @@ fn next_wake_in_chooses_the_earliest_of_both_queues() {
     assert_eq!(conn.next_resend_in(NOW), Some(35.0));
     assert_eq!(conn.next_wake_in(NOW), Some(25.0));
 
-    conn.fback_queue.push(2, NOW + 30.0).unwrap();
+    conn.fback_queue
+        .try_borrow_mut()
+        .unwrap()
+        .push(2, NOW + 30.0)
+        .unwrap();
     assert_eq!(
         conn.next_fback_in(NOW),
         Some(25.0),
@@ -222,7 +238,12 @@ fn next_wake_in_chooses_the_earliest_of_both_queues() {
     assert_eq!(conn.next_wake_in(NOW), Some(25.0));
 
     let mut second = new_conn_with_timing(SLEEP, NOISE);
-    second.fback_queue.push(0, NOW + 30.0).unwrap();
+    second
+        .fback_queue
+        .try_borrow_mut()
+        .unwrap()
+        .push(0, NOW + 30.0)
+        .unwrap();
     second
         .wait_queue
         .push(
@@ -243,7 +264,7 @@ fn next_wake_in_chooses_the_earliest_of_both_queues() {
 #[test]
 fn ema_span_matches_fback_queue_capacity() {
     let conn = new_conn();
-    let capacity = conn.fback_queue.capacity() as f64;
+    let capacity = conn.fback_queue.try_borrow().unwrap().capacity() as f64;
     assert_eq!(conn.f_resend_share_alpha(), 2.0 / (capacity + 1.0));
 }
 
@@ -398,7 +419,11 @@ fn successful_send_data_feeds_zero_for_real_and_fake_packets() {
 fn send_fback_does_not_feed_the_ema() {
     let mut conn = new_conn();
     conn.f_record_resend_event();
-    conn.fback_queue.push(0, 0.0).unwrap();
+    conn.fback_queue
+        .try_borrow_mut()
+        .unwrap()
+        .push(0, 0.0)
+        .unwrap();
     let before = conn.f_resend_share_share();
 
     conn.send_fback(Some(true), |_gate| Ok(()), NOW)

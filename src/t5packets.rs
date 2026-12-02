@@ -127,8 +127,9 @@ pub(crate) enum PayloadSource<'a> {
     File(&'a mut WSFileSplitter),
     /// Fback queue and the timestamp used to serialize its time field.
     Fback {
-        /// Queue whose counters will be copied and cleared.
-        queue: &'a mut WSFbackQueue<f32>,
+        /// Queue whose counters are copied. Serialization is read-only; the caller
+        /// must call `WSFbackQueue::clear()` after the transport accepts the packet.
+        queue: &'a WSFbackQueue<f32>,
         /// Sender clock used for the serialized elapsed-time field.
         current_time: f32,
     },
@@ -139,8 +140,9 @@ pub(crate) enum PayloadSource<'a> {
 /// Fill exactly `gate.len()` useful payload bytes from `source`.
 ///
 /// This function never writes padding and never includes padding in the gate.
-/// On `Err`, the source must remain usable: file/fback sources are checked before
-/// they are consumed, and the resend source is read-only.
+/// On `Err`, the source must remain usable: file sources are checked before they are
+/// consumed, fback serialization is read-only, and the resend source is read-only. A
+/// successful fback send must be followed by `WSFbackQueue::clear()`.
 pub(crate) fn get_any_payload(
     source: &mut PayloadSource<'_>,
     gate: &mut [u8],
@@ -178,9 +180,12 @@ fn fill_from_file(splitter: &mut WSFileSplitter, gate: &mut [u8]) -> Result<(), 
     Ok(())
 }
 
-/// Fill a gate with the exact fback serialization, leaving the queue intact on mismatch.
+/// Fill a gate with the exact fback serialization without mutating the queue.
+///
+/// The caller clears the batch with `WSFbackQueue::clear()` after the packet is
+/// accepted by the transport.
 fn fill_from_fback(
-    queue: &mut WSFbackQueue<f32>,
+    queue: &WSFbackQueue<f32>,
     current_time: f32,
     gate: &mut [u8],
 ) -> Result<(), PayloadErr> {
@@ -289,7 +294,6 @@ thread_local! {
 }
 
 #[allow(clippy::too_many_arguments)]
-
 ///only test!
 fn init_all_pack_to_send_wrapper<
     Tenc: EncWis<EndCpt>,

@@ -9,6 +9,7 @@ use crate::w1types::{
 //EndCpt: EndCryptStuctor + Clone,
 //#[cfg(test)]
 use crate::w1types::PackAddedStatus;
+use std::cell::RefMut;
 use std::rc::Rc;
 
 #[cfg(test)]
@@ -1271,8 +1272,10 @@ mod tests_get_needy_pack_param {
 impl_ws_connection! {
     #[cfg(test)]
     ///get_udp f
-    pub fn test_get_fback(&mut self) -> &mut WSFbackQueue<f32> {
-        &mut self.fback_queue
+    pub fn test_get_fback(&mut self) -> RefMut<'_, WSFbackQueue<f32>> {
+        self.fback_queue
+            .try_borrow_mut()
+            .expect("fback_queue must not be borrowed")
     }
     #[cfg(test)]
     ///get_udp
@@ -1282,7 +1285,10 @@ impl_ws_connection! {
     #[cfg(test)]
     ///swap_udp fb
     pub fn test_swap_fback(&mut self, fb: WSFbackQueue<f32>) {
-        self.fback_queue = fb;
+        *self
+            .fback_queue
+            .try_borrow_mut()
+            .expect("fback_queue must not be borrowed") = fb;
     }
     #[cfg(test)]
     ///swap_udp q
@@ -1349,7 +1355,7 @@ mod test_get_queque_process {
 
                     if need_clean {
                         {
-                            let ffb = tw.test_get_fback();
+                            let mut ffb = tw.test_get_fback();
                             let _ = ffb.get_ctrs_as_byte_pack_vec(999999999.0);
                         }
 

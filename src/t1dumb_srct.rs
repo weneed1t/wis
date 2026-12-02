@@ -668,7 +668,7 @@ where
         }
     }
 
-    fn recv(&mut self, _file: Rcc<Box<[u8]>>) -> Result<(), String> {
+    fn recv(&mut self, _file: &[u8]) -> Result<(), String> {
         #[cfg(not(test))]
         {
             panic!(

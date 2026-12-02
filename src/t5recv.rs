@@ -23,7 +23,7 @@ use crate::t5conn_new::{DeferredPacket, WsConnection};
 use crate::t5connecta::RecvOutcome;
 use crate::w1types::{
     Crcser, Cryptlag, EncWis, EndCryptStuctor, HandMaker, HeadByteStruct, Identified, Noncer,
-    PackType, Randomer, Rcc, Thrasher, TrickyBMaker, WSQueueState, WTypeErr, WisErr,
+    PackType, Randomer, Thrasher, TrickyBMaker, WSQueueState, WTypeErr, WisErr,
 };
 use std::rc::Rc;
 
@@ -103,6 +103,10 @@ impl_ws_connection! {
             ))
         })?;
 
+
+        if let Err(error) =
+            self.decrypt_incoming(pack, topology, pack_type, counter)
+        {
         // The copy is taken before decryption because a backend may mutate the buffer
         // before reporting a tag failure. It is retained only if authentication fails.
         let can_defer = !self.handshake_is_end()
@@ -110,14 +114,11 @@ impl_ws_connection! {
                 .intermediate_questionable_packages_queue
                 .as_ref()
                 .is_some_and(|queue| queue.free_space() > 0);
-        let deferred_bytes =
-            can_defer.then(|| Rc::from(pack.to_vec().into_boxed_slice()));
 
-        if let Err(error) =
-            self.decrypt_incoming(pack, topology, pack_type, counter)
-        {
+
+
             if matches!(error, WTypeErr::PackageDamaged(_))
-                && let Some(bytes) = deferred_bytes
+                && let Some(bytes) = can_defer.then(|| pack.to_vec().into_boxed_slice())
             {
                 let deferred = DeferredPacket {
                     bytes,
@@ -264,7 +265,7 @@ impl_ws_connection! {
         self.incoming_data_seen = true;
 
         let free = self
-            .fback_queue
+            .fback_queue.try_borrow().map_err(|_| WTypeErr::WorkTimeErr("unreal state fback_queue.try_borrow().map_err is borrow ".to_string()))?
             .free_space()
             .map_err(|error| map_wis_err("fback_queue.free_space", error))?;
         if free == 0 {
@@ -273,7 +274,7 @@ impl_ws_connection! {
         // Store raw local arrival time. The fback hold time is measured from the
         // first packet in the batch, so adding network_latency here would make the
         // receiver-side wait appear shorter by one one-way latency.
-        self.fback_queue
+        self.fback_queue.try_borrow_mut().map_err(|_| WTypeErr::WorkTimeErr("unreal state fback_queue.try_borrow_mut().push is borrow ".to_string()))?
             .push(counter, current_time)
             .map_err(|error| map_wis_err("fback_queue.push", error))?;
 
@@ -416,6 +417,7 @@ impl_ws_connection! {
     /// Drain all contiguous reordered packets and feed real payloads to the splitter.
     fn drain_udp_queue(&mut self, outcome: &mut RecvOutcome) -> Result<(), WTypeErr> {
         let mut drained = std::mem::take(&mut self.prealoc_buf_udp_queue);
+        debug_assert!(drained.is_empty(),"Error: 'drained' must always be empty before filling!");
         let result = self.drain_udp_queue_inner(&mut drained, outcome);
         drained.clear();
         self.prealoc_buf_udp_queue = drained;
@@ -438,10 +440,10 @@ impl_ws_connection! {
                 continue;
             }
 
-            let mut files: Vec<Rcc<Box<[u8]>>> = Vec::new();
+            let mut files: Vec<Vec<u8>> = Vec::new();
             self.file_splitter
                 .slices_to_files_as_iter(payload.as_ref(), |file| {
-                    files.push(Rcc::new(file.to_vec().into_boxed_slice()));
+                    files.push(std::mem::take(file));
                     Ok(())
                 })
                 .map_err(|error| WTypeErr::WorkTimeErr(format!("file splitter: {error}")))?;
@@ -457,7 +459,7 @@ impl_ws_connection! {
     /// Route a completed file into the handshake or into the public outcome queue.
     fn handle_completed_file(
         &mut self,
-        file: Rcc<Box<[u8]>>,
+        file: Vec<u8>,
         outcome: &mut RecvOutcome,
     ) -> Result<(), WTypeErr> {
         if self.handshake_is_end() {
@@ -466,7 +468,7 @@ impl_ws_connection! {
         }
 
         self.handshake
-            .recv(file)
+            .recv(&file)
             .map_err(|error| WTypeErr::WorkTimeErr(format!("handshake.recv: {error}")))?;
         outcome.handshake_progressed = true;
 
@@ -486,10 +488,10 @@ impl_ws_connection! {
             return;
         };
 
-        for deferred in queue.take_all() {
-            let mut bytes = deferred.bytes.as_ref().to_vec();
+        for mut deferred in queue.take_all() {
+
             let parsed = ParsedPacket {
-                pack: &mut bytes,
+                pack: &mut deferred.bytes,
                 topology: &deferred.topology,
                 identified: deferred.identified,
                 len: deferred.len,

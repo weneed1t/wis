@@ -819,7 +819,11 @@ fn resend_key_selection_uses_the_queue_counter_boundary() {
 #[test]
 fn fback_is_never_present_in_the_resend_queue() {
     let mut conn = new_conn();
-    conn.fback_queue.push(0, NOW - 1.0).unwrap();
+    conn.fback_queue
+        .try_borrow_mut()
+        .unwrap()
+        .push(0, NOW - 1.0)
+        .unwrap();
     conn.send_fback(Some(true), |_gate| Ok(()), NOW)
         .unwrap()
         .unwrap();
@@ -906,7 +910,7 @@ fn callback_error(index: usize) -> WTypeErr {
 }
 
 fn expected_unstability(conn: &TestConn, events: usize) -> f32 {
-    let mut ema = Ema::new(conn.fback_queue.capacity());
+    let mut ema = Ema::new(conn.fback_queue.try_borrow().unwrap().capacity());
     let mut value = 0.0;
     for _ in 0..events {
         value = ema.next(1.0);
@@ -1059,7 +1063,8 @@ fn check_matrix_case(
         latency_after,
         &context,
     );
-    let has_wake = !conn.wait_queue.is_empty() || !conn.fback_queue.is_empty();
+    let has_wake =
+        !conn.wait_queue.is_empty() || !conn.fback_queue.try_borrow().unwrap().is_empty();
     assert_eq!(conn.next_wake_in(NOW).is_some(), has_wake, "{context}");
 }
 

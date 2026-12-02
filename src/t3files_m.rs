@@ -17,15 +17,21 @@ use std::cmp::min;
 
 #[derive(Debug, PartialEq, Clone)]
 ///no cm
-pub struct DataDrain {
+pub(crate) struct DataDrain {
     ///no cm
-    pub ptr_in_head: usize,
+    pub(crate) ptr_in_head: usize,
     ///no cm
-    pub ptr_in_body: usize,
+    pub(crate) ptr_in_body: usize,
     ///no cm
-    pub len_of_head: usize,
+    pub(crate) len_of_head: usize,
     ///no cm
-    pub head: [u8; FILE_HEAD_LEN],
+    pub(crate) head: [u8; FILE_HEAD_LEN],
+}
+#[derive(Debug, PartialEq, Clone)]
+pub(crate) struct Drain {
+    pub(crate) weak: Option<DataDrain>,
+    pub(crate) strong: DataDrain,
+    pub(crate) head: [u8; FILE_HEAD_LEN],
 }
 
 ///The WSFileSplitter structure is needed to split the data stream into separate
@@ -387,7 +393,7 @@ impl WSFileSplitter {
     /// associated connection state instead of continuing with this splitter.
     pub fn slices_to_files_as_iter<F>(&mut self, slice: &[u8], mut on_file: F) -> Result<(), String>
     where
-        F: FnMut(&[u8]) -> Result<(), String>,
+        F: FnMut(&mut Vec<u8>) -> Result<(), String>,
     {
         let mut slice = slice;
         let mut old_slice_len = slice.len();
@@ -592,7 +598,7 @@ impl WSFileSplitter {
                     "Panicking is an impossible state because this code is executed only when \
                      self.recv_data is Some.",
                 )?;
-                let completed_file = recv_data_opt.1.ok_or(
+                let mut completed_file = recv_data_opt.1.ok_or(
                     "Panic is an impossible state because this code only executes when \
                      self.recv_data is Some() and it has Some() vector and it's only called when \
                      the file is completely received, at this point the file should be longer \
@@ -601,7 +607,7 @@ impl WSFileSplitter {
 
                 self.recv_data = None;
                 self.recv_body_len = None;
-                on_file(&completed_file)?;
+                on_file(&mut completed_file)?;
             }
 
             if slice.is_empty() {

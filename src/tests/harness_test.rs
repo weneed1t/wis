@@ -46,7 +46,7 @@ pub fn dummy_deferred_packet(connection: &TestConn, bytes: &[u8]) -> DeferredPac
         PackScheme::GroupPack(_) => panic!("test parameters use one topology"),
     };
     DeferredPacket {
-        bytes: Rc::from(bytes.to_vec().into_boxed_slice()),
+        bytes: bytes.to_vec().into_boxed_slice(),
         topology,
         identified: *connection.identified(),
         len: bytes.len(),
@@ -398,8 +398,16 @@ pub fn snapshot(connection: &TestConn) -> ConnectionSnapshot {
         wait_queue_capacity: connection.wait_queue.capacity(),
         udp_queue_len: connection.udp_queue.how_items_in_me(),
         udp_queue_capacity: connection.udp_queue.capacity(),
-        fback_queue_len: connection.fback_queue.elems_in_me(),
-        fback_queue_capacity: connection.fback_queue.capacity(),
+        fback_queue_len: connection
+            .fback_queue
+            .try_borrow()
+            .expect("fback_queue must not be mutably borrowed")
+            .elems_in_me(),
+        fback_queue_capacity: connection
+            .fback_queue
+            .try_borrow()
+            .expect("fback_queue must not be mutably borrowed")
+            .capacity(),
         handshake_finished: connection.handshake_is_end(),
         was_killed: connection.was_killed,
         peer_kill_received: connection.peer_kill_received,

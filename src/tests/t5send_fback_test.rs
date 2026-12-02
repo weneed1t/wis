@@ -53,11 +53,13 @@ fn fill_fback(conn: &mut TestConn, state: QueueState) -> usize {
         QueueState::Empty => 0,
         QueueState::One => 1,
         QueueState::Many => 3,
-        QueueState::Capacity => conn.fback_queue.capacity(),
+        QueueState::Capacity => conn.fback_queue.try_borrow().unwrap().capacity(),
     };
     for index in 0..count {
         let ctr = (index as u64) * 2;
         conn.fback_queue
+            .try_borrow_mut()
+            .unwrap()
             .push(ctr, NOW - 5.0 - index as f32)
             .unwrap();
     }
@@ -65,7 +67,7 @@ fn fill_fback(conn: &mut TestConn, state: QueueState) -> usize {
 }
 
 fn serialized_expected(conn: &TestConn) -> Vec<u8> {
-    let mut queue = conn.fback_queue.clone();
+    let queue = conn.fback_queue.try_borrow().unwrap().clone();
     let len = queue.payload_len_in_bytes().unwrap();
     let mut out = vec![0u8; len];
     queue.copy_ctrs_pack_to_slice(NOW, &mut out, false).unwrap();
@@ -156,7 +158,10 @@ fn real_fback_serializes_exact_bytes_and_clears_queue() {
         );
         assert_eq!(conn.my_ctr_fback(), FBACK_START_CTR + 2, "state={state:?}");
         assert_eq!(conn.my_ctr_data(), data_before, "state={state:?}");
-        assert!(conn.fback_queue.is_empty(), "state={state:?}");
+        assert!(
+            conn.fback_queue.try_borrow().unwrap().is_empty(),
+            "state={state:?}"
+        );
         assert!(conn.wait_queue.is_empty(), "state={state:?}");
         assert_eq!(
             decrypt_fback_payload(&conn, &outcome, FBACK_START_CTR, expected_len),
@@ -170,8 +175,8 @@ fn real_fback_serializes_exact_bytes_and_clears_queue() {
 fn fake_fback_preserves_queue_and_has_no_payload() {
     let mut conn = new_conn(None);
     fill_fback(&mut conn, QueueState::Many);
-    let before = conn.fback_queue.test_get_state();
-    let first_before = conn.fback_queue.first_p_in_queue();
+    let before = conn.fback_queue.try_borrow().unwrap().test_get_state();
+    let first_before = conn.fback_queue.try_borrow().unwrap().first_p_in_queue();
 
     let outcome = conn
         .send_fback(Some(false), |_gate| Ok(()), NOW)
@@ -181,9 +186,15 @@ fn fake_fback_preserves_queue_and_has_no_payload() {
     assert!(outcome.is_fake);
     assert_eq!(outcome.sent_len, fback_overhead(&conn));
     assert_eq!(conn.my_ctr_fback(), FBACK_START_CTR + 2);
-    assert_eq!(conn.fback_queue.test_get_state(), before);
-    assert_eq!(conn.fback_queue.first_p_in_queue(), first_before);
-    assert_eq!(conn.fback_queue.elems_in_me(), 3);
+    assert_eq!(
+        conn.fback_queue.try_borrow().unwrap().test_get_state(),
+        before
+    );
+    assert_eq!(
+        conn.fback_queue.try_borrow().unwrap().first_p_in_queue(),
+        first_before
+    );
+    assert_eq!(conn.fback_queue.try_borrow().unwrap().elems_in_me(), 3);
     assert!(conn.wait_queue.is_empty());
 }
 
@@ -205,7 +216,7 @@ fn empty_queue_returns_none_and_allows_explicit_fake() {
     assert!(outcome.is_fake);
     assert_eq!(outcome.sent_len, fback_overhead(&conn));
     assert_eq!(conn.my_ctr_fback(), FBACK_START_CTR + 2);
-    assert!(conn.fback_queue.is_empty());
+    assert!(conn.fback_queue.try_borrow().unwrap().is_empty());
     assert!(conn.wait_queue.is_empty());
 }
 
@@ -214,14 +225,20 @@ fn fback_payload_gate_must_match_serialized_length() {
     for state in [QueueState::One, QueueState::Many] {
         let mut conn = new_conn(None);
         fill_fback(&mut conn, state);
-        let expected_len = conn.fback_queue.payload_len_in_bytes().unwrap();
-        let before = conn.fback_queue.test_get_state();
+        let expected_len = conn
+            .fback_queue
+            .try_borrow()
+            .unwrap()
+            .payload_len_in_bytes()
+            .unwrap();
+        let before = conn.fback_queue.try_borrow().unwrap().test_get_state();
 
         for requested in [expected_len - 1, expected_len + 1] {
             let mut gate = vec![0u8; requested];
             let error = {
+                let queue = conn.fback_queue.try_borrow().unwrap();
                 let mut source = PayloadSource::Fback {
-                    queue: &mut conn.fback_queue,
+                    queue: &queue,
                     current_time: NOW,
                 };
                 get_any_payload(&mut source, &mut gate).unwrap_err()
@@ -242,7 +259,7 @@ fn fback_payload_gate_must_match_serialized_length() {
                 "state={state:?} requested={requested} expected_len={expected_len}"
             );
             assert_eq!(
-                conn.fback_queue.test_get_state(),
+                conn.fback_queue.try_borrow().unwrap().test_get_state(),
                 before,
                 "state={state:?} requested={requested} expected_len={expected_len}"
             );
@@ -270,7 +287,10 @@ fn trim_configuration_never_changes_real_fback_length() {
             "trim={trim:?} mtu={mtu}"
         );
         assert!(!outcome.is_fake, "trim={trim:?} mtu={mtu}");
-        assert!(conn.fback_queue.is_empty(), "trim={trim:?} mtu={mtu}");
+        assert!(
+            conn.fback_queue.try_borrow().unwrap().is_empty(),
+            "trim={trim:?} mtu={mtu}"
+        );
     }
 }
 
@@ -278,8 +298,8 @@ fn trim_configuration_never_changes_real_fback_length() {
 fn failed_build_restores_fback_queue_and_counter() {
     let mut conn = new_conn(None);
     fill_fback(&mut conn, QueueState::Many);
-    let before = conn.fback_queue.test_get_state();
-    let first_before = conn.fback_queue.first_p_in_queue();
+    let before = conn.fback_queue.try_borrow().unwrap().test_get_state();
+    let first_before = conn.fback_queue.try_borrow().unwrap().first_p_in_queue();
     conn.fuck_mut_struct.get_mut().crc_gener = None;
 
     let error = conn
@@ -292,9 +312,15 @@ fn failed_build_restores_fback_queue_and_counter() {
             "topology.head_crc_slice().is_some()  but crc is none".to_string()
         )
     );
-    assert_eq!(conn.fback_queue.test_get_state(), before);
-    assert_eq!(conn.fback_queue.first_p_in_queue(), first_before);
-    assert_eq!(conn.fback_queue.elems_in_me(), 3);
+    assert_eq!(
+        conn.fback_queue.try_borrow().unwrap().test_get_state(),
+        before
+    );
+    assert_eq!(
+        conn.fback_queue.try_borrow().unwrap().first_p_in_queue(),
+        first_before
+    );
+    assert_eq!(conn.fback_queue.try_borrow().unwrap().elems_in_me(), 3);
     assert_eq!(conn.my_ctr_fback(), FBACK_START_CTR);
     assert!(conn.wait_queue.is_empty());
 }
@@ -322,7 +348,11 @@ fn fback_uses_active_key_after_install() {
 fn fback_counter_progression_is_odd_and_increases_by_two() {
     let mut conn = new_conn(None);
     for index in 0..3u64 {
-        conn.fback_queue.push(index * 2, NOW - 5.0).unwrap();
+        conn.fback_queue
+            .try_borrow_mut()
+            .unwrap()
+            .push(index * 2, NOW - 5.0)
+            .unwrap();
         let outcome = conn
             .send_fback(Some(true), |_gate| Ok(()), NOW)
             .unwrap()
@@ -338,11 +368,27 @@ fn fback_counter_progression_is_odd_and_increases_by_two() {
 fn fback_serializes_hold_time_from_first_arrival() {
     let mut conn = new_conn(None);
     install_test_key(&mut conn);
-    conn.fback_queue.push(0, NOW - 10.0).unwrap();
-    conn.fback_queue.push(2, NOW - 1.0).unwrap();
-    assert_eq!(conn.fback_queue.first_p_in_queue(), Some(NOW - 10.0));
+    conn.fback_queue
+        .try_borrow_mut()
+        .unwrap()
+        .push(0, NOW - 10.0)
+        .unwrap();
+    conn.fback_queue
+        .try_borrow_mut()
+        .unwrap()
+        .push(2, NOW - 1.0)
+        .unwrap();
+    assert_eq!(
+        conn.fback_queue.try_borrow().unwrap().first_p_in_queue(),
+        Some(NOW - 10.0)
+    );
 
-    let serialized_len = conn.fback_queue.payload_len_in_bytes().unwrap();
+    let serialized_len = conn
+        .fback_queue
+        .try_borrow()
+        .unwrap()
+        .payload_len_in_bytes()
+        .unwrap();
     let outcome = conn
         .send_fback(Some(true), |_gate| Ok(()), NOW)
         .unwrap()
@@ -353,7 +399,7 @@ fn fback_serializes_hold_time_from_first_arrival() {
         WSFbackQueue::<f32>::split_byte_ctrs_pack_to_slice(&payload, counter_len, None).unwrap();
 
     assert_eq!(hold_time, 10.0);
-    assert!(conn.fback_queue.is_empty());
+    assert!(conn.fback_queue.try_borrow().unwrap().is_empty());
 }
 
 #[test]
@@ -387,9 +433,13 @@ fn check_matrix_case(
     let serialized_len = if count == 0 {
         0
     } else {
-        conn.fback_queue.payload_len_in_bytes().unwrap()
+        conn.fback_queue
+            .try_borrow()
+            .unwrap()
+            .payload_len_in_bytes()
+            .unwrap()
     };
-    let before = conn.fback_queue.test_get_state();
+    let before = conn.fback_queue.try_borrow().unwrap().test_get_state();
     let data_before = conn.my_ctr_data();
     conn.ctrs.my_fback = fback_ctr;
     let expected = expected_matrix(
@@ -422,9 +472,16 @@ fn check_matrix_case(
     }
     assert!(conn.wait_queue.is_empty(), "{context}");
     if sent && !is_fake {
-        assert!(conn.fback_queue.is_empty(), "{context}");
+        assert!(
+            conn.fback_queue.try_borrow().unwrap().is_empty(),
+            "{context}"
+        );
     } else {
-        assert_eq!(conn.fback_queue.test_get_state(), before, "{context}");
+        assert_eq!(
+            conn.fback_queue.try_borrow().unwrap().test_get_state(),
+            before,
+            "{context}"
+        );
     }
 }
 
@@ -473,7 +530,7 @@ fn fback_transport_receives_exact_packet() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].len(), outcome.sent_len);
     assert_eq!(sent[0].as_slice(), &conn.non_alloc_buf[..outcome.sent_len]);
-    assert!(conn.fback_queue.is_empty());
+    assert!(conn.fback_queue.try_borrow().unwrap().is_empty());
 }
 
 #[test]
@@ -500,8 +557,8 @@ fn fback_empty_queue_does_not_call_transport() {
 fn fback_transport_error_restores_queue_and_counter() {
     let mut conn = new_conn(None);
     fill_fback(&mut conn, QueueState::Many);
-    let before = conn.fback_queue.test_get_state();
-    let first_before = conn.fback_queue.first_p_in_queue();
+    let before = conn.fback_queue.try_borrow().unwrap().test_get_state();
+    let first_before = conn.fback_queue.try_borrow().unwrap().first_p_in_queue();
     let ctr_before = conn.my_ctr_fback();
 
     let error = conn
@@ -512,8 +569,14 @@ fn fback_transport_error_restores_queue_and_counter() {
         error,
         WTypeErr::WorkTimeErr("send_api: link down".to_string())
     );
-    assert_eq!(conn.fback_queue.test_get_state(), before);
-    assert_eq!(conn.fback_queue.first_p_in_queue(), first_before);
+    assert_eq!(
+        conn.fback_queue.try_borrow().unwrap().test_get_state(),
+        before
+    );
+    assert_eq!(
+        conn.fback_queue.try_borrow().unwrap().first_p_in_queue(),
+        first_before
+    );
     assert_eq!(conn.my_ctr_fback(), ctr_before);
 
     let outcome = conn
@@ -521,7 +584,7 @@ fn fback_transport_error_restores_queue_and_counter() {
         .unwrap()
         .unwrap();
     assert!(!outcome.is_fake);
-    assert!(conn.fback_queue.is_empty());
+    assert!(conn.fback_queue.try_borrow().unwrap().is_empty());
     assert_eq!(conn.my_ctr_fback(), ctr_before + 2);
 }
 
@@ -529,7 +592,7 @@ fn fback_transport_error_restores_queue_and_counter() {
 fn fake_fback_transport_error_keeps_queue_and_counter() {
     let mut conn = new_conn(None);
     fill_fback(&mut conn, QueueState::One);
-    let before = conn.fback_queue.test_get_state();
+    let before = conn.fback_queue.try_borrow().unwrap().test_get_state();
     let ctr_before = conn.my_ctr_fback();
 
     let error = conn
@@ -540,7 +603,10 @@ fn fake_fback_transport_error_keeps_queue_and_counter() {
         error,
         WTypeErr::WorkTimeErr("send_api: link down".to_string())
     );
-    assert_eq!(conn.fback_queue.test_get_state(), before);
+    assert_eq!(
+        conn.fback_queue.try_borrow().unwrap().test_get_state(),
+        before
+    );
     assert_eq!(conn.my_ctr_fback(), ctr_before);
 }
 
@@ -563,5 +629,5 @@ fn empty_fake_fback_reaches_transport() {
 
     assert!(outcome.is_fake);
     assert_eq!(sent_len, outcome.sent_len);
-    assert!(conn.fback_queue.is_empty());
+    assert!(conn.fback_queue.try_borrow().unwrap().is_empty());
 }

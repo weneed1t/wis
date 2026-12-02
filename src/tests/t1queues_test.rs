@@ -1183,6 +1183,30 @@ mod test_recv_queue_ctrs {
         );
     }
     #[test]
+    fn fback_serialization_is_read_only_until_clear() {
+        let mut queue = WSFbackQueue::<f32>::new(1, 8, 256).unwrap();
+        queue.push(5, 1.0).unwrap();
+        queue.push(7, 2.0).unwrap();
+
+        let before = queue.test_get_state();
+        let first = queue.first_p_in_queue();
+        let len = queue.payload_len_in_bytes().unwrap();
+        let mut out = vec![0u8; len];
+
+        queue.copy_ctrs_pack_to_slice(3.0, &mut out, false).unwrap();
+
+        assert_eq!(queue.test_get_state(), before);
+        assert_eq!(queue.first_p_in_queue(), first);
+        assert_eq!(queue.elems_in_me(), 2);
+
+        queue.clear();
+
+        assert!(queue.is_empty());
+        assert_eq!(queue.first_p_in_queue(), None);
+        assert_eq!(queue.elems_in_me(), 0);
+    }
+
+    #[test]
     fn test_wait() {
         println!("test_wait");
 
@@ -1196,7 +1220,7 @@ mod test_recv_queue_ctrs {
                     .unwrap();
 
             let (ret_ve, opt_p) = zero_test.get_ctrs_as_byte_pack_vec(1999999.0).unwrap();
-
+            zero_test.clear();
             assert_eq!(ret_ve.len(), 0, "assert №1");
             assert_eq!(opt_p, None, "assert №2");
             let mut t_t = vec![0; 100];
@@ -1205,6 +1229,7 @@ mod test_recv_queue_ctrs {
                 let (ret, opt_p) = zero_test
                     .copy_ctrs_pack_to_slice(9999.0, &mut t_t, fff_ttt)
                     .unwrap();
+                zero_test.clear();
 
                 assert_eq!(opt_p, None, "assert №3");
                 assert_eq!(ret, 0, "assert №4");
@@ -1426,9 +1451,9 @@ mod test_recv_queue_ctrs {
 
                 assert!(!tc2.is_empty());
 
-                let mut tc3 = tc2.clone();
+                let tc3 = tc2.clone();
 
-                let mut tc4 = tc2.clone();
+                let tc4 = tc2.clone();
 
                 let p_len_before_get = tc3.payload_len_in_bytes().unwrap();
 
@@ -1461,6 +1486,7 @@ mod test_recv_queue_ctrs {
 
                 tc3.copy_ctrs_pack_to_slice(my_cur_p, &mut temp_vec_sl_c, false)
                     .unwrap();
+                tc2.clear();
 
                 assert!(tc2.is_empty());
                 //clear reaad
@@ -1806,6 +1832,7 @@ mod test_collab {
                     ctrs_que
                         .copy_ctrs_pack_to_slice(my_cur_p, &mut ret, false)
                         .unwrap();
+                    ctrs_que.clear();
                     net_steak_recv.push(ret);
                 }
             }

@@ -33,7 +33,7 @@ fn make_fback_queue() -> WSFbackQueue<f32> {
 fn fback_stream(queue: &WSFbackQueue<f32>, current_time: f32) -> Vec<u8> {
     let len = queue.payload_len_in_bytes().unwrap();
     let mut stream = vec![0u8; len];
-    let mut clone = queue.clone();
+    let clone = queue.clone();
     let (written, _) = clone
         .copy_ctrs_pack_to_slice(current_time, &mut stream, false)
         .unwrap();
@@ -163,6 +163,7 @@ fn fback_adapter_accepts_exact_gate_and_clears_the_queue() {
     }
 
     assert_eq!(gate, expected);
+    queue.clear();
     assert!(queue.is_empty());
 }
 
@@ -218,6 +219,7 @@ fn fback_adapter_rejects_wrong_gate_and_keeps_the_queue() {
         assert_eq!(get_any_payload(&mut source, &mut exact_gate), Ok(()));
     }
     assert_eq!(exact_gate, expected);
+    queue.clear();
     assert!(queue.is_empty());
 }
 
