@@ -3,8 +3,8 @@
 #![allow(clippy::unwrap_used)]
 
 use crate::t5connecta::{PayloadErr, RecvOutcome, SendKind, SendOutcome};
-use crate::tests::harness_test::TestConn;
-use crate::w1types::{Rcc, WTypeErr};
+use crate::tests::harness_test::{TestConn, test_connection_with_fresh_handshake};
+use crate::w1types::{MyRole, Rcc, WTypeErr};
 
 fn fill_gate(gate: &mut [u8]) -> Result<(), WTypeErr> {
     let filler = |out: &mut [u8]| -> Result<(), PayloadErr> {
@@ -76,6 +76,24 @@ fn payload_error_keeps_reason_and_category() {
         no_data,
         WTypeErr::WorkTimeErr(message) if message.contains("no payload data")
     ));
+}
+
+#[test]
+fn sent_packet_rejects_out_of_range_length_without_panicking() {
+    let conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1001);
+    let len = conn.non_alloc_buf.len();
+
+    assert_eq!(conn.sent_packet(0).unwrap().len(), 0);
+    assert_eq!(conn.sent_packet(len).unwrap().len(), len);
+
+    let too_long = len.checked_add(1).unwrap();
+    let error = conn.sent_packet(too_long).unwrap_err();
+    assert_eq!(
+        error,
+        WTypeErr::LenSizeErr(format!(
+            "sent_len {too_long} exceeds non_alloc_buf length {len}"
+        ))
+    );
 }
 
 #[test]

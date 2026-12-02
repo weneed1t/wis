@@ -76,6 +76,28 @@ impl WSFileSplitter {
             recv_body_len: None,
         })
     }
+    /// Clone only the send side for a transactional send.
+    ///
+    /// The returned splitter has an empty receive side. The outgoing file is shared
+    /// through `Rcc`, so file bytes are not copied. This is used by `send_data` to
+    /// build a packet without touching the connection's real receive state.
+    pub(crate) fn fork_send(&self) -> Self {
+        Self {
+            max_len_of_file: self.max_len_of_file,
+            send_file: self.send_file.clone(),
+            recv_data: None,
+            recv_body_len: None,
+        }
+    }
+
+    /// Commit the advanced send side from a staging splitter.
+    ///
+    /// The receive side of `self` is untouched. The staging splitter is left without
+    /// an outgoing file.
+    pub(crate) fn commit_send_from(&mut self, staging: &mut Self) {
+        self.send_file = staging.send_file.take();
+    }
+
     /// Write a new file get a file, Rc<Vec<u8>> Rc is used to minimize the overhead of
     ///  copying data to a new vector. Only one file can be in the WSFileSplitter
     /// structure  at a time. To find out if a file is in the structure, call

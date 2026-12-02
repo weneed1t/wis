@@ -5,7 +5,16 @@
 //! [`ParsedPacket`]. All values in that structure are still untrusted candidates.
 //! `recv_data` changes counters, close state, queues, or files only after `crypt`
 //! has authenticated the packet.
-
+#![deny(clippy::indexing_slicing)]
+#![deny(clippy::unwrap_used)]
+#![deny(clippy::as_conversions)]
+#![deny(clippy::arithmetic_side_effects)]
+#![deny(clippy::integer_division)]
+//#![deny(clippy::expect_used)]
+#![deny(clippy::unreachable)]
+#![deny(clippy::todo)]
+#![deny(clippy::float_cmp)]
+#![forbid(unsafe_code)]
 use crate::impl_ws_connection;
 use crate::t0pology::PackTopology;
 use crate::t1fields;
@@ -237,8 +246,10 @@ impl_ws_connection! {
 
         // Data counters advance by two (the low protocol bit is carried inside the
         // compact counter field). The reorder queue works on consecutive delivery
-        // slots, so map the real data counter to `counter / 2`.
-        let reorder_counter = counter / 2;
+        // slots, so map the real data counter to its exact half with a shift.
+        let reorder_counter = counter.checked_shr(1).ok_or_else(|| {
+            WTypeErr::WorkTimeErr("data counter shift by one failed".to_string())
+        })?;
 
         // A packet outside the reorder window cannot be acknowledged yet. It is
         // authentic, but it is not committed, so the peer can retransmit it.

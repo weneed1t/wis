@@ -102,6 +102,20 @@ fn write_body(conn: &mut TestConn, body_len: usize) {
     write_file(conn, &body);
 }
 
+/// Leave a partially received file in the splitter so send-side tests can prove
+/// that sending never clones or mutates the receive buffer.
+fn write_partial_recv(conn: &mut TestConn, body_len: usize, arrived: usize) {
+    assert!(body_len > 0);
+    assert!(body_len <= usize::from(u8::MAX));
+    assert!(arrived < body_len);
+
+    let mut stream = vec![1u8, body_len as u8];
+    stream.resize(2 + arrived, 0xA5);
+    conn.file_splitter
+        .slices_to_files_as_iter(&stream, |_file| Ok(()))
+        .unwrap();
+}
+
 fn write_state(conn: &mut TestConn, state: FileState) {
     let free = free_payload_zone(conn);
     match state {
@@ -258,7 +272,11 @@ fn send_data_transport_error_restores_file_and_state() {
     install_test_key(&mut conn);
     let body = [1u8, 2, 3, 4, 5, 6, 7];
     write_file(&mut conn, &body);
+    write_partial_recv(&mut conn, 200, 100);
     let remaining_before = conn.file_splitter.remaining_len_of_send_file().unwrap();
+    let send_file_before = conn.file_splitter.send_file.clone();
+    let recv_data_before = conn.file_splitter.recv_data.clone();
+    let recv_body_len_before = conn.file_splitter.recv_body_len;
     let ctr_before = conn.my_ctr_data();
     let ema_before = conn.f_resend_share_share();
     let handshake_before = conn.handshake_is_end();
@@ -275,6 +293,9 @@ fn send_data_transport_error_restores_file_and_state() {
         conn.file_splitter.remaining_len_of_send_file().unwrap(),
         remaining_before
     );
+    assert_eq!(conn.file_splitter.send_file, send_file_before);
+    assert_eq!(conn.file_splitter.recv_data, recv_data_before);
+    assert_eq!(conn.file_splitter.recv_body_len, recv_body_len_before);
     assert_eq!(conn.my_ctr_data(), ctr_before);
     assert!(conn.wait_queue.is_empty());
     assert_eq!(conn.f_resend_share_share(), ema_before);
@@ -325,7 +346,11 @@ fn send_data_transport_error_keeps_existing_wait_queue_entries() {
 fn send_data_fake_packet_reaches_transport_without_consuming_file() {
     let mut conn = new_conn();
     write_body(&mut conn, 4);
+    write_partial_recv(&mut conn, 200, 100);
     let remaining_before = conn.file_splitter.remaining_len_of_send_file().unwrap();
+    let send_file_before = conn.file_splitter.send_file.clone();
+    let recv_data_before = conn.file_splitter.recv_data.clone();
+    let recv_body_len_before = conn.file_splitter.recv_body_len;
     let mut sent_len = 0;
 
     let outcome = conn
@@ -346,6 +371,9 @@ fn send_data_fake_packet_reaches_transport_without_consuming_file() {
         conn.file_splitter.remaining_len_of_send_file().unwrap(),
         remaining_before
     );
+    assert_eq!(conn.file_splitter.send_file, send_file_before);
+    assert_eq!(conn.file_splitter.recv_data, recv_data_before);
+    assert_eq!(conn.file_splitter.recv_body_len, recv_body_len_before);
 }
 
 #[test]
@@ -392,6 +420,44 @@ fn real_packet_consumes_file_and_stores_exact_payload() {
         )
         .unwrap()
     );
+}
+
+#[test]
+fn real_send_commits_staging_and_matches_reference_send_side() {
+    let mut conn = new_conn();
+    install_test_key(&mut conn);
+    let body_len = free_payload_zone(&conn) + 17;
+    write_body(&mut conn, body_len);
+    write_partial_recv(&mut conn, 200, 100);
+
+    let recv_data_before = conn.file_splitter.recv_data.clone();
+    let recv_body_len_before = conn.file_splitter.recv_body_len;
+    let mut reference = conn.file_splitter.fork_send();
+    let remaining_before = conn
+        .file_splitter
+        .remaining_len_of_send_file()
+        .unwrap()
+        .unwrap();
+
+    let outcome = conn
+        .send_data(Some(true), |_gate| Ok(()), NOW)
+        .unwrap()
+        .unwrap();
+
+    let remaining_after = conn
+        .file_splitter
+        .remaining_len_of_send_file()
+        .unwrap()
+        .unwrap();
+    let consumed = remaining_before.checked_sub(remaining_after).unwrap();
+    let mut reference_sink = vec![0u8; consumed];
+    reference.file_to_slices(&mut reference_sink).unwrap();
+
+    assert!(!outcome.is_fake);
+    assert_eq!(remaining_after, remaining_before - consumed);
+    assert_eq!(conn.file_splitter.send_file, reference.send_file);
+    assert_eq!(conn.file_splitter.recv_data, recv_data_before);
+    assert_eq!(conn.file_splitter.recv_body_len, recv_body_len_before);
 }
 
 #[test]

@@ -17,7 +17,16 @@
 //! `non_alloc_buf[..sent_len]`, must copy or consume those bytes synchronously, and
 //! must not borrow the connection or call back into it. The library never opens a
 //! socket, spawns a thread, or retains a reference to the callback.
-
+#![deny(clippy::indexing_slicing)]
+#![deny(clippy::unwrap_used)]
+#![deny(clippy::as_conversions)]
+#![deny(clippy::arithmetic_side_effects)]
+#![deny(clippy::integer_division)]
+//#![deny(clippy::expect_used)]
+#![deny(clippy::unreachable)]
+#![deny(clippy::todo)]
+#![deny(clippy::float_cmp)]
+#![forbid(unsafe_code)]
 #[allow(unused_imports)]
 pub(crate) use crate::t5packets::build_head_byte;
 pub use crate::t5packets::{PayloadErr, SendKind, SendOutcome};
@@ -88,10 +97,12 @@ impl_ws_connection! {
     ///
     /// A successful real or fake packet is stored in `wait_queue` under its data
     /// counter and the counter advances only after the callback accepts the packet.
-    /// On callback error the file splitter and wait queue are restored, and the
-    /// counter, handshake, and EMA are unchanged. `next_resend_at` and `secwake` use
-    /// the priority actually stored by the queue, which may be promoted to an older
-    /// packet's deadline.
+    /// Packet construction uses a send-side staging copy; the real file splitter is
+    /// not touched until the callback accepts a real packet. On callback error the
+    /// wait queue entry is removed, and the file splitter, counter, handshake, and EMA
+    /// are unchanged. Fake packets never commit file progress. `next_resend_at` and
+    /// `secwake` use the priority actually stored by the queue, which may be promoted
+    /// to an older packet's deadline.
     pub fn send_data<F>(
         &mut self,
         force_no_edit_pack_type: Option<bool>,
@@ -118,15 +129,8 @@ impl_ws_connection! {
         let mut next_ctr = packet_ctr;
         add_two(&mut next_ctr).map_err(WTypeErr::WorkTimeErr)?;
 
-        let splitter_backup = self.file_splitter.clone();
-        let (mut outcome, payload) =
-            match self.build_file_data_packet(force_no_edit_pack_type, remaining, packet_ctr) {
-                Ok(value) => value,
-                Err(error) => {
-                    self.file_splitter = splitter_backup;
-                    return Err(error);
-                },
-            };
+        let (mut outcome, payload, mut staging) =
+            self.build_file_data_packet(force_no_edit_pack_type, remaining, packet_ctr)?;
 
         let p_order = curent_time + self.network_latency;
         let packet = UnconfirmedPacket {
@@ -134,32 +138,25 @@ impl_ws_connection! {
             payload: Rc::from(payload.into_boxed_slice()),
             is_fake: outcome.is_fake,
         };
-        let applied_p_order = match self.push_wait_packet(packet_ctr, p_order, packet) {
-            Ok(value) => value,
+        let applied_p_order = self.push_wait_packet(packet_ctr, p_order, packet)?;
+        let packet_bytes = match self.sent_packet(outcome.sent_len) {
+            Ok(bytes) => bytes,
             Err(error) => {
-                self.file_splitter = splitter_backup;
+                let cause = error.err_to_str();
+                self.remove_reserved_wait_packet(packet_ctr, &cause)?;
                 return Err(error);
             },
         };
 
-        if let Err(error) = send_api(&self.non_alloc_buf[..outcome.sent_len]) {
-            self.file_splitter = splitter_backup;
-            match self.wait_queue.remove(packet_ctr) {
-                Ok(Some(_)) => {},
-                Ok(None) => {
-                    return Err(WTypeErr::WorkTimeErr(format!(
-                        "send_api: {error}; wait_queue packet {packet_ctr} disappeared"
-                    )));
-                },
-                Err(remove_error) => {
-                    return Err(WTypeErr::WorkTimeErr(format!(
-                        "send_api: {error}; wait_queue.remove({packet_ctr}): {remove_error:?}"
-                    )));
-                },
-            }
-            return Err(WTypeErr::WorkTimeErr(format!("send_api: {error}")));
+        if let Err(error) = send_api(packet_bytes) {
+            let cause = format!("send_api: {error}");
+            self.remove_reserved_wait_packet(packet_ctr, &cause)?;
+            return Err(WTypeErr::WorkTimeErr(cause));
         }
 
+        if !outcome.is_fake {
+            self.file_splitter.commit_send_from(&mut staging);
+        }
         self.ctrs.my_data = next_ctr;
         self.advance_handshake_after_empty_file()?;
 
@@ -169,6 +166,41 @@ impl_ws_connection! {
         ));
         outcome.secwake = self.next_resend_in(curent_time);
         Ok(Some(outcome))
+    }
+
+    /// Borrow exactly the bytes of a built packet.
+    ///
+    /// `sent_len` comes from the packet builder and must fit into `non_alloc_buf`.
+    /// Returning an error instead of slicing keeps a broken internal length from
+    /// panicking on this responsible send path.
+    pub(crate) fn sent_packet(&self, sent_len: usize) -> Result<&[u8], WTypeErr> {
+        self.non_alloc_buf.get(..sent_len).ok_or_else(|| {
+            WTypeErr::LenSizeErr(format!(
+                "sent_len {sent_len} exceeds non_alloc_buf length {}",
+                self.non_alloc_buf.len()
+            ))
+        })
+    }
+
+    /// Remove a reserved wait-queue entry after a pre-callback failure.
+    ///
+    /// The original failure stays as the leading text; a failed removal is appended so
+    /// the caller can see both causes. This keeps a broken length from leaving an
+    /// unsent packet queued for a later resend.
+    fn remove_reserved_wait_packet(
+        &mut self,
+        packet_ctr: u64,
+        cause: &str,
+    ) -> Result<(), WTypeErr> {
+        match self.wait_queue.remove(packet_ctr) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(WTypeErr::WorkTimeErr(format!(
+                "{cause}; wait_queue packet {packet_ctr} disappeared"
+            ))),
+            Err(remove_error) => Err(WTypeErr::WorkTimeErr(format!(
+                "{cause}; wait_queue.remove({packet_ctr}): {remove_error:?}"
+            ))),
+        }
     }
 
     /// Effective resend time: the raw RTO deadline plus batching and noise guards.
@@ -289,38 +321,39 @@ impl_ws_connection! {
         self.resend_share.get()
     }
 
-    /// Build one data packet from the file splitter and capture its useful payload.
+    /// Build one data packet from a staging copy of the send side.
     ///
-    /// The splitter is moved out temporarily so the packet builder can borrow the
-    /// connection mutably while the payload callback reads file bytes.
+    /// The real splitter is not modified. `fork_send` shares the outgoing file
+    /// through `Rcc`, so this does not copy file bytes or the receive buffer. The
+    /// returned staging splitter must be committed only after the transport accepts
+    /// a real packet; fake packets are never committed.
     fn build_file_data_packet(
         &mut self,
         force_no_edit_pack_type: Option<bool>,
         real_payload_len: usize,
         packet_ctr: u64,
-    ) -> Result<(SendOutcome, Vec<u8>), WTypeErr> {
-        let max_len = self.connect_param().max_len_file();
-        let placeholder = WSFileSplitter::new(max_len).map_err(WTypeErr::WorkTimeErr)?;
-        let mut splitter = std::mem::replace(&mut self.file_splitter, placeholder);
+    ) -> Result<(SendOutcome, Vec<u8>, WSFileSplitter), WTypeErr> {
+        let mut staging = self.file_splitter.fork_send();
         let mut captured = Vec::new();
-        let mut source = PayloadSource::File(&mut splitter);
 
-        let result = self.send_any_pack(
-            WhatSend::Data,
-            force_no_edit_pack_type,
-            None,
-            real_payload_len,
-            packet_ctr,
-            |gate| {
-                captured.clear();
-                get_any_payload(&mut source, gate)?;
-                captured.extend_from_slice(gate);
-                Ok(())
-            },
-        );
+        let result = {
+            let mut source = PayloadSource::File(&mut staging);
+            self.send_any_pack(
+                WhatSend::Data,
+                force_no_edit_pack_type,
+                None,
+                real_payload_len,
+                packet_ctr,
+                |gate| {
+                    captured.clear();
+                    get_any_payload(&mut source, gate)?;
+                    captured.extend_from_slice(gate);
+                    Ok(())
+                },
+            )
+        };
 
-        self.file_splitter = splitter;
-        result.map(|outcome| (outcome, captured))
+        result.map(|outcome| (outcome, captured, staging))
     }
 
     /// Reject a data send when the retransmission queue has no free slot.
@@ -562,7 +595,14 @@ impl_ws_connection! {
             },
         };
 
-        if let Err(error) = send_api(&self.non_alloc_buf[..outcome.sent_len]) {
+        let packet_bytes = match self.sent_packet(outcome.sent_len) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.fback_queue = backup;
+                return Err(error);
+            },
+        };
+        if let Err(error) = send_api(packet_bytes) {
             self.fback_queue = backup;
             return Err(WTypeErr::WorkTimeErr(format!("send_api: {error}")));
         }
@@ -683,7 +723,8 @@ impl_ws_connection! {
             |gate| get_any_payload(&mut PayloadSource::Resend(packet.payload.as_ref()), gate),
         )?;
 
-        send_api(&self.non_alloc_buf[..outcome.sent_len])
+        let packet_bytes = self.sent_packet(outcome.sent_len)?;
+        send_api(packet_bytes)
             .map_err(|error| WTypeErr::WorkTimeErr(format!("send_api: {error}")))?;
 
         self.record_resend();

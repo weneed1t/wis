@@ -4,7 +4,16 @@
 //! head-byte creation, and `send_any_pack`. Connection-level orchestration
 //! (`send_data`, `send_fback`, `send_resending`, close/file APIs) lives in
 //! `t5connecta` and re-exports the public contracts from here.
-
+#![deny(clippy::indexing_slicing)]
+#![deny(clippy::unwrap_used)]
+#![deny(clippy::as_conversions)]
+#![deny(clippy::arithmetic_side_effects)]
+#![deny(clippy::integer_division)]
+//#![deny(clippy::expect_used)]
+#![deny(clippy::unreachable)]
+#![deny(clippy::todo)]
+#![deny(clippy::float_cmp)]
+#![forbid(unsafe_code)]
 use crate::impl_ws_connection;
 use crate::t1queues::WSFbackQueue;
 use crate::t3files_m::WSFileSplitter;

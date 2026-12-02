@@ -562,4 +562,92 @@ mod tests_file {
 
         assert_eq!(collecting_err, incremental_err);
     }
+
+    fn put_partial_recv(splitter: &mut WSFileSplitter, body_len: usize, arrived: usize) {
+        assert!(body_len > 0);
+        assert!(body_len <= usize::from(u8::MAX));
+        assert!(arrived < body_len);
+
+        let mut stream = vec![1u8, body_len as u8];
+        let total = arrived.checked_add(2).unwrap();
+        stream.resize(total, 0xA5);
+        splitter
+            .slices_to_files_as_iter(&stream, |_file| Ok(()))
+            .unwrap();
+    }
+
+    #[test]
+    fn test_fork_send_and_commit_send_from_compare_both_instances() {
+        let body = (0..80).map(|x| x as u8).collect::<Vec<u8>>();
+        let mut original = WSFileSplitter::new(Some(200)).unwrap();
+        original
+            .write_new_rc_file(Rcc::new(body.into_boxed_slice()))
+            .unwrap();
+        put_partial_recv(&mut original, 200, 100);
+
+        let original_send = original.send_file.clone();
+        let original_recv = original.recv_data.clone();
+        let original_recv_body_len = original.recv_body_len;
+        let original_remaining = original.remaining_len_of_send_file().unwrap();
+
+        let mut staging = original.fork_send();
+        assert_eq!(staging.max_len_of_file, original.max_len_of_file);
+        assert_eq!(staging.send_file, original_send);
+        assert_eq!(
+            staging.remaining_len_of_send_file().unwrap(),
+            original_remaining
+        );
+        assert!(staging.recv_data.is_none());
+        assert!(staging.recv_body_len.is_none());
+        assert!(Rcc::ptr_eq(
+            &original.send_file.as_ref().unwrap().1,
+            &staging.send_file.as_ref().unwrap().1
+        ));
+
+        let mut first_chunk = vec![0u8; 13];
+        let staged_remaining = staging.file_to_slices(&mut first_chunk).unwrap();
+        assert!(staged_remaining.is_some());
+        assert_eq!(original.send_file, original_send);
+        assert_eq!(
+            original.remaining_len_of_send_file().unwrap(),
+            original_remaining
+        );
+        assert_ne!(staging.send_file, original_send);
+        assert!(Rcc::ptr_eq(
+            &original.send_file.as_ref().unwrap().1,
+            &staging.send_file.as_ref().unwrap().1
+        ));
+
+        let advanced_send = staging.send_file.clone();
+        let advanced_remaining = staging.remaining_len_of_send_file().unwrap();
+        original.commit_send_from(&mut staging);
+
+        assert_eq!(original.send_file, advanced_send);
+        assert_eq!(
+            original.remaining_len_of_send_file().unwrap(),
+            advanced_remaining
+        );
+        assert!(staging.send_file.is_none());
+        assert_eq!(original.recv_data, original_recv);
+        assert_eq!(original.recv_body_len, original_recv_body_len);
+
+        let mut tail_staging = original.fork_send();
+        assert!(tail_staging.recv_data.is_none());
+        assert!(tail_staging.recv_body_len.is_none());
+        let mut tail = vec![0u8; 200];
+        assert!(tail_staging.file_to_slices(&mut tail).unwrap().is_none());
+        assert!(tail_staging.send_file.is_none());
+        original.commit_send_from(&mut tail_staging);
+
+        assert!(original.send_file.is_none());
+        assert!(tail_staging.send_file.is_none());
+        assert_eq!(original.recv_data, original_recv);
+        assert_eq!(original.recv_body_len, original_recv_body_len);
+
+        let mut empty = WSFileSplitter::new(Some(10)).unwrap();
+        let mut empty_fork = empty.fork_send();
+        assert!(empty_fork.send_file.is_none());
+        empty.commit_send_from(&mut empty_fork);
+        assert!(empty.send_file.is_none());
+    }
 }

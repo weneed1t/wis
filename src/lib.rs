@@ -94,9 +94,8 @@ delete this in prod dapgp
 cargo clippy --workspace --all-targets --fix --allow-dirty --allow-staged &&
 cargo fix --workspace --all-targets --allow-dirty --allow-staged &&
 cargo fmt --all &&
-cargo test --workspace
-
-
+cargo test --workspace &&
+\
 git rm -r --cached --ignore-unmatch t.txt &&
 git add -A &&
 git commit -S -m "dev" &&
