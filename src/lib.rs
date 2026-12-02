@@ -98,7 +98,7 @@ cargo test --workspace &&
 \
 git rm -r --cached --ignore-unmatch t.txt &&
 git add -A &&
-git commit -S -m "dev" &&
+git commit -S -m "ref1" &&
 git push origin main
 
 if a have crush
