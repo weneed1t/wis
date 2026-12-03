@@ -16,7 +16,7 @@ fn make_file_splitter(bytes: &[u8]) -> WSFileSplitter {
 }
 
 fn full_file_stream(bytes: &[u8]) -> Vec<u8> {
-    let mut splitter = make_file_splitter(bytes);
+    let splitter = make_file_splitter(bytes);
     let len = splitter.remaining_len_of_send_file().unwrap().unwrap();
     let mut stream = vec![0u8; len];
     assert_eq!(splitter.file_to_slices(&mut stream).unwrap(), None);
@@ -49,11 +49,12 @@ fn file_adapter_accepts_exact_gate_and_releases_the_file() {
 
     let mut gate = vec![0u8; expected.len()];
     {
-        let mut source = PayloadSource::File(&mut splitter);
+        let mut source = PayloadSource::File(&splitter);
         assert_eq!(get_any_payload(&mut source, &mut gate), Ok(()));
     }
 
     assert_eq!(gate, expected);
+    splitter.commit_send().unwrap();
     assert!(!splitter.i_have_some_send());
     assert_eq!(splitter.remaining_len_of_send_file().unwrap(), None);
 }
@@ -68,10 +69,11 @@ fn file_adapter_allows_shorter_gates_and_preserves_the_remainder() {
 
     let mut first_gate = vec![0u8; cut];
     {
-        let mut source = PayloadSource::File(&mut splitter);
+        let mut source = PayloadSource::File(&splitter);
         assert_eq!(get_any_payload(&mut source, &mut first_gate), Ok(()));
     }
     assert_eq!(first_gate.as_slice(), expected.get(..cut).unwrap());
+    splitter.commit_send().unwrap();
     assert_eq!(
         splitter.remaining_len_of_send_file().unwrap(),
         Some(before - cut)
@@ -80,10 +82,11 @@ fn file_adapter_allows_shorter_gates_and_preserves_the_remainder() {
     let rest = before - cut;
     let mut second_gate = vec![0u8; rest];
     {
-        let mut source = PayloadSource::File(&mut splitter);
+        let mut source = PayloadSource::File(&splitter);
         assert_eq!(get_any_payload(&mut source, &mut second_gate), Ok(()));
     }
     assert_eq!(second_gate.as_slice(), expected.get(cut..).unwrap());
+    splitter.commit_send().unwrap();
     assert!(!splitter.i_have_some_send());
 }
 
@@ -97,7 +100,7 @@ fn file_adapter_rejects_too_long_gate_without_consuming() {
     let mut gate = vec![0u8; before + 1];
     let untouched_gate = gate.clone();
     {
-        let mut source = PayloadSource::File(&mut splitter);
+        let mut source = PayloadSource::File(&splitter);
         assert_eq!(
             get_any_payload(&mut source, &mut gate),
             Err(PayloadErr::GateTooLong {
@@ -111,10 +114,11 @@ fn file_adapter_rejects_too_long_gate_without_consuming() {
 
     let mut retry = vec![0u8; before];
     {
-        let mut source = PayloadSource::File(&mut splitter);
+        let mut source = PayloadSource::File(&splitter);
         assert_eq!(get_any_payload(&mut source, &mut retry), Ok(()));
     }
     assert_eq!(retry, expected);
+    splitter.commit_send().unwrap();
     assert!(!splitter.i_have_some_send());
 }
 
@@ -126,19 +130,20 @@ fn file_adapter_accepts_empty_gate_as_a_no_op() {
 
     let mut gate: [u8; 0] = [];
     {
-        let mut source = PayloadSource::File(&mut splitter);
+        let mut source = PayloadSource::File(&splitter);
         assert_eq!(get_any_payload(&mut source, &mut gate), Ok(()));
     }
+    splitter.commit_send().unwrap();
 
     assert_eq!(splitter.remaining_len_of_send_file().unwrap(), Some(before));
 }
 
 #[test]
 fn file_adapter_reports_no_data_without_a_file() {
-    let mut splitter = WSFileSplitter::new(Some(1024)).unwrap();
+    let splitter = WSFileSplitter::new(Some(1024)).unwrap();
     let mut gate = [0u8; 4];
     {
-        let mut source = PayloadSource::File(&mut splitter);
+        let mut source = PayloadSource::File(&splitter);
         assert_eq!(
             get_any_payload(&mut source, &mut gate),
             Err(PayloadErr::NoData)

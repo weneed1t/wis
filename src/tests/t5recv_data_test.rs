@@ -79,6 +79,43 @@ fn authentication_failure_and_deferred_storage_matrix() {
 }
 
 #[test]
+fn deferred_packet_keeps_exact_pre_decryption_bytes() {
+    let mut conn = keyed_connection(MyRole::Initiator, 1000);
+    conn.intermediate_questionable_packages_queue = Some(IntermediatePackets::new(4).unwrap());
+    let topology = one_topology();
+
+    let payload = file_stream(b"deferred-byte-check");
+    let mut bytes = build_keyed_packet(
+        0,
+        PackType::Data,
+        false,
+        false,
+        false,
+        false,
+        &NEW_KEY,
+        &payload,
+    );
+    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let pre_decryption = bytes.clone();
+
+    let error = conn
+        .recv_data(parsed_from(&mut bytes, &topology, info))
+        .unwrap_err();
+    assert_eq!(error, auth_error());
+
+    let queue = conn
+        .intermediate_questionable_packages_queue
+        .take()
+        .expect("deferred queue must be present");
+    let deferred = queue.take_all();
+    assert_eq!(deferred.len(), 1);
+    assert_eq!(
+        deferred.first().map(|packet| packet.bytes.as_ref()),
+        Some(pre_decryption.as_slice())
+    );
+}
+
+#[test]
 fn key_side_authentication_failure_matrix() {
     for kind in [
         PacketKind::DataReal,

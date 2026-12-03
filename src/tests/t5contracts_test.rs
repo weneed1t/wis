@@ -114,23 +114,23 @@ fn send_outcome_exposes_public_fields() {
 }
 
 #[test]
-fn recv_outcome_defaults_to_no_file_and_accepts_completed_file() {
+fn recv_outcome_defaults_to_no_file_and_accepts_completed_files() {
     let mut outcome = RecvOutcome {
         handshake_progressed: true,
         ..RecvOutcome::default()
     };
-    assert!(outcome.completed_file.is_none());
+    assert!(outcome.completed_files.is_empty());
     assert!(outcome.handshake_progressed);
     assert!(!outcome.fback_processed);
     assert_eq!(outcome.secwake, None);
 
     let file = vec![1u8, 2, 3];
-    outcome.completed_file = Some(file.clone());
+    outcome.completed_files.push(file.clone());
     outcome.fback_processed = true;
     outcome.missing_packet_detected = true;
     outcome.file_splitter_has_send_data = true;
 
-    assert_eq!(outcome.completed_file.as_ref(), Some(&file));
+    assert_eq!(outcome.completed_files.as_slice(), &[file]);
     assert!(outcome.fback_processed);
     assert!(outcome.missing_packet_detected);
     assert!(outcome.file_splitter_has_send_data);

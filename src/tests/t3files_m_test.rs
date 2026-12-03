@@ -34,7 +34,7 @@ mod tests_file {
 
     #[test]
     fn test_network_limit_applies_when_none_is_configured() {
-        let mut splitter = WSFileSplitter::new(None).unwrap();
+        let splitter = WSFileSplitter::new(None).unwrap();
         let declared_too_big = WSFileSplitter::DEFAULT_MAX_RECV_FILE_SIZE + 1;
         let header = [
             3,
@@ -49,7 +49,7 @@ mod tests_file {
 
     #[test]
     fn test_simple_err() {
-        let mut tw_s = WSFileSplitter::new(Some(50)).unwrap();
+        let tw_s = WSFileSplitter::new(Some(50)).unwrap();
 
         assert_eq!(
             tw_s.slices_to_files(&[9, 1, 1, 1, 1]),
@@ -149,26 +149,15 @@ mod tests_file {
                 ctr_check += 1;
 
                 temp_remianing = tw_s.file_to_slices(&mut tempo_ve).unwrap();
+                tw_s.commit_send().unwrap();
 
                 all_vecs_slices.append(&mut tempo_ve);
-
-                /*
-                                assert_eq!(
-                    tw_s.clone().send_file.unwrap().0,
-                    DataDrain {
-                        ptr_in_head: 2,
-                        ptr_in_body: 18,
-                        len_of_head: 2,
-                        head: [1, 50, 0, 0, 0, 0, 0, 0, 0]
-                    }
-                );
-                    */
 
                 ctr_of_get_len_sls_len += sls_len;
             }
         }
 
-        let mut tw_eend = WSFileSplitter::new(Some(*lens_file.iter().max().unwrap())).unwrap();
+        let tw_eend = WSFileSplitter::new(Some(*lens_file.iter().max().unwrap())).unwrap();
 
         let tets_lens_of_nums_files = tw_eend.slices_to_files(&all_vecs_slices);
 
@@ -241,8 +230,9 @@ mod tests_file {
             tw_s.file_to_slices(&mut reta1).unwrap().unwrap(),
             50 + 1 + 1 - 20
         );
+        tw_s.commit_send().unwrap();
         assert_eq!(
-            tw_s.clone().send_file.unwrap().0,
+            tw_s.clone().send_file.unwrap().0.strong,
             DataDrain {
                 ptr_in_head: 2,
                 ptr_in_body: 18,
@@ -255,8 +245,9 @@ mod tests_file {
             tw_s.file_to_slices(&mut reta2).unwrap().unwrap(),
             (50 + 1 + 1 - 20)
         );
+        tw_s.commit_send().unwrap();
         assert_eq!(
-            tw_s.clone().send_file.unwrap().0,
+            tw_s.clone().send_file.unwrap().0.strong,
             DataDrain {
                 ptr_in_head: 2,
                 ptr_in_body: 18,
@@ -269,8 +260,9 @@ mod tests_file {
             tw_s.file_to_slices(&mut reta3).unwrap().unwrap(),
             (50 + 1 + 1 - 20) - 7
         );
+        tw_s.commit_send().unwrap();
         assert_eq!(
-            tw_s.clone().send_file.unwrap().0,
+            tw_s.clone().send_file.unwrap().0.strong,
             DataDrain {
                 ptr_in_head: 2,
                 ptr_in_body: 25,
@@ -283,8 +275,9 @@ mod tests_file {
             tw_s.file_to_slices(&mut reta4).unwrap().unwrap(),
             (50 + 1 + 1 - 20) - 7 - 11
         );
+        tw_s.commit_send().unwrap();
         assert_eq!(
-            tw_s.clone().send_file.unwrap().0,
+            tw_s.clone().send_file.unwrap().0.strong,
             DataDrain {
                 ptr_in_head: 2,
                 ptr_in_body: 36,
@@ -294,6 +287,7 @@ mod tests_file {
         );
 
         assert_eq!(tw_s.file_to_slices(&mut reta5).unwrap(), None);
+        tw_s.commit_send().unwrap();
         assert!(tw_s.clone().send_file.is_none());
 
         assert_eq!(
@@ -328,10 +322,12 @@ mod tests_file {
         //let mut reta5 = vec![0; 19];
 
         tw_s.file_to_slices(&mut reta1[10..]).unwrap();
+        tw_s.commit_send().unwrap();
 
         assert_eq!(tw_s.write_new_rc_file(rc2.clone()), Ok(()));
 
         tw_s.file_to_slices(&mut reta1[71..]).unwrap();
+        tw_s.commit_send().unwrap();
 
         tw_s.slices_to_files(&reta1).unwrap();
     }
@@ -371,8 +367,10 @@ mod tests_file {
                 let trash_noise = *chunk_size as u8;
                 let mut nw = vec![ /*trash bytes*/ trash_noise ; *chunk_size];
 
+                let remaining_after_send = tw_s.file_to_slices(&mut nw).unwrap();
+                tw_s.commit_send().unwrap();
                 assert_eq!(
-                    tw_s.file_to_slices(&mut nw).unwrap(),
+                    remaining_after_send,
                     tw_s.remaining_len_of_send_file().unwrap()
                 );
 
@@ -461,6 +459,7 @@ mod tests_file {
                 assert!(chunk_size > 0, "test chunk size must be positive");
                 let mut chunk = vec![0u8; chunk_size];
                 let remaining = sender.file_to_slices(&mut chunk).unwrap();
+                sender.commit_send().unwrap();
                 stream.extend_from_slice(&chunk);
                 if remaining.is_none() {
                     break;
@@ -481,8 +480,8 @@ mod tests_file {
         let max_len = files.iter().map(Vec::len).max().unwrap();
         let stream = make_stream(&files, &[1, 2, 3, 5, 7, 11]);
 
-        let mut collecting = WSFileSplitter::new(Some(max_len)).unwrap();
-        let mut incremental = WSFileSplitter::new(Some(max_len)).unwrap();
+        let collecting = WSFileSplitter::new(Some(max_len)).unwrap();
+        let incremental = WSFileSplitter::new(Some(max_len)).unwrap();
         let mut collecting_files = Vec::new();
         let mut incremental_files = Vec::new();
 
@@ -496,6 +495,7 @@ mod tests_file {
                     Ok(())
                 })
                 .unwrap();
+            incremental.commit_recv().unwrap();
         }
 
         assert_eq!(collecting_files, files);
@@ -506,7 +506,7 @@ mod tests_file {
     fn test_slices_to_files_as_iter_handles_partial_file_and_empty_input() {
         let file = (0..100).map(|x| x as u8).collect::<Vec<u8>>();
         let stream = make_stream(std::slice::from_ref(&file), &[17]);
-        let mut splitter = WSFileSplitter::new(Some(file.len())).unwrap();
+        let splitter = WSFileSplitter::new(Some(file.len())).unwrap();
         let mut received = Vec::new();
 
         splitter
@@ -515,6 +515,7 @@ mod tests_file {
                 Ok(())
             })
             .unwrap();
+        splitter.commit_recv().unwrap();
         assert!(received.is_empty());
 
         let split_at = 1;
@@ -524,6 +525,7 @@ mod tests_file {
                 Ok(())
             })
             .unwrap();
+        splitter.commit_recv().unwrap();
         assert!(received.is_empty());
 
         splitter
@@ -532,6 +534,7 @@ mod tests_file {
                 Ok(())
             })
             .unwrap();
+        splitter.commit_recv().unwrap();
         assert_eq!(received, vec![file]);
     }
 
@@ -539,7 +542,7 @@ mod tests_file {
     fn test_slices_to_files_as_iter_propagates_callback_error() {
         let file = (0..50).map(|x| x as u8).collect::<Vec<u8>>();
         let stream = make_stream(std::slice::from_ref(&file), &[7]);
-        let mut splitter = WSFileSplitter::new(Some(file.len())).unwrap();
+        let splitter = WSFileSplitter::new(Some(file.len())).unwrap();
 
         let err = splitter
             .slices_to_files_as_iter(&stream, |_| Err("callback stop".to_string()))
@@ -552,8 +555,8 @@ mod tests_file {
     #[test]
     fn test_slices_to_files_as_iter_matches_collecting_api_on_error() {
         let bad_stream = [9, 1, 1, 1, 1];
-        let mut collecting = WSFileSplitter::new(Some(50)).unwrap();
-        let mut incremental = WSFileSplitter::new(Some(50)).unwrap();
+        let collecting = WSFileSplitter::new(Some(50)).unwrap();
+        let incremental = WSFileSplitter::new(Some(50)).unwrap();
 
         let collecting_err = collecting.slices_to_files(&bad_stream).unwrap_err();
         let incremental_err = incremental
@@ -563,91 +566,136 @@ mod tests_file {
         assert_eq!(collecting_err, incremental_err);
     }
 
-    fn put_partial_recv(splitter: &mut WSFileSplitter, body_len: usize, arrived: usize) {
-        assert!(body_len > 0);
-        assert!(body_len <= usize::from(u8::MAX));
-        assert!(arrived < body_len);
-
-        let mut stream = vec![1u8, body_len as u8];
-        let total = arrived.checked_add(2).unwrap();
-        stream.resize(total, 0xA5);
+    #[test]
+    fn test_file_to_slices_double_read_is_rejected_until_commit() {
+        let mut splitter = WSFileSplitter::new(Some(100)).unwrap();
         splitter
-            .slices_to_files_as_iter(&stream, |_file| Ok(()))
+            .write_new_rc_file(Rcc::new(b"abcdef".to_vec().into_boxed_slice()))
             .unwrap();
+        let strong_before = splitter.send_file.as_ref().unwrap().0.strong.clone();
+
+        let mut first = vec![0u8; 3];
+        splitter.file_to_slices(&mut first).unwrap();
+
+        let drain = &splitter.send_file.as_ref().unwrap().0;
+        assert_eq!(drain.strong, strong_before);
+        assert!(drain.weak.is_some());
+        assert!(splitter.remaining_len_of_send_file().is_err());
+
+        let mut second = vec![0u8; 3];
+        let error = splitter.file_to_slices(&mut second).unwrap_err();
+        assert!(error.contains("previous read is not committed"), "{error}");
+
+        splitter.commit_send().unwrap();
+        let drain = &splitter.send_file.as_ref().unwrap().0;
+        assert!(drain.weak.is_none());
+        assert_ne!(drain.strong, strong_before);
+        assert_eq!(splitter.remaining_len_of_send_file().unwrap(), Some(5));
+
+        splitter.file_to_slices(&mut second).unwrap();
+        splitter.commit_send().unwrap();
     }
 
     #[test]
-    fn test_fork_send_and_commit_send_from_compare_both_instances() {
-        let body = (0..80).map(|x| x as u8).collect::<Vec<u8>>();
-        let mut original = WSFileSplitter::new(Some(200)).unwrap();
-        original
-            .write_new_rc_file(Rcc::new(body.into_boxed_slice()))
+    fn test_abort_send_discards_tentative_cursor_without_consuming_file() {
+        let mut splitter = WSFileSplitter::new(Some(100)).unwrap();
+        splitter
+            .write_new_rc_file(Rcc::new(b"abcdef".to_vec().into_boxed_slice()))
             .unwrap();
-        put_partial_recv(&mut original, 200, 100);
+        let strong_before = splitter.send_file.as_ref().unwrap().0.strong.clone();
 
-        let original_send = original.send_file.clone();
-        let original_recv = original.recv_data.clone();
-        let original_recv_body_len = original.recv_body_len;
-        let original_remaining = original.remaining_len_of_send_file().unwrap();
+        let mut chunk = vec![0u8; 100];
+        assert!(splitter.file_to_slices(&mut chunk).unwrap().is_none());
+        assert!(splitter.send_file.is_some());
+        assert_eq!(splitter.send_file.as_ref().unwrap().0.strong, strong_before);
 
-        let mut staging = original.fork_send();
-        assert_eq!(staging.max_len_of_file, original.max_len_of_file);
-        assert_eq!(staging.send_file, original_send);
-        assert_eq!(
-            staging.remaining_len_of_send_file().unwrap(),
-            original_remaining
-        );
-        assert!(staging.recv_data.is_none());
-        assert!(staging.recv_body_len.is_none());
-        assert!(Rcc::ptr_eq(
-            &original.send_file.as_ref().unwrap().1,
-            &staging.send_file.as_ref().unwrap().1
-        ));
+        splitter.abort_send();
+        let drain = &splitter.send_file.as_ref().unwrap().0;
+        assert!(drain.weak.is_none());
+        assert_eq!(drain.strong, strong_before);
+        assert_eq!(splitter.remaining_len_of_send_file().unwrap(), Some(8));
 
-        let mut first_chunk = vec![0u8; 13];
-        let staged_remaining = staging.file_to_slices(&mut first_chunk).unwrap();
-        assert!(staged_remaining.is_some());
-        assert_eq!(original.send_file, original_send);
-        assert_eq!(
-            original.remaining_len_of_send_file().unwrap(),
-            original_remaining
-        );
-        assert_ne!(staging.send_file, original_send);
-        assert!(Rcc::ptr_eq(
-            &original.send_file.as_ref().unwrap().1,
-            &staging.send_file.as_ref().unwrap().1
-        ));
+        splitter.file_to_slices(&mut chunk).unwrap();
+        splitter.commit_send().unwrap();
+        assert!(splitter.send_file.is_none());
+    }
 
-        let advanced_send = staging.send_file.clone();
-        let advanced_remaining = staging.remaining_len_of_send_file().unwrap();
-        original.commit_send_from(&mut staging);
+    #[test]
+    fn test_commit_send_without_pending_read_is_an_error() {
+        let mut splitter = WSFileSplitter::new(Some(100)).unwrap();
+        splitter
+            .write_new_rc_file(Rcc::new(b"abc".to_vec().into_boxed_slice()))
+            .unwrap();
 
-        assert_eq!(original.send_file, advanced_send);
-        assert_eq!(
-            original.remaining_len_of_send_file().unwrap(),
-            advanced_remaining
-        );
-        assert!(staging.send_file.is_none());
-        assert_eq!(original.recv_data, original_recv);
-        assert_eq!(original.recv_body_len, original_recv_body_len);
+        let error = splitter.commit_send().unwrap_err();
+        assert!(error.contains("no pending file_to_slices read"), "{error}");
+    }
 
-        let mut tail_staging = original.fork_send();
-        assert!(tail_staging.recv_data.is_none());
-        assert!(tail_staging.recv_body_len.is_none());
-        let mut tail = vec![0u8; 200];
-        assert!(tail_staging.file_to_slices(&mut tail).unwrap().is_none());
-        assert!(tail_staging.send_file.is_none());
-        original.commit_send_from(&mut tail_staging);
+    #[test]
+    fn test_recv_double_read_is_rejected_until_commit() {
+        let file = (0..20).map(|x| x as u8).collect::<Vec<u8>>();
+        let stream = make_stream(std::slice::from_ref(&file), &[3]);
+        let splitter = WSFileSplitter::new(Some(file.len())).unwrap();
+        let mut received = Vec::new();
 
-        assert!(original.send_file.is_none());
-        assert!(tail_staging.send_file.is_none());
-        assert_eq!(original.recv_data, original_recv);
-        assert_eq!(original.recv_body_len, original_recv_body_len);
+        splitter
+            .slices_to_files_as_iter(&stream[..1], |part| {
+                received.push(part.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert!(splitter.i_have_some_recv());
+        assert!(splitter.recv_data.as_ref().unwrap().0.weak.is_some());
+        assert!(splitter.remaining_len_of_recv_file().is_err());
 
-        let mut empty = WSFileSplitter::new(Some(10)).unwrap();
-        let mut empty_fork = empty.fork_send();
-        assert!(empty_fork.send_file.is_none());
-        empty.commit_send_from(&mut empty_fork);
-        assert!(empty.send_file.is_none());
+        let error = splitter
+            .slices_to_files_as_iter(&stream[1..], |part| {
+                received.push(part.to_vec());
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.contains("previous read is not committed"), "{error}");
+
+        splitter.commit_recv().unwrap();
+        assert!(splitter.recv_data.as_ref().unwrap().0.weak.is_none());
+        splitter
+            .slices_to_files_as_iter(&stream[1..], |part| {
+                received.push(part.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        splitter.commit_recv().unwrap();
+        assert_eq!(received, vec![file]);
+    }
+
+    #[test]
+    fn test_abort_recv_discards_tentative_cursor_without_losing_received_bytes() {
+        let file = (0..12).map(|x| x as u8).collect::<Vec<u8>>();
+        let stream = make_stream(std::slice::from_ref(&file), &[5]);
+        let splitter = WSFileSplitter::new(Some(file.len())).unwrap();
+        let mut received = Vec::new();
+
+        splitter
+            .slices_to_files_as_iter(&stream[..4], |part| {
+                received.push(part.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        let strong_before = splitter.recv_data.as_ref().unwrap().0.strong.clone();
+        assert!(splitter.recv_data.as_ref().unwrap().0.weak.is_some());
+
+        splitter.abort_recv();
+        let drain = &splitter.recv_data.as_ref().unwrap().0;
+        assert!(drain.weak.is_none());
+        assert_eq!(drain.strong, strong_before);
+
+        splitter
+            .slices_to_files_as_iter(&stream[1..], |part| {
+                received.push(part.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        splitter.commit_recv().unwrap();
+        assert_eq!(received, vec![file]);
     }
 }

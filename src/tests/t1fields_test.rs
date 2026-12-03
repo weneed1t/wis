@@ -473,6 +473,74 @@ mod tests {
     }
 
     #[test]
+    fn failed_decrypt_restores_ttl_and_head_crc() {
+        let fields = vec![
+            t0pology::PackFields::UserField(1),
+            t0pology::PackFields::Counter(1),
+            t0pology::PackFields::IdConnect(2),
+            t0pology::PackFields::HeadCRC(2),
+            t0pology::PackFields::Nonce(6),
+            t0pology::PackFields::TTL(2),
+            t0pology::PackFields::Len(3),
+        ];
+        let topology = PackTopology::new(16, &fields, true, true).unwrap();
+        let mut packet = vec![0u8; topology.overhead_len() + 11];
+        for (index, byte) in packet.iter_mut().enumerate() {
+            *byte = index.wrapping_mul(3).wrapping_add(1) as u8;
+        }
+
+        let ttl = Ttl::new(200, 100, 100, false).unwrap();
+        assert!(set_ttl(&mut packet, &topology, &ttl, true).is_ok());
+
+        let mut nonce = DumpNonser::new(&[0]).unwrap();
+        let counter = Some(&1000);
+        let mut enc = <DumpEnc as EncWis<DumpEndCrypt>>::new(&[1, 2, 3, 4, 5, 6], None).unwrap();
+        assert_eq!(
+            crypt_dump(
+                &mut packet,
+                &topology,
+                Cryptlag::Encrypt,
+                &mut enc,
+                counter,
+                Some(&mut nonce),
+            ),
+            Ok(())
+        );
+
+        let ttl_slice = topology.ttl_slice().unwrap();
+        let crc_slice = topology.head_crc_slice().unwrap();
+        let ttl_before = packet.get(ttl_slice.0..ttl_slice.1).unwrap().to_vec();
+        let crc_before = packet.get(crc_slice.0..crc_slice.1).unwrap().to_vec();
+        assert!(ttl_before.iter().any(|&byte| byte != 0));
+        assert!(crc_before.iter().any(|&byte| byte != 0));
+
+        let payload_index = topology.encrypt_start_pos();
+        *packet.get_mut(payload_index).unwrap() ^= 0xFF;
+
+        assert_eq!(
+            crypt_dump(
+                &mut packet,
+                &topology,
+                Cryptlag::Decrypt,
+                &mut enc,
+                counter,
+                Some(&mut nonce),
+            ),
+            Err(WTypeErr::PackageDamaged(
+                "error return during decryption associated with packet corruption".to_string()
+            ))
+        );
+        assert_eq!(
+            packet.get(ttl_slice.0..ttl_slice.1).unwrap(),
+            ttl_before.as_slice()
+        );
+        assert_eq!(
+            packet.get(crc_slice.0..crc_slice.1).unwrap(),
+            crc_before.as_slice()
+        );
+    }
+
+    #[test]
     fn test_len() {
         let fields = vec![
             //t2page::PackFields::HeadByte,

@@ -103,22 +103,18 @@ impl_ws_connection! {
             ))
         })?;
 
-
-        if let Err(error) =
-            self.decrypt_incoming(pack, topology, pack_type, counter)
-        {
-        // The copy is taken before decryption because a backend may mutate the buffer
-        // before reporting a tag failure. It is retained only if authentication fails.
+        // Copy before decryption: a backend may mutate the buffer before reporting
+        // a tag failure and `crypt` may restore fields after a failed call.
         let can_defer = !self.handshake_is_end()
             && self
                 .intermediate_questionable_packages_queue
                 .as_ref()
                 .is_some_and(|queue| queue.free_space() > 0);
+        let deferred_bytes = can_defer.then(|| pack.to_vec().into_boxed_slice());
 
-
-
+        if let Err(error) = self.decrypt_incoming(pack, topology, pack_type, counter) {
             if matches!(error, WTypeErr::PackageDamaged(_))
-                && let Some(bytes) = can_defer.then(|| pack.to_vec().into_boxed_slice())
+                && let Some(bytes) = deferred_bytes
             {
                 let deferred = DeferredPacket {
                     bytes,
@@ -163,7 +159,7 @@ impl_ws_connection! {
         }
 
         outcome.file_splitter_has_send_data = self.file_splitter.i_have_some_send();
-        outcome.completed_file = self.completed_files.pop_front();
+        outcome.completed_files.extend(self.completed_files.drain(..));
         outcome.secwake = if outcome.missing_packet_detected {
             Some(0.0)
         } else {
@@ -447,6 +443,9 @@ impl_ws_connection! {
                     Ok(())
                 })
                 .map_err(|error| WTypeErr::WorkTimeErr(format!("file splitter: {error}")))?;
+            self.file_splitter
+                .commit_recv()
+                .map_err(|error| WTypeErr::WorkTimeErr(format!("file splitter: {error}")))?;
 
             for file in files {
                 self.handle_completed_file(file, outcome)?;
@@ -481,8 +480,8 @@ impl_ws_connection! {
     /// Retry packets deferred before the key switch, authenticating each one again.
     ///
     /// Errors are best-effort drops: a deferred packet has never committed any state.
-    /// A file that completes during this internal retry stays in `completed_files` for
-    /// the next public `recv_data` outcome.
+    /// Every file that completes during this internal retry stays in `completed_files`
+    /// in stream order for the next public `recv_data` outcome.
     pub(crate) fn replay_intermediate_packets(&mut self) {
         let Some(queue) = self.intermediate_questionable_packages_queue.take() else {
             return;
@@ -502,10 +501,8 @@ impl_ws_connection! {
                 current_time: deferred.current_time,
             };
 
-            if let Ok(outcome) = self.recv_data(parsed)
-                && let Some(file) = outcome.completed_file
-            {
-                self.completed_files.push_front(file);
+            if let Ok(outcome) = self.recv_data(parsed) {
+                self.completed_files.extend(outcome.completed_files);
             }
         }
     }

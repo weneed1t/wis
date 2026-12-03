@@ -13,9 +13,9 @@ use crate::{checked_cast, w1utils};
 
 const FILE_HEAD_LEN: usize = 9;
 
+use std::cell::{Cell, RefCell};
 use std::cmp::min;
-
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
 ///no cm
 pub(crate) struct DataDrain {
     ///no cm
@@ -27,11 +27,96 @@ pub(crate) struct DataDrain {
     ///no cm
     pub(crate) head: [u8; FILE_HEAD_LEN],
 }
+
+/// Interior-mutable tentative cursor used by `&self` read methods.
+#[derive(Debug)]
+pub(crate) struct WeakDrain(Cell<Option<DataDrain>>);
+
+impl WeakDrain {
+    fn new(value: Option<DataDrain>) -> Self {
+        Self(Cell::new(value))
+    }
+
+    fn get(&self) -> Option<DataDrain> {
+        self.0.get()
+    }
+
+    fn set(&self, value: Option<DataDrain>) {
+        self.0.set(value);
+    }
+
+    fn take(&self) -> Option<DataDrain> {
+        self.0.take()
+    }
+
+    pub(crate) fn is_some(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_none(&self) -> bool {
+        self.0.get().is_none()
+    }
+}
+
+impl Clone for WeakDrain {
+    fn clone(&self) -> Self {
+        Self::new(self.get())
+    }
+}
+
+impl PartialEq for WeakDrain {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+/// Interior-mutable committed cursor.
+#[derive(Debug)]
+pub(crate) struct StrongDrain(Cell<DataDrain>);
+
+impl StrongDrain {
+    fn new(value: DataDrain) -> Self {
+        Self(Cell::new(value))
+    }
+
+    fn get(&self) -> DataDrain {
+        self.0.get()
+    }
+
+    fn set(&self, value: DataDrain) {
+        self.0.set(value);
+    }
+}
+
+impl Clone for StrongDrain {
+    fn clone(&self) -> Self {
+        Self::new(self.get())
+    }
+}
+
+impl PartialEq for StrongDrain {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl PartialEq<DataDrain> for StrongDrain {
+    fn eq(&self, other: &DataDrain) -> bool {
+        self.get() == *other
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub(crate) struct Drain {
-    pub(crate) weak: Option<DataDrain>,
-    pub(crate) strong: DataDrain,
-    pub(crate) head: [u8; FILE_HEAD_LEN],
+    pub(crate) weak: WeakDrain,
+    pub(crate) strong: StrongDrain,
+}
+
+impl Drain {
+    pub fn get(&self) -> Self {
+        self.clone()
+    }
 }
 
 ///The WSFileSplitter structure is needed to split the data stream into separate
@@ -42,11 +127,19 @@ pub(crate) struct Drain {
 #[derive(Debug, PartialEq, Clone)]
 pub struct WSFileSplitter {
     pub(crate) max_len_of_file: Option<usize>,
-    pub(crate) send_file: Option<(DataDrain, Rcc<Box<[u8]>>)>,
-    pub(crate) recv_data: Option<(DataDrain, Option<Vec<u8>>)>,
-    /// Declared size of the file currently being received. It is known once
-    /// the header is complete, while `recv_data.1` grows only as bytes arrive.
-    pub(crate) recv_body_len: Option<usize>,
+    /// Outgoing file and its transactional cursor.
+    ///
+    /// `Drain::strong` is the committed cursor. `Drain::weak` is the tentative
+    /// cursor advanced by `file_to_slices` and is moved into `strong` only by
+    /// `commit_send` after the transport accepts a real packet.
+    pub(crate) send_file: Option<(Drain, Rcc<Box<[u8]>>)>,
+    /// Incoming file and its transactional cursor.
+    ///
+    /// `Drain::strong` is the committed cursor. `Drain::weak` is advanced by
+    /// `slices_to_files_as_iter` and is moved into `strong` by `commit_recv`
+    /// after the reassembly call succeeds. The body buffer is interior-mutable so
+    /// receive reads can keep a `&self` signature.
+    pub(crate) recv_data: Option<(Drain, RefCell<Option<Vec<u8>>>)>,
 }
 
 impl WSFileSplitter {
@@ -78,30 +171,112 @@ impl WSFileSplitter {
         Ok(Self {
             max_len_of_file,
             send_file: None,
-            recv_data: None,
-            recv_body_len: None,
+            recv_data: Some((
+                Drain {
+                    weak: WeakDrain::new(None),
+                    strong: StrongDrain::new(DataDrain::default()),
+                },
+                RefCell::new(None),
+            )),
         })
     }
-    /// Clone only the send side for a transactional send.
+    /// Move the committed send cursor forward and consume a finished file.
     ///
-    /// The returned splitter has an empty receive side. The outgoing file is shared
-    /// through `Rcc`, so file bytes are not copied. This is used by `send_data` to
-    /// build a packet without touching the connection's real receive state.
-    pub(crate) fn fork_send(&self) -> Self {
-        Self {
-            max_len_of_file: self.max_len_of_file,
-            send_file: self.send_file.clone(),
-            recv_data: None,
-            recv_body_len: None,
+    /// `file_to_slices` writes only to `Drain::weak`. After the transport accepts a
+    /// real packet, this method moves that cursor into `Drain::strong`. If the whole
+    /// file was consumed, the outgoing file is removed so `write_new_rc_file` can
+    /// accept the next one.
+    pub(crate) fn commit_send(&mut self) -> Result<(), String> {
+        let complete = {
+            let Some((drain, file)) = self.send_file.as_mut() else {
+                return Ok(());
+            };
+            let weak = drain.weak.take().ok_or_else(|| {
+                "commit_send: no pending file_to_slices read to commit".to_string()
+            })?;
+            drain.strong.set(weak);
+            let strong = drain.strong.get();
+            strong.ptr_in_head == strong.len_of_head && strong.ptr_in_body == file.len()
+        };
+        if complete {
+            self.send_file = None;
+        }
+        Ok(())
+    }
+
+    /// Drop the tentative send cursor without advancing the committed cursor.
+    ///
+    /// Used after a fake packet, a build error, or a transport error.
+    pub(crate) fn abort_send(&self) {
+        if let Some((drain, _)) = self.send_file.as_ref() {
+            drain.weak.set(None);
         }
     }
 
-    /// Commit the advanced send side from a staging splitter.
+    /// Move the tentative receive cursor into the committed cursor.
     ///
-    /// The receive side of `self` is untouched. The staging splitter is left without
-    /// an outgoing file.
-    pub(crate) fn commit_send_from(&mut self, staging: &mut Self) {
-        self.send_file = staging.send_file.take();
+    /// `slices_to_files_as_iter` writes only to `Drain::weak`. Call this after it
+    /// returns successfully and before the next receive read. An empty read leaves
+    /// the committed cursor unchanged.
+    pub(crate) fn commit_recv(&self) -> Result<(), String> {
+        let Some((drain, _)) = self.recv_data.as_ref() else {
+            return Ok(());
+        };
+        if let Some(weak) = drain.weak.take() {
+            drain.strong.set(weak);
+        }
+        Ok(())
+    }
+
+    /// Drop the tentative receive cursor without advancing the committed cursor.
+    #[allow(dead_code)]
+    pub(crate) fn abort_recv(&self) {
+        if let Some((drain, _)) = self.recv_data.as_ref() {
+            drain.weak.set(None);
+        }
+    }
+
+    /// Start a receive read, rejecting a second uncommitted read.
+    fn start_recv_snapshot(&self) -> Result<(), String> {
+        let Some((drain, _)) = self.recv_data.as_ref() else {
+            return Err("slices_to_files_as_iter: recv_data is None".to_string());
+        };
+        if drain.weak.is_some() {
+            return Err(
+                "slices_to_files_as_iter: previous read is not committed; call commit_recv"
+                    .to_string(),
+            );
+        }
+        let strong = drain.strong.get();
+        if Self::cursor_is_active(strong) {
+            drain.weak.set(Some(strong));
+        }
+        Ok(())
+    }
+
+    /// Decode the declared body length once the header is complete.
+    fn declared_len_from_cursor(cursor: &DataDrain) -> Option<usize> {
+        let header_total = cursor.len_of_head.checked_add(1)?;
+        if cursor.ptr_in_head < header_total {
+            return None;
+        }
+        let head_end = cursor.len_of_head.checked_add(1)?;
+        let head_len_slice = cursor.head.get(1..head_end)?;
+        let len_u64 = w1utils::bytes_to_u64(head_len_slice).ok()?;
+        checked_cast!(len_u64 => usize, err "declared length conversion to usize failed").ok()
+    }
+
+    /// A cursor is complete when the header is decoded and the body is full.
+    fn cursor_is_complete(cursor: DataDrain) -> bool {
+        let Some(declared_len) = Self::declared_len_from_cursor(&cursor) else {
+            return false;
+        };
+        cursor.ptr_in_body >= declared_len
+    }
+
+    /// A cursor is active when it belongs to a started but unfinished file.
+    fn cursor_is_active(cursor: DataDrain) -> bool {
+        cursor.len_of_head > 0 && !Self::cursor_is_complete(cursor)
     }
 
     /// Write a new file get a file, Rc<Vec<u8>> Rc is used to minimize the overhead of
@@ -163,9 +338,16 @@ impl WSFileSplitter {
             head_slice,
         )?;
 
-        self.send_file = Some((new_file, rc_file));
+        self.send_file = Some((
+            Drain {
+                weak: WeakDrain::new(None),
+                strong: StrongDrain::new(new_file),
+            },
+            rc_file,
+        ));
         Ok(())
     }
+
     ///file_to_slices accepts multiple slices of varying lengths and copies file data
     /// into them.  IMPORTANT: file_to_slices DOES NOT MARK THE SEQUENCE OF SLICES IN
     /// ANY WAY!  THE ORDER IN WHICH THE SLICES WERE TRANSFERRED
@@ -184,34 +366,48 @@ impl WSFileSplitter {
     /// because it involves remaining_len_of_rc_file($self) internally, so if
     /// file_to_slices() == None, it means the file is finished.
     ///
+    /// The read is transactional: this method snapshots `Drain::strong` into
+    /// `Drain::weak` and advances only the weak cursor. Call [`Self::commit_send`]
+    /// after the transport accepts a real packet, or [`Self::abort_send`] after a
+    /// fake packet or an error. Calling this method again before commit/abort returns
+    /// an error; this prevents a double read from silently consuming file bytes twice.
+    ///
     /// An `Err` means the send-side bookkeeping is inconsistent. The splitter
     /// must not be reused after such an error.
-    pub fn file_to_slices(&mut self, slice: &mut [u8]) -> Result<Option<usize>, String> {
+    ///
+
+    pub fn file_to_slices(&self, slice: &mut [u8]) -> Result<Option<usize>, String> {
         let mut how_much_left = 0;
 
-        if let Some(rfile) = &mut self.send_file {
-            let slice_after_head = if rfile.0.ptr_in_head < rfile.0.len_of_head {
-                let remaining_head = rfile
-                    .0
+        if let Some((drain, file)) = &self.send_file {
+            if drain.weak.is_some() {
+                return Err(
+                    "file_to_slices: previous read is not committed; call commit_send or \
+                     abort_send"
+                        .to_string(),
+                );
+            }
+
+            let mut cursor = drain.strong.get();
+            let slice_after_head = if cursor.ptr_in_head < cursor.len_of_head {
+                let remaining_head = cursor
                     .len_of_head
-                    .checked_sub(rfile.0.ptr_in_head)
+                    .checked_sub(cursor.ptr_in_head)
                     .ok_or("subtraction underflow: ptr_in_head > len_of_head")?;
                 let min_len = min(slice.len(), remaining_head);
 
-                let end = rfile
-                    .0
+                let end = cursor
                     .ptr_in_head
                     .checked_add(min_len)
                     .ok_or("overflow in ptr_in_head + min_len")?;
-                let range = rfile.0.ptr_in_head..end;
+                let range = cursor.ptr_in_head..end;
 
-                match (slice.get_mut(..min_len), rfile.0.head.get(range)) {
+                match (slice.get_mut(..min_len), cursor.head.get(range)) {
                     (Some(dest), Some(src)) => dest.copy_from_slice(src),
                     _ => return Err("invalid slice or head range for header copy".to_string()),
                 }
 
-                rfile.0.ptr_in_head = rfile
-                    .0
+                cursor.ptr_in_head = cursor
                     .ptr_in_head
                     .checked_add(min_len)
                     .ok_or("overflow in ptr_in_head addition")?;
@@ -222,11 +418,10 @@ impl WSFileSplitter {
                 slice
             };
 
-            if rfile.0.ptr_in_body < rfile.1.len() {
-                let remaining_body = rfile
-                    .1
+            if cursor.ptr_in_body < file.len() {
+                let remaining_body = file
                     .len()
-                    .checked_sub(rfile.0.ptr_in_body)
+                    .checked_sub(cursor.ptr_in_body)
                     .ok_or("subtraction underflow: ptr_in_body > body length")?;
                 let min_len = min(slice_after_head.len(), remaining_body);
 
@@ -236,45 +431,45 @@ impl WSFileSplitter {
                         .ok_or("invalid slice range for zero fill")?
                         .fill(0);
                 }
-                let end = rfile
-                    .0
+                let end = cursor
                     .ptr_in_body
                     .checked_add(min_len)
                     .ok_or("overflow in ptr_in_body + min_len")?;
-                let range = rfile.0.ptr_in_body..end;
-                match (slice_after_head.get_mut(..min_len), rfile.1.get(range)) {
+                let range = cursor.ptr_in_body..end;
+                match (slice_after_head.get_mut(..min_len), file.get(range)) {
                     (Some(dest), Some(src)) => dest.copy_from_slice(src),
                     _ => return Err("invalid slice or body range for body copy".to_string()),
                 }
-                rfile.0.ptr_in_body = rfile
-                    .0
+                cursor.ptr_in_body = cursor
                     .ptr_in_body
                     .checked_add(min_len)
                     .ok_or("overflow in ptr_in_body addition")?;
             }
 
-            let head_remaining = rfile.0.len_of_head.checked_sub(rfile.0.ptr_in_head).ok_or(
+            let head_remaining = cursor.len_of_head.checked_sub(cursor.ptr_in_head).ok_or(
                 "impossible state: len_of_head must be greater than or equal to ptr_in_head",
             )?;
-            let body_remaining = rfile.1.len().checked_sub(rfile.0.ptr_in_body).ok_or(
+            let body_remaining = file.len().checked_sub(cursor.ptr_in_body).ok_or(
                 "impossible state: body length must be greater than or equal to ptr_in_body",
             )?;
             how_much_left = head_remaining
                 .checked_add(body_remaining)
                 .ok_or("usize overflow while calculating the remaining file length")?;
+            drain.weak.set(Some(cursor));
         } else {
             slice.fill(0);
         }
 
         if 0 == how_much_left {
-            self.send_file = None;
+            // The weak cursor is committed by `commit_send`; the file stays present
+            // so a fake packet or transport error can still abort the read.
             return Ok(None);
         }
 
         Ok(Some(how_much_left))
     }
 
-    fn start_proc_file<'a>(&mut self, slice: &'a [u8]) -> Result<Option<&'a [u8]>, String> {
+    fn start_proc_file<'a>(&self, slice: &'a [u8]) -> Result<Option<&'a [u8]>, String> {
         /*It's difficult to explain, but I'll try.
         This method is mainly needed when a new file is created,
         since it is assumed that files are transferred in a stream,
@@ -282,59 +477,66 @@ impl WSFileSplitter {
         may be some space between files in the stream
         (necessarily filled with noise), for example,
         a TCP stream. |head file1|file1 body |0,0,0,0,0,0,0, |head file2|file2 body |.
-        If recv_data:Option is not currently open in the structure,
-        this method skips all zeros until it finds a non-zero byte,
-        then checks that the first non-zero byte is in the range 1-8,
-        sets the header size in recv_data: Option HEAD,
-        1 byte of header length + (1-8 bytes of file body length).
-        and returns a slice with the truncated initial part
-        that it has already copied so as not to truncate it in the future.*/
-        let slice = if self.recv_data.is_none() {
-            if let Some(index) = slice.iter().position(|&x| x > 0) {
-                let first_nonzero = *slice.get(index).ok_or("invalid index after position")?;
-                if first_nonzero > 8 {
-                    return Err(
-                        "error, the first non-zero byte of the file is greater than 8, the length \
-                         of u64 must be greater than 0 and less than 9 bytes  "
-                            .to_string(),
-                    );
-                }
-                slice
-                    .get(index..)
-                    .ok_or("invalid slice range after index")?
-            } else {
-                return Ok(None);
-            }
-        } else {
-            slice
+        When no file is active, this method skips all zeros until it finds a
+        non-zero byte, checks that the first non-zero byte is in the range 1-8,
+        creates the header cursor, and returns the slice after the marker.*/
+        let Some((drain, body)) = self.recv_data.as_ref() else {
+            return Err("start_proc_file: recv_data is None".to_string());
         };
 
+        let weak = drain.weak.get();
+        let strong = drain.strong.get();
+        let body_started = body.borrow().is_some();
+        let active = match weak {
+            Some(cursor) => !Self::cursor_is_complete(cursor),
+            None => Self::cursor_is_active(strong) || body_started,
+        };
+
+        if !active {
+            let Some(index) = slice.iter().position(|&x| x > 0) else {
+                return Ok(None);
+            };
+            let first_nonzero = *slice.get(index).ok_or("invalid index after position")?;
+            if first_nonzero > 8 {
+                return Err(
+                    "error, the first non-zero byte of the file is greater than 8, the length \
+                     of u64 must be greater than 0 and less than 9 bytes  "
+                        .to_string(),
+                );
+            }
+            let slice = slice
+                .get(index..)
+                .ok_or("invalid slice range after index")?;
+            if slice.is_empty() {
+                return Ok(None);
+            }
+
+            let len_of_head = checked_cast!(*slice.first().ok_or("empty slice for header length")? => usize, err "slice first element conversion to usize failed")?;
+            let cursor = DataDrain {
+                len_of_head,
+                ptr_in_body: 0,
+                ptr_in_head: 1,
+                head: [0; FILE_HEAD_LEN],
+            };
+            // Framing (the marker byte) is committed immediately; the body
+            // cursor remains transactional through `Drain::weak`.
+            drain.strong.set(cursor);
+            drain.weak.set(Some(cursor));
+            *body.borrow_mut() = None;
+
+            if 1 == slice.len() {
+                return Ok(None);
+            }
+            return Ok(slice.get(1..));
+        }
+
+        if weak.is_none() {
+            drain.weak.set(Some(strong));
+        }
         if slice.is_empty() {
             return Ok(None);
         }
-
-        if self.recv_data.is_none() {
-            let len_of_head = checked_cast!(*slice.first().ok_or("empty slice for header length")? => usize, err "slice first element conversion to usize failed")?;
-
-            self.recv_data = Some((
-                DataDrain {
-                    len_of_head,
-                    ptr_in_body: 0,
-                    ptr_in_head: 1,
-                    head: [0; FILE_HEAD_LEN],
-                },
-                None,
-            ));
-            self.recv_body_len = None;
-
-            if 1 == slice.len() {
-                Ok(None)
-            } else {
-                Ok(slice.get(1..))
-            }
-        } else {
-            Ok(Some(slice))
-        }
+        Ok(Some(slice))
     }
 
     ///slices_to_file contains slices: chunks of files that are concatenated into files
@@ -352,7 +554,7 @@ impl WSFileSplitter {
     /// Any `Err` means the stream position and the partially received file can no
     /// longer be trusted. A network caller must close the connection and drop the
     /// associated connection state instead of continuing with this splitter.
-    pub fn slices_to_files(&mut self, slice: &[u8]) -> Result<Box<[Box<[u8]>]>, String> {
+    pub fn slices_to_files(&self, slice: &[u8]) -> Result<Box<[Box<[u8]>]>, String> {
         let mut files = Vec::new();
 
         self.slices_to_files_as_iter(slice, |file| {
@@ -371,6 +573,7 @@ impl WSFileSplitter {
             files.push(boxed.into_boxed_slice());
             Ok(())
         })?;
+        self.commit_recv()?;
 
         Ok(files.into_boxed_slice())
     }
@@ -386,243 +589,161 @@ impl WSFileSplitter {
     /// consider the stream position untrusted and drop the splitter unless it
     /// has an explicit resynchronization strategy.
     ///
+    /// The read is transactional: this method snapshot-advances `Drain::weak` and
+    /// leaves it pending. Call [`Self::commit_recv`] after a successful return, or
+    /// [`Self::abort_recv`] if the bytes will be replayed. A second call before
+    /// commit/abort returns an error; this prevents a double read.
+    ///
     /// # Error contract
     ///
     /// Any `Err` means the stream position and the partially received file can no
     /// longer be trusted. A network caller must close the connection and drop the
     /// associated connection state instead of continuing with this splitter.
-    pub fn slices_to_files_as_iter<F>(&mut self, slice: &[u8], mut on_file: F) -> Result<(), String>
+    pub fn slices_to_files_as_iter<F>(&self, slice: &[u8], mut on_file: F) -> Result<(), String>
     where
         F: FnMut(&mut Vec<u8>) -> Result<(), String>,
     {
         let mut slice = slice;
         let mut old_slice_len = slice.len();
+        self.start_recv_snapshot()?;
 
         loop {
-            slice = if let Some(slic) = self.start_proc_file(slice)? {
+            let next_slice = self.start_proc_file(slice)?;
+            slice = if let Some(slic) = next_slice {
                 slic
             } else {
                 return Ok(());
             };
-            // Declared body size is known after the header is complete. The
-            // actual Vec grows only as bytes arrive, so a malicious header
-            // cannot force a large upfront allocation.
-            let mut declared_body_len = self.recv_body_len;
-            // IF(if the file is full and completely filled) IF(is there a head )
-            if if let Some(recv_me) = &mut self.recv_data {
-                // (1 byte of len) + (1-8bytes of u64)
 
-                let len_of_head_plus_one = recv_me
-                    .0
-                    .len_of_head
-                    .checked_add(1)
-                    .ok_or("overflow in len_of_head + 1")?;
-                //head treatment
-                let head_is_non_full = if len_of_head_plus_one > recv_me.0.ptr_in_head {
-                    //find the minimum that is shorter than the length
-                    //of the slice or the length of the unfilled space in the head
-                    let available = recv_me
-                        .0
-                        .len_of_head
-                        .checked_add(1)
-                        .ok_or("overflow in len_of_head + 1")?
-                        .checked_sub(recv_me.0.ptr_in_head)
-                        .ok_or("subtraction underflow: (len_of_head + 1) < ptr_in_head")?;
-
-                    let min_len = std::cmp::min(slice.len(), available);
-                    let head_start = recv_me.0.ptr_in_head;
-                    let head_end = head_start
-                        .checked_add(min_len)
-                        .ok_or("overflow in head_start + min_len")?;
-                    let head_slice = recv_me
-                        .0
-                        .head
-                        .get_mut(head_start..head_end)
-                        .ok_or("invalid head range for copy")?;
-                    let src_slice = slice
-                        .get(..min_len)
-                        .ok_or("invalid source slice range for head copy")?;
-                    //copy a safe number of bytes to a file in the structure
-                    head_slice.copy_from_slice(src_slice);
-                    //move the pointer to the number of bytes copied
-                    recv_me.0.ptr_in_head = recv_me
-                        .0
-                        .ptr_in_head
-                        .checked_add(min_len)
-                        .ok_or("overflow in ptr_in_head addition")?;
-                    //slice trimming
-                    slice = slice
-                        .get(min_len..)
-                        .ok_or("invalid slice range after head copy")?; //new slice
-                    //
-                    let required = recv_me
-                        .0
-                        .len_of_head
-                        .checked_add(1)
-                        .ok_or("overflow in len_of_head + 1")?;
-                    required > recv_me.0.ptr_in_head
-                } else {
-                    false
-                };
-                if head_is_non_full {
-                    return Ok(());
-                }
-                //if there is no body (payload)
-                if recv_me.1.is_none() {
-                    //calculation of payload length
-                    let head_start: usize = 1;
-                    //let head_end = head_start + recv_me.0.len_of_head;
-
-                    let head_end = head_start
-                        .checked_add(recv_me.0.len_of_head)
-                        .ok_or("overflow in head_start + len_of_head")?;
-
-                    let head_len_slice = recv_me
-                        .0
-                        .head
-                        .get(head_start..head_end)
-                        .ok_or("invalid head range for length decode")?;
-                    let len_vec = w1utils::bytes_to_u64(head_len_slice).map_err(|_| {
-                        "impossible state Slice lengths and boundaries are static, verified at \
-                         compile time, and do not change dynamically."
-                    })?;
-
-                    if 0 == len_vec {
-                        return Err(
-                            "An error occurred, the file size == 0 which is impossible, it's \
-                             likely the file has been corrupted"
-                                .to_string(),
-                        );
-                    }
-                    let len_vec_usize = checked_cast!(
-                        len_vec => usize,
-                        err "len_vec conversion to usize failed"
-                    )?;
-                    if let Some(m_len) = self.max_len_of_file
-                        && len_vec_usize > m_len
-                    {
-                        return Err(
-                            "The size of the received file exceeds the maximum max_len_of_file."
-                                .to_string(),
-                        );
-                    }
-                    // Vec cannot be larger than isize::MAX bytes. Reject such a
-                    // declared size early: it cannot be represented by Vec.
-                    let max_vec_len = checked_cast!(
-                        isize::MAX => usize,
-                        err "isize::MAX conversion to usize failed"
-                    )?;
-                    if len_vec_usize > max_vec_len {
-                        return Err(
-                            "The declared file size is too large to be represented by Vec."
-                                .to_string(),
-                        );
-                    }
-
-                    // Do not allocate the whole declared size here: the buffer
-                    // grows as the body actually arrives. This preserves the
-                    // reassembly logic while preventing a header-only OOM.
-                    declared_body_len = Some(len_vec_usize);
-                    self.recv_body_len = declared_body_len;
-                    recv_me.1 = Some(Vec::new());
-                }
-                //if the load vector has already been allocated
-                if let Some(file_recv) = &mut recv_me.1 {
-                    let declared_len = declared_body_len.ok_or(
-                        "impossible state: body buffer exists but its declared length is unknown",
-                    )?;
-                    //find the minimum that is shorter than the length
-                    //of the slice or the length of the unfilled space in the body
-                    let available = declared_len
-                        .checked_sub(recv_me.0.ptr_in_body)
-                        .ok_or("subtraction underflow: declared_len < ptr_in_body")?;
-                    let min_len = std::cmp::min(slice.len(), available);
-
-                    let dest_start = recv_me.0.ptr_in_body;
-                    let dest_end = (dest_start)
-                        .checked_add(min_len)
-                        .ok_or("overflow in dest_start + min_len")?;
-                    // Grow the buffer only by the bytes that actually arrived.
-                    if dest_end > file_recv.len() {
-                        let additional = dest_end
-                            .checked_sub(file_recv.len())
-                            .ok_or("overflow while growing the received file buffer")?;
-                        file_recv.try_reserve(additional).map_err(|e| {
-                            format!("failed to grow buffer for the received file: {e}")
-                        })?;
-                        file_recv.resize(dest_end, 0);
-                    }
-                    let dest_slice = file_recv
-                        .get_mut(dest_start..dest_end)
-                        .ok_or("invalid destination range for body copy")?;
-                    let src_slice = slice
-                        .get(..min_len)
-                        .ok_or("invalid source slice range for body copy")?;
-                    //copy a safe number of bytes to a file in the structure
-                    dest_slice.copy_from_slice(src_slice);
-                    //move the pointer to the number of bytes copied
-                    recv_me.0.ptr_in_body = recv_me
-                        .0
-                        .ptr_in_body
-                        .checked_add(min_len)
-                        .ok_or("overflow in ptr_in_body addition")?;
-                    //slice trimming
-                    slice = slice
-                        .get(min_len..)
-                        .ok_or("invalid slice range after body copy")?; //new slice
-                    //
-                    if recv_me.0.ptr_in_body > file_recv.len() {
-                        return Err(
-                            "impossible condition: ptr_in_body is greater than the received \
-                             buffer length"
-                                .to_string(),
-                        );
-                    }
-                    //if the file is full and completely filled
-                    recv_me.0.ptr_in_body == declared_len //bool
-                } else {
-                    return Err(
-                        "impossible state: body buffer was not created for the received file"
-                            .to_string(),
-                    );
-                }
-            } else {
+            let Some((drain, body_cell)) = self.recv_data.as_ref() else {
                 return Err(
                     "impossible state: recv_data is None while processing a file".to_string(),
                 );
-            } {
-                //if the file is full and completely filled
+            };
+            let mut cursor = drain
+                .weak
+                .get()
+                .ok_or("impossible state: recv read snapshot was not created")?;
 
-                //The file's payload is added to the array that needs to be returned.
-                let recv_data_opt = self.recv_data.take().ok_or(
-                    "Panicking is an impossible state because this code is executed only when \
-                     self.recv_data is Some.",
-                )?;
-                let mut completed_file = recv_data_opt.1.ok_or(
-                    "Panic is an impossible state because this code only executes when \
-                     self.recv_data is Some() and it has Some() vector and it's only called when \
-                     the file is completely received, at this point the file should be longer \
-                     than 0",
-                )?;
+            let declared_len = if let Some(len) = Self::declared_len_from_cursor(&cursor) {
+                len
+            } else {
+                let header_total = cursor
+                    .len_of_head
+                    .checked_add(1)
+                    .ok_or("overflow in len_of_head + 1")?;
+                let available = header_total
+                    .checked_sub(cursor.ptr_in_head)
+                    .ok_or("subtraction underflow: (len_of_head + 1) < ptr_in_head")?;
+                let min_len = min(slice.len(), available);
+                let head_start = cursor.ptr_in_head;
+                let head_end = head_start
+                    .checked_add(min_len)
+                    .ok_or("overflow in head_start + min_len")?;
+                let head_slice = cursor
+                    .head
+                    .get_mut(head_start..head_end)
+                    .ok_or("invalid head range for copy")?;
+                let src_slice = slice
+                    .get(..min_len)
+                    .ok_or("invalid source slice range for head copy")?;
+                head_slice.copy_from_slice(src_slice);
+                cursor.ptr_in_head = head_end;
+                drain.weak.set(Some(cursor));
+                slice = slice
+                    .get(min_len..)
+                    .ok_or("invalid slice range after head copy")?;
 
-                self.recv_data = None;
-                self.recv_body_len = None;
+                if cursor.ptr_in_head < header_total {
+                    return Ok(());
+                }
+                Self::declared_len_from_cursor(&cursor)
+                    .ok_or("impossible state: header is complete but length is not decoded")?
+            };
+
+            if declared_len == 0 {
+                return Err(
+                    "An error occurred, the file size == 0 which is impossible, it's likely the \
+                     file has been corrupted"
+                        .to_string(),
+                );
+            }
+            if let Some(max_len) = self.max_len_of_file
+                && declared_len > max_len
+            {
+                return Err(
+                    "The size of the received file exceeds the maximum max_len_of_file."
+                        .to_string(),
+                );
+            }
+            let max_vec_len = checked_cast!(
+                isize::MAX => usize,
+                err "isize::MAX conversion to usize failed"
+            )?;
+            if declared_len > max_vec_len {
+                return Err(
+                    "The declared file size is too large to be represented by Vec.".to_string(),
+                );
+            }
+
+            let completed = {
+                let mut body = body_cell.borrow_mut();
+                let file_recv = body.get_or_insert_with(Vec::new);
+                let available = declared_len
+                    .checked_sub(cursor.ptr_in_body)
+                    .ok_or("subtraction underflow: declared_len < ptr_in_body")?;
+                let min_len = min(slice.len(), available);
+                let dest_start = cursor.ptr_in_body;
+                let dest_end = dest_start
+                    .checked_add(min_len)
+                    .ok_or("overflow in dest_start + min_len")?;
+
+                if dest_end > file_recv.len() {
+                    let additional = dest_end
+                        .checked_sub(file_recv.len())
+                        .ok_or("overflow while growing the received file buffer")?;
+                    file_recv
+                        .try_reserve(additional)
+                        .map_err(|e| format!("failed to grow buffer for the received file: {e}"))?;
+                    file_recv.resize(dest_end, 0);
+                }
+                let dest_slice = file_recv
+                    .get_mut(dest_start..dest_end)
+                    .ok_or("invalid destination range for body copy")?;
+                let src_slice = slice
+                    .get(..min_len)
+                    .ok_or("invalid source slice range for body copy")?;
+                dest_slice.copy_from_slice(src_slice);
+                cursor.ptr_in_body = dest_end;
+                drain.weak.set(Some(cursor));
+                slice = slice
+                    .get(min_len..)
+                    .ok_or("invalid slice range after body copy")?;
+
+                if cursor.ptr_in_body == declared_len {
+                    Some(
+                        body.take()
+                            .ok_or("impossible state: completed file has no body buffer")?,
+                    )
+                } else {
+                    None
+                }
+            };
+
+            if let Some(mut completed_file) = completed {
                 on_file(&mut completed_file)?;
             }
 
             if slice.is_empty() {
                 break;
             }
-            //Since a loop is used here, according to the standard,
-            //it is necessary to verify that
-            //the loop will not repeat indefinitely and will exit the loop 100% of the time.
             if old_slice_len == slice.len() {
                 return Err(
                     "algorithm error: slice length did not decrease during file reassembly"
                         .to_string(),
                 );
             }
-            old_slice_len = slice.len()
+            old_slice_len = slice.len();
         }
         Ok(())
     }
@@ -630,12 +751,12 @@ impl WSFileSplitter {
     /// returns ONLY the length of the payload
     /// if the file header is not fully transmitted, returns None
     pub fn len_of_recv_file(&self) -> Option<usize> {
-        if let Some(ref hea) = self.recv_data {
-            hea.1.as_ref()?;
-            self.recv_body_len
-        } else {
-            None
+        let (drain, _) = self.recv_data.as_ref()?;
+        let cursor = drain.weak.get().unwrap_or_else(|| drain.strong.get());
+        if !Self::cursor_is_active(cursor) {
+            return None;
         }
+        Self::declared_len_from_cursor(&cursor)
     }
 
     ///full len of sending file
@@ -644,7 +765,11 @@ impl WSFileSplitter {
     }
     ///returns True if there is a started file in the structure
     pub fn i_have_some_recv(&self) -> bool {
-        self.recv_data.is_some()
+        let Some((drain, body)) = self.recv_data.as_ref() else {
+            return false;
+        };
+        let cursor = drain.weak.get().unwrap_or_else(|| drain.strong.get());
+        Self::cursor_is_active(cursor) || body.borrow().is_some()
     }
     ///returns True if there is a started file in the structure
     pub fn i_have_some_send(&self) -> bool {
@@ -654,18 +779,26 @@ impl WSFileSplitter {
     ///
     ///the remaining length in bytes will be returned.
     pub fn remaining_len_of_send_file(&self) -> Result<Option<usize>, String> {
-        let Some(sfile) = self.send_file.as_ref() else {
+        let Some((drain, file)) = self.send_file.as_ref() else {
             return Ok(None);
         };
+        if drain.weak.is_some() {
+            return Err(
+                "remaining_len_of_send_file: uncommitted file_to_slices read; call \
+                 commit_send or abort_send"
+                    .to_string(),
+            );
+        }
 
-        let head_remaining =
-            sfile.0.len_of_head.checked_sub(sfile.0.ptr_in_head).ok_or(
-                "impossible state: len_of_head must be greater than or equal to ptr_in_head",
-            )?;
-        let body_remaining =
-            sfile.1.len().checked_sub(sfile.0.ptr_in_body).ok_or(
-                "impossible state: body length must be greater than or equal to ptr_in_body",
-            )?;
+        let strong = drain.strong.get();
+        let head_remaining = strong
+            .len_of_head
+            .checked_sub(strong.ptr_in_head)
+            .ok_or("impossible state: len_of_head must be greater than or equal to ptr_in_head")?;
+        let body_remaining = file
+            .len()
+            .checked_sub(strong.ptr_in_body)
+            .ok_or("impossible state: body length must be greater than or equal to ptr_in_body")?;
 
         head_remaining
             .checked_add(body_remaining)
@@ -679,17 +812,25 @@ impl WSFileSplitter {
     /// if the header was transferred completely,
     /// then the remaining length will be returned.
     pub fn remaining_len_of_recv_file(&self) -> Result<Option<usize>, String> {
-        let Some(hea) = self.recv_data.as_ref() else {
+        let Some((drain, _)) = self.recv_data.as_ref() else {
             return Ok(None);
         };
-        if hea.1.is_none() {
+        if drain.weak.is_some() {
+            return Err(
+                "remaining_len_of_recv_file: uncommitted slices_to_files read; call \
+                 commit_recv"
+                    .to_string(),
+            );
+        }
+        let cursor = drain.strong.get();
+        if !Self::cursor_is_active(cursor) {
             return Ok(None);
         }
-        let Some(declared_len) = self.recv_body_len else {
+        let Some(declared_len) = Self::declared_len_from_cursor(&cursor) else {
             return Ok(None);
         };
         declared_len
-            .checked_sub(hea.0.ptr_in_body)
+            .checked_sub(cursor.ptr_in_body)
             .map(Some)
             .ok_or_else(|| {
                 "impossible condition: ptr_in_body is greater than the declared file length"

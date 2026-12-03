@@ -51,7 +51,7 @@ fn data_key_boundary_success_matrix() {
 
         let outcome = conn.recv_data(parsed).unwrap();
         assert_eq!(
-            outcome.completed_file.as_deref().map(|file| file),
+            outcome.completed_files.first().map(|file| file.as_slice()),
             Some(body.as_slice()),
             "{context}"
         );
@@ -86,7 +86,7 @@ fn fake_data_is_authenticated_and_acknowledged_without_file_bytes() {
     let parsed = parsed_from(&mut bytes, &topology, info);
 
     let outcome = conn.recv_data(parsed).unwrap();
-    assert!(outcome.completed_file.is_none());
+    assert!(outcome.completed_files.is_empty());
     assert_eq!(conn.ctrs.frend_data, 0);
     assert!(conn.incoming_data_seen);
     assert_eq!(conn.fback_queue.try_borrow().unwrap().elems_in_me(), 1);
@@ -240,7 +240,7 @@ fn close_flags_are_applied_only_after_authentication() {
     let outcome = data_conn
         .recv_data(parsed_from(&mut data, &topology, info))
         .unwrap();
-    assert!(outcome.completed_file.is_some());
+    assert!(!outcome.completed_files.is_empty());
     assert!(data_conn.peer_kill_received);
     assert!(data_conn.was_killed);
     assert_eq!(data_conn.close_request_counter, Some(0));
@@ -345,7 +345,7 @@ fn nedt_trims_padding_before_file_reassembly() {
         .recv_data(parsed_from(&mut bytes, &topology, info))
         .unwrap();
     assert_eq!(
-        outcome.completed_file.as_deref().map(|file| file),
+        outcome.completed_files.first().map(|file| file.as_slice()),
         Some(body.as_slice())
     );
 }
@@ -361,7 +361,7 @@ fn reordered_data_waits_for_gap_and_then_drains() {
     let outcome = conn
         .recv_data(parsed_from(&mut later, &topology, info))
         .unwrap();
-    assert!(outcome.completed_file.is_none());
+    assert!(outcome.completed_files.is_empty());
     assert_eq!(conn.ctrs.frend_data, 2);
     assert_eq!(conn.udp_queue.how_items_in_me(), 1);
     assert_eq!(
@@ -387,6 +387,7 @@ fn handshake_file_is_consumed_only_after_authentication() {
         .unwrap();
     let mut stream = vec![0u8; len];
     initiator.file_splitter.file_to_slices(&mut stream).unwrap();
+    initiator.file_splitter.commit_send().unwrap();
 
     let topology = one_topology();
     let mut bytes = build_packet(
@@ -479,7 +480,7 @@ fn out_of_order_real_data_reassembles_one_file() {
     let outcome = conn
         .recv_data(parsed_from(&mut second, &topology, info))
         .unwrap();
-    assert!(outcome.completed_file.is_none());
+    assert!(outcome.completed_files.is_empty());
     assert_eq!(conn.udp_queue.how_items_in_me(), 1);
 
     let mut first = build_packet(
@@ -497,7 +498,7 @@ fn out_of_order_real_data_reassembles_one_file() {
         .recv_data(parsed_from(&mut first, &topology, info))
         .unwrap();
     assert_eq!(
-        outcome.completed_file.as_deref().map(|file| file),
+        outcome.completed_files.first().map(|file| file.as_slice()),
         Some(body.as_slice())
     );
     assert_eq!(conn.udp_queue.how_items_in_me(), 0);
@@ -604,4 +605,101 @@ fn deferred_packet_that_still_fails_authentication_is_dropped() {
     assert_eq!(conn.ctrs.frend_data, 0);
     assert!(conn.completed_files.is_empty());
     assert_eq!(conn.udp_queue.how_items_in_me(), 0);
+}
+
+#[test]
+fn one_packet_can_return_multiple_small_files_in_stream_order() {
+    let bodies: [&[u8]; 4] = [b"a", b"bb", b"ccc", b"dddd"];
+
+    for count in 1..=bodies.len() {
+        let context = format!("file_count={count}");
+        let mut conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
+        install_new_key(&mut conn, &NEW_KEY, None);
+
+        let expected: Vec<Vec<u8>> = bodies
+            .get(..count)
+            .unwrap()
+            .iter()
+            .map(|body| body.to_vec())
+            .collect();
+        let mut payload = Vec::new();
+        for body in &expected {
+            payload.extend_from_slice(&file_stream(body));
+        }
+
+        let topology = one_topology();
+        let mut bytes = build_packet(
+            0,
+            PackType::Data,
+            false,
+            false,
+            false,
+            false,
+            &NEW_KEY,
+            &payload,
+        );
+        let info = parse_info(&mut bytes, &topology, 0, 1);
+        let outcome = conn
+            .recv_data(parsed_from(&mut bytes, &topology, info))
+            .unwrap();
+
+        assert_eq!(outcome.completed_files, expected, "{context}");
+        assert!(conn.completed_files.is_empty(), "{context}");
+        assert_eq!(conn.ctrs.frend_data, 0, "{context}");
+    }
+}
+
+#[test]
+fn deferred_packet_with_several_files_replays_them_in_order() {
+    let mut conn = keyed_connection(MyRole::Initiator, 1000);
+    conn.intermediate_questionable_packages_queue = Some(IntermediatePackets::new(4).unwrap());
+    let topology = one_topology();
+
+    let bodies: [&[u8]; 3] = [b"first", b"second", b"third"];
+    let expected: Vec<Vec<u8>> = bodies.iter().map(|body| body.to_vec()).collect();
+    let mut payload = Vec::new();
+    for body in &expected {
+        payload.extend_from_slice(&file_stream(body));
+    }
+
+    let mut deferred_bytes = build_keyed_packet(
+        0,
+        PackType::Data,
+        false,
+        false,
+        false,
+        false,
+        &NEW_KEY,
+        &payload,
+    );
+    let info = parse_info(&mut deferred_bytes, &topology, 0, 1);
+    let error = conn
+        .recv_data(parsed_from(&mut deferred_bytes, &topology, info))
+        .unwrap_err();
+    assert_eq!(error, auth_error());
+    assert_eq!(
+        conn.intermediate_questionable_packages_queue
+            .as_ref()
+            .map(IntermediatePackets::len),
+        Some(1)
+    );
+
+    keyed_install_new_key(&mut conn, &NEW_KEY, None);
+    conn.replay_intermediate_packets();
+
+    assert!(conn.intermediate_questionable_packages_queue.is_none());
+    assert_eq!(
+        conn.completed_files.iter().cloned().collect::<Vec<_>>(),
+        expected
+    );
+
+    let mut marker =
+        build_keyed_packet(1, PackType::Fback, true, false, false, false, &NEW_KEY, &[]);
+    let info = parse_info(&mut marker, &topology, 0, 1);
+    let outcome = conn
+        .recv_data(parsed_from(&mut marker, &topology, info))
+        .unwrap();
+
+    assert_eq!(outcome.completed_files, expected);
+    assert!(conn.completed_files.is_empty());
 }

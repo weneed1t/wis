@@ -919,7 +919,7 @@ where
         crc_mut_slice.fill(0);
     }
 
-    crypt_procress(is_encrypt, topology, p_len, enc_struct, pack, countr)?;
+    let crypto_result = crypt_procress(is_encrypt, topology, p_len, enc_struct, pack, countr);
 
     if let Some((s, e, len)) = topology.ttl_slice() {
         let ttl_mut_slice = pack
@@ -941,7 +941,7 @@ where
         crc_mut_slice.copy_from_slice(temp_crc_slice);
     }
 
-    Ok(())
+    crypto_result
 }
 
 fn crypt_procress<Tencrer: EncWis<Tend>, Tend: EndCryptStuctor>(

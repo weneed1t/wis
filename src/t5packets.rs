@@ -119,12 +119,13 @@ impl From<PayloadErr> for WTypeErr {
 
 /// Mutable payload source selected for one real outbound packet.
 ///
-/// A source is consumed only after its gate length has been validated. File and
-/// fback sources advance/clear their queues on success; the resend source is a
-/// borrowed slice and is never mutated.
+/// A source is consumed only after its gate length has been validated. A file source
+/// advances only `Drain::weak`; the send caller commits it with `commit_send` after
+/// the transport accepts the packet and aborts it for fake packets or errors. The
+/// fback caller clears the queue after acceptance; the resend source is read-only.
 pub(crate) enum PayloadSource<'a> {
     /// File splitter owned by the connection.
-    File(&'a mut WSFileSplitter),
+    File(&'a WSFileSplitter),
     /// Fback queue and the timestamp used to serialize its time field.
     Fback {
         /// Queue whose counters are copied. Serialization is read-only; the caller
@@ -142,7 +143,9 @@ pub(crate) enum PayloadSource<'a> {
 /// This function never writes padding and never includes padding in the gate.
 /// On `Err`, the source must remain usable: file sources are checked before they are
 /// consumed, fback serialization is read-only, and the resend source is read-only. A
-/// successful fback send must be followed by `WSFbackQueue::clear()`.
+/// successful file send must be followed by `WSFileSplitter::commit_send()` (or
+/// `abort_send()` for fake/error paths); a successful fback send must be followed by
+/// `WSFbackQueue::clear()`.
 pub(crate) fn get_any_payload(
     source: &mut PayloadSource<'_>,
     gate: &mut [u8],
@@ -158,7 +161,7 @@ pub(crate) fn get_any_payload(
 }
 
 /// Fill a gate from the file splitter, leaving the file usable if the gate is too long.
-fn fill_from_file(splitter: &mut WSFileSplitter, gate: &mut [u8]) -> Result<(), PayloadErr> {
+fn fill_from_file(splitter: &WSFileSplitter, gate: &mut [u8]) -> Result<(), PayloadErr> {
     let available = splitter
         .remaining_len_of_send_file()
         .map_err(PayloadErr::FileSplitter)?

@@ -66,7 +66,7 @@ fn fuzz_slices_to_files_does_not_panic() {
     let mut seed = 0x0BAD_F00D_DEAD_BEEF;
     for _ in 0..1_500 {
         let data = random_bytes(&mut seed, 128);
-        let mut splitter = WSFileSplitter::new(Some(1024)).unwrap();
+        let splitter = WSFileSplitter::new(Some(1024)).unwrap();
 
         let result = catch_unwind(AssertUnwindSafe(|| {
             let _ = splitter.slices_to_files(&data);
