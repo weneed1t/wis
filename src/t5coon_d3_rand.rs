@@ -13,6 +13,54 @@ use crate::t4param::WsConnectParam;
 
 use crate::w1utils::{check_probability, fuck_coeff_of_rand_pack_trim};
 
+/// Public fake/real packet selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FakeMode {
+    /// Use the configured fake-packet probability.
+    Random,
+    /// Force a real packet.
+    Real,
+    /// Force a fake packet.
+    Fake,
+}
+
+impl FakeMode {
+    /// Convert a stored packet flag into an explicit mode.
+    pub fn from_is_fake(is_fake: bool) -> Self {
+        if is_fake { Self::Fake } else { Self::Real }
+    }
+
+    /// Compatibility projection for the internal `Option<bool>` convention.
+    pub fn forced_is_fake(self) -> Option<bool> {
+        match self {
+            Self::Real => Some(false),
+            Self::Fake => Some(true),
+            Self::Random => None,
+        }
+    }
+
+    /// Only an explicitly fake fback may be sent with an empty queue.
+    pub fn allows_empty_fback(self) -> bool {
+        matches!(self, Self::Fake)
+    }
+
+    /// Decide whether this packet is fake.
+    pub fn resolve(self, cp: &WsConnectParam, rand_for_fake: Option<u32>) -> Result<bool, String> {
+        match self {
+            Self::Real => Ok(false),
+            Self::Fake => Ok(true),
+            Self::Random => {
+                let Some(coeff) = cp.percent_fake_any_packets() else {
+                    return Ok(false);
+                };
+                let rand_n = rand_for_fake
+                    .ok_or("rand_for_fake must be Some when percent_fake_any_packets() is Some")?;
+                Ok(check_probability(coeff, rand_n))
+            },
+        }
+    }
+}
+
 /// Determines the final payload length, the fake flag, and whether padding is needed.
 ///
 /// A fake packet always has zero payload. A forced length bypasses random trimming
@@ -20,7 +68,7 @@ use crate::w1utils::{check_probability, fuck_coeff_of_rand_pack_trim};
 #[allow(clippy::too_many_arguments)]
 pub fn get_pack_len_and_is_fake(
     cp: &WsConnectParam,
-    force_no_edit_pack_type: Option<bool>,
+    fake_mode: FakeMode,
     force_payload_len: Option<usize>,
     can_trim: bool,
     payload_len: &usize,
@@ -28,7 +76,7 @@ pub fn get_pack_len_and_is_fake(
     rand_for_fake: Option<u32>,
     rand_for_range: Option<usize>,
 ) -> Result<(usize, bool, bool), String> {
-    let was_set_fake = decide_fake_status(cp, force_no_edit_pack_type, rand_for_fake)?;
+    let was_set_fake = fake_mode.resolve(cp, rand_for_fake)?;
     if was_set_fake {
         return Ok((0, true, false));
     }
@@ -55,31 +103,6 @@ pub fn get_pack_len_and_is_fake(
     let needs_trim = final_len > *payload_len;
 
     Ok((final_len, false, needs_trim))
-}
-
-/// Determines whether a packet should be marked as "fake."
-///
-/// * `Some(true)`  — forces the packet to be "not fake"
-/// * `Some(false)` — forces the packet to be "fake"
-/// * `None`        — probabilistic, based on `cp.percent_fake_any_packets()`
-pub(crate) fn decide_fake_status(
-    cp: &WsConnectParam,
-    force_no_edit_pack_type: Option<bool>,
-    rand_for_fake: Option<u32>,
-) -> Result<bool, String> {
-    match force_no_edit_pack_type {
-        Some(true) => return Ok(false),
-        Some(false) => return Ok(true),
-        None => {},
-    }
-
-    // Probabilistic branch.
-    let Some(coeff) = cp.percent_fake_any_packets() else {
-        return Ok(false);
-    };
-    let rand_n = rand_for_fake
-        .ok_or("rand_for_fake must be Some when percent_fake_any_packets() is Some")?;
-    Ok(check_probability(coeff, rand_n))
 }
 
 /// Randomly shortens or lengthens the payload within an allowed range.

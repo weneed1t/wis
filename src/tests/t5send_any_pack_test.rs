@@ -16,6 +16,7 @@ use crate::t1dumb_srct::{DumpEnc, DumpEndCrypt, DumpNonser};
 use crate::t1fields::{crypt, get_counter, get_headbyte};
 use crate::t4param::{self, WsConnectParam};
 use crate::t5connecta::{PayloadErr, SendKind, WhatSend};
+use crate::t5coon_d3_rand::FakeMode;
 use crate::tests::harness_test::{TestConn, test_seeds};
 use crate::w1types::{
     Cryptlag, HeadByteStruct, Identified, MyRole, PackType, PackTypeGroup, Randomer, Ttl, WTypeErr,
@@ -101,11 +102,18 @@ fn real_data_packet_contains_callback_bytes() {
     let data = [1u8, 2, 3, 4, 5, 6, 7];
 
     let outcome = conn
-        .send_any_pack(WhatSend::Data, Some(true), None, data.len(), 0, |gate| {
-            assert_eq!(gate.len(), data.len());
-            gate.copy_from_slice(&data);
-            Ok(())
-        })
+        .send_any_pack(
+            WhatSend::Data,
+            FakeMode::Real,
+            None,
+            data.len(),
+            0,
+            |gate| {
+                assert_eq!(gate.len(), data.len());
+                gate.copy_from_slice(&data);
+                Ok(())
+            },
+        )
         .unwrap();
 
     let (plain, head, tp) = decrypt(&conn, WhatSend::Data, 0, outcome.sent_len);
@@ -131,7 +139,7 @@ fn fake_data_packet_has_no_payload_and_skips_callback() {
     let called = Cell::new(false);
 
     let outcome = conn
-        .send_any_pack(WhatSend::Data, Some(false), Some(50), 50, 0, |_gate| {
+        .send_any_pack(WhatSend::Data, FakeMode::Fake, Some(50), 50, 0, |_gate| {
             called.set(true);
             Ok(())
         })
@@ -163,11 +171,18 @@ fn random_length_adds_pad_maker_padding() {
     let expected_len = data.len() + random_offset;
 
     let outcome = conn
-        .send_any_pack(WhatSend::Data, Some(true), None, data.len(), 0, |gate| {
-            assert_eq!(gate.len(), data.len());
-            gate.copy_from_slice(&data);
-            Ok(())
-        })
+        .send_any_pack(
+            WhatSend::Data,
+            FakeMode::Real,
+            None,
+            data.len(),
+            0,
+            |gate| {
+                assert_eq!(gate.len(), data.len());
+                gate.copy_from_slice(&data);
+                Ok(())
+            },
+        )
         .unwrap();
 
     let (plain, head, tp) = decrypt(&conn, WhatSend::Data, 0, outcome.sent_len);
@@ -191,7 +206,7 @@ fn forced_exact_length_bypasses_random_trimming() {
     let outcome = conn
         .send_any_pack(
             WhatSend::Data,
-            Some(true),
+            FakeMode::Real,
             Some(data.len()),
             data.len(),
             0,
@@ -218,24 +233,45 @@ fn shorter_packet_does_not_reuse_stale_buffer_bytes() {
 
     let mut dirty = new_conn(&param);
     dirty
-        .send_any_pack(WhatSend::Data, Some(true), None, first.len(), 0, |gate| {
-            gate.copy_from_slice(&first);
-            Ok(())
-        })
+        .send_any_pack(
+            WhatSend::Data,
+            FakeMode::Real,
+            None,
+            first.len(),
+            0,
+            |gate| {
+                gate.copy_from_slice(&first);
+                Ok(())
+            },
+        )
         .unwrap();
     let outcome = dirty
-        .send_any_pack(WhatSend::Data, Some(true), None, second.len(), 0, |gate| {
-            gate.copy_from_slice(&second);
-            Ok(())
-        })
+        .send_any_pack(
+            WhatSend::Data,
+            FakeMode::Real,
+            None,
+            second.len(),
+            0,
+            |gate| {
+                gate.copy_from_slice(&second);
+                Ok(())
+            },
+        )
         .unwrap();
 
     let mut clean = new_conn(&param);
     let clean_outcome = clean
-        .send_any_pack(WhatSend::Data, Some(true), None, second.len(), 0, |gate| {
-            gate.copy_from_slice(&second);
-            Ok(())
-        })
+        .send_any_pack(
+            WhatSend::Data,
+            FakeMode::Real,
+            None,
+            second.len(),
+            0,
+            |gate| {
+                gate.copy_from_slice(&second);
+                Ok(())
+            },
+        )
         .unwrap();
 
     assert_eq!(outcome.sent_len, clean_outcome.sent_len);
@@ -261,7 +297,7 @@ fn forced_length_above_mtu_free_zone_is_rejected_without_callback() {
 
     let result = conn.send_any_pack(
         WhatSend::Data,
-        Some(true),
+        FakeMode::Real,
         Some(free_zone + 1),
         1,
         0,
@@ -282,7 +318,7 @@ fn kill_flag_is_propagated() {
     conn.kill().unwrap();
 
     let outcome = conn
-        .send_any_pack(WhatSend::Data, Some(true), None, 3, 0, |gate| {
+        .send_any_pack(WhatSend::Data, FakeMode::Real, None, 3, 0, |gate| {
             gate.copy_from_slice(&[1, 2, 3]);
             Ok(())
         })
@@ -302,7 +338,7 @@ fn fback_packet_uses_fback_counter_type() {
     let outcome = conn
         .send_any_pack(
             WhatSend::Fback,
-            Some(true),
+            FakeMode::Real,
             Some(data.len()),
             data.len(),
             1,
@@ -330,7 +366,7 @@ fn file_callback_error_is_returned_and_packet_is_not_built() {
     let param = test_param(1400, None, None);
     let mut conn = new_conn(&param);
 
-    let result = conn.send_any_pack(WhatSend::Data, Some(true), None, 4, 0, |_gate| {
+    let result = conn.send_any_pack(WhatSend::Data, FakeMode::Real, None, 4, 0, |_gate| {
         Err(PayloadErr::GateTooLong {
             requested: 4,
             available: 2,

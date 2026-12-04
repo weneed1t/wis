@@ -27,6 +27,7 @@
 #![forbid(clippy::todo)]
 #![forbid(clippy::float_cmp)]
 #![forbid(unsafe_code)]
+use crate::t5coon_d3_rand::FakeMode;
 #[allow(unused_imports)]
 pub(crate) use crate::t5packets::build_head_byte;
 pub use crate::t5packets::{PayloadErr, SendKind, SendOutcome};
@@ -41,14 +42,12 @@ use crate::w1types::{
 use crate::w1types::{PackAddedStatus, WSQueueState, WTypeErr};
 use std::rc::Rc;
 /// Result of processing one inbound packet.
+///
+/// Completed user files are not returned here. Pull them with `get_files()` so
+/// that files completed outside a `recv_data` call (for example during deferred
+/// replay) use the same delivery path.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RecvOutcome {
-    /// Fully reassembled user files completed during this call, in stream order.
-    ///
-    /// One data packet may contain several small files, and a deferred replay can
-    /// complete more than one file. The vector is empty when this call completed no
-    /// user-visible file.
-    pub completed_files: Vec<Vec<u8>>,
     /// Whether the handshake state advanced during this call.
     pub handshake_progressed: bool,
     /// Whether an fback payload was processed.
@@ -110,7 +109,7 @@ impl_ws_connection! {
     /// which may be promoted to an older packet's deadline.
     pub fn send_data<F>(
         &mut self,
-        force_no_edit_pack_type: Option<bool>,
+        fake_mode: FakeMode,
         mut send_api: F,
         curent_time: f32,
     ) -> Result<Option<SendOutcome>, WTypeErr>
@@ -138,7 +137,7 @@ impl_ws_connection! {
         };
 
         let (mut outcome, payload) =
-            self.build_file_data_packet(force_no_edit_pack_type, remaining, pack_ctr)?;
+            self.build_file_data_packet(fake_mode, remaining, pack_ctr)?;
 
         let p_order = curent_time + self.network_latency;
         let packet = UnconfirmedPacket {
@@ -351,7 +350,7 @@ impl_ws_connection! {
     /// the transport callback returns. Fake packets produce an empty stored payload.
     fn build_file_data_packet(
         &mut self,
-        force_no_edit_pack_type: Option<bool>,
+        fake_mode: FakeMode,
         real_payload_len: usize,
         packet_ctr: u64,
     ) -> Result<(SendOutcome, Rc<[u8]>), WTypeErr> {
@@ -367,7 +366,7 @@ impl_ws_connection! {
             let mut source = PayloadSource::File(&staging);
             self.send_any_pack(
                 WhatSend::Data,
-                force_no_edit_pack_type,
+                fake_mode,
                 None,
                 real_payload_len,
                 packet_ctr,
@@ -551,7 +550,7 @@ impl_ws_connection! {
     /// `secwake: None`.
     pub fn send_fback<F>(
         &mut self,
-        force_no_edit_pack_type: Option<bool>,
+        fake_mode: FakeMode,
         mut send_api: F,
         curent_time: f32,
     ) -> Result<Option<SendOutcome>, WTypeErr>
@@ -559,7 +558,7 @@ impl_ws_connection! {
         F: FnMut(&[u8]) -> Result<(), String>,
     {
 
-        let explicit_fake = matches!(force_no_edit_pack_type, Some(false));
+        let explicit_fake = fake_mode.allows_empty_fback();
         let serialized_len = {
             let queue = self.fback_queue.try_borrow().map_err(|_| {
                 WTypeErr::WorkTimeErr("fback_queue is already mutably borrowed".to_string())
@@ -583,7 +582,7 @@ impl_ws_connection! {
             x
         };
         let outcome = self.build_fback_packet(
-            force_no_edit_pack_type,
+            fake_mode,
             serialized_len,
             self.ctrs.my_fback,
             curent_time,
@@ -603,7 +602,7 @@ impl_ws_connection! {
     /// while `send_any_pack` holds `&mut self`.
     fn build_fback_packet<F>(
         &mut self,
-        force_no_edit_pack_type: Option<bool>,
+        fake_mode: FakeMode,
         serialized_len: usize,
         packet_ctr: u64,
         curent_time: f32,
@@ -615,7 +614,7 @@ impl_ws_connection! {
         let fback_queue = Rc::clone(&self.fback_queue);
         let outcome = self.send_any_pack(
             WhatSend::Fback,
-            force_no_edit_pack_type,
+            fake_mode,
             Some(serialized_len),
             serialized_len,
             packet_ctr,
@@ -756,7 +755,7 @@ impl_ws_connection! {
         let is_fake = packet.is_fake;
         let mut outcome = self.send_any_pack(
             WhatSend::DataResending,
-            Some(!is_fake),
+            FakeMode::from_is_fake(is_fake),
             Some(payload_len),
             payload_len,
             ctr,

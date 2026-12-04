@@ -128,6 +128,13 @@ impl_ws_connection! {
                     current_time,
                 };
                 if let Some(queue) = self.intermediate_questionable_packages_queue.as_mut() {
+                    /*This is a deliberate design choice: this queue is intended for packets that
+                    could not be decrypted—likely because they arrived before the packets responsible
+                    for establishing the encryption key. If this queue fills up and a packet cannot
+                    be added, it is highly probable that the packet in question is actually malformed,
+                    as the number of unacknowledged (and thus undecryptable) packets cannot exceed
+                    the capacity of this queue. In any case, if the sender loses some packets,
+                    they will simply retransmit them, ensuring that no data is lost.*/
                     let _ = queue.push(deferred);
                 }
             }
@@ -159,8 +166,18 @@ impl_ws_connection! {
         }
 
         outcome.file_splitter_has_send_data = self.file_splitter.i_have_some_send();
-        outcome.completed_files.extend(self.completed_files.drain(..));
         Ok(outcome)
+    }
+
+    /// Return and remove all fully reassembled user files.
+    ///
+    /// This is the single pull API for received files, analogous to
+    /// [`Self::next_wake_in`] for scheduling. Files are returned in stream order.
+    /// Handshake files are consumed internally and never appear here. A deferred
+    /// replay or a key installation can complete files outside `recv_data`, so the
+    /// queue is drained only by this method.
+    pub fn get_files(&mut self) -> Vec<Vec<u8>> {
+        self.completed_files.drain(..).collect()
     }
 }
 
@@ -476,7 +493,7 @@ impl_ws_connection! {
     ///
     /// Errors are best-effort drops: a deferred packet has never committed any state.
     /// Every file that completes during this internal retry stays in `completed_files`
-    /// in stream order for the next public `recv_data` outcome.
+    /// in stream order for the next `get_files` call.
     pub(crate) fn replay_intermediate_packets(&mut self) {
         let Some(queue) = self.intermediate_questionable_packages_queue.take() else {
             return;
@@ -496,9 +513,16 @@ impl_ws_connection! {
                 current_time: deferred.current_time,
             };
 
-            if let Ok(outcome) = self.recv_data(parsed) {
-                self.completed_files.extend(outcome.completed_files);
-            }
+            /*
+            If there were any errors as a result of processing this queue, there are two options:
+            1. The error is critical, then it will also appear with other calls to self.recv_data,
+            and the user will close the connection.
+            2. The error is not critical and is related to an invalid packet, meaning the packet was broken,
+            the error in its processing has zero value, and the processing cycle must continue.
+            */
+            // Replay is best-effort; completed files are queued directly by
+            // `handle_completed_file` and wait for the next `get_files` call.
+            let _ = self.recv_data(parsed);
         }
     }
 }

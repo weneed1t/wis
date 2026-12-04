@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use crate::t5connecta::{PayloadErr, RecvOutcome, SendKind, SendOutcome};
+use crate::t5coon_d3_rand::FakeMode;
 use crate::tests::harness_test::{TestConn, test_connection_with_fresh_handshake};
 use crate::w1types::{MyRole, WTypeErr};
 
@@ -22,12 +23,26 @@ fn fill_gate(gate: &mut [u8]) -> Result<(), WTypeErr> {
     Ok(())
 }
 
+#[test]
+fn fake_mode_public_contract_covers_all_variants() {
+    let modes = [FakeMode::Random, FakeMode::Real, FakeMode::Fake];
+    assert_eq!(modes.len(), 3);
+    assert_eq!(FakeMode::from_is_fake(false), FakeMode::Real);
+    assert_eq!(FakeMode::from_is_fake(true), FakeMode::Fake);
+    assert_eq!(FakeMode::Real.forced_is_fake(), Some(false));
+    assert_eq!(FakeMode::Fake.forced_is_fake(), Some(true));
+    assert_eq!(FakeMode::Random.forced_is_fake(), None);
+    assert!(!FakeMode::Real.allows_empty_fback());
+    assert!(FakeMode::Fake.allows_empty_fback());
+    assert!(!FakeMode::Random.allows_empty_fback());
+}
+
 #[allow(dead_code)]
 fn assert_send_signatures(connection: &mut TestConn) -> Result<(), WTypeErr> {
     let _data: Option<SendOutcome> =
-        connection.send_data(None, |_out: &[u8]| Ok::<(), String>(()), 0.0)?;
+        connection.send_data(FakeMode::Random, |_out: &[u8]| Ok::<(), String>(()), 0.0)?;
     let _fback: Option<SendOutcome> =
-        connection.send_fback(None, |_out: &[u8]| Ok::<(), String>(()), 0.0)?;
+        connection.send_fback(FakeMode::Random, |_out: &[u8]| Ok::<(), String>(()), 0.0)?;
     let _resending: Option<SendOutcome> =
         connection.send_resending(|_out: &[u8]| Ok::<(), String>(()), 0.0)?;
     Ok(())
@@ -114,23 +129,21 @@ fn send_outcome_exposes_public_fields() {
 }
 
 #[test]
-fn recv_outcome_defaults_to_no_file_and_accepts_completed_files() {
+fn recv_outcome_defaults_to_no_work_and_reports_flags() {
     let mut outcome = RecvOutcome {
         handshake_progressed: true,
         ..RecvOutcome::default()
     };
-    assert!(outcome.completed_files.is_empty());
     assert!(outcome.handshake_progressed);
     assert!(!outcome.fback_processed);
+    assert!(!outcome.missing_packet_detected);
+    assert!(!outcome.file_splitter_has_send_data);
     // assert_eq!(outcome.secwake, None);
 
-    let file = vec![1u8, 2, 3];
-    outcome.completed_files.push(file.clone());
     outcome.fback_processed = true;
     outcome.missing_packet_detected = true;
     outcome.file_splitter_has_send_data = true;
 
-    assert_eq!(outcome.completed_files.as_slice(), &[file]);
     assert!(outcome.fback_processed);
     assert!(outcome.missing_packet_detected);
     assert!(outcome.file_splitter_has_send_data);

@@ -17,6 +17,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fake_mode_from_is_fake_maps_both_values() {
+        assert_eq!(FakeMode::from_is_fake(false), FakeMode::Real);
+        assert_eq!(FakeMode::from_is_fake(true), FakeMode::Fake);
+    }
+
+    #[test]
+    fn fake_mode_forced_projection_covers_all_variants() {
+        assert_eq!(FakeMode::Real.forced_is_fake(), Some(false));
+        assert_eq!(FakeMode::Fake.forced_is_fake(), Some(true));
+        assert_eq!(FakeMode::Random.forced_is_fake(), None);
+    }
+
+    #[test]
+    fn fake_mode_allows_empty_fback_only_for_fake() {
+        assert!(!FakeMode::Real.allows_empty_fback());
+        assert!(FakeMode::Fake.allows_empty_fback());
+        assert!(!FakeMode::Random.allows_empty_fback());
+    }
+
+    #[test]
+    fn fake_mode_forced_variants_ignore_configured_probability() {
+        let mut temp = fast_wconn_maker().connect_param().as_ref().clone();
+        temp.need_use_random.percent_fake_any_packets = Some((0.5f64 * u32::MAX as f64) as u32);
+        let cp = temp;
+
+        assert!(!FakeMode::Real.resolve(&cp, Some(0)).unwrap());
+        assert!(FakeMode::Fake.resolve(&cp, Some(u32::MAX)).unwrap());
+    }
+
+    #[test]
     fn decide_fake_forced_true_returns_false() {
         // force_no_edit_pack_type = Some(true)  → no fake
 
@@ -25,7 +55,7 @@ mod tests {
         temp.need_use_random.percent_fake_any_packets = Some((0.9f64 * u32::MAX as f64) as u32);
 
         let cp = temp;
-        assert!(!decide_fake_status(&cp, Some(true), Some(0)).unwrap());
+        assert!(!FakeMode::Real.resolve(&cp, Some(0)).unwrap());
     }
 
     #[test]
@@ -38,7 +68,7 @@ mod tests {
 
         let cp = temp;
 
-        assert!(decide_fake_status(&cp, Some(false), Some(0)).unwrap());
+        assert!(FakeMode::Fake.resolve(&cp, Some(0)).unwrap());
     }
 
     #[test]
@@ -49,7 +79,7 @@ mod tests {
 
         let cp = temp;
 
-        assert!(!decide_fake_status(&cp, None, Some(123)).unwrap());
+        assert!(!FakeMode::Random.resolve(&cp, Some(123)).unwrap());
     }
 
     #[test]
@@ -59,7 +89,7 @@ mod tests {
         temp.need_use_random.percent_fake_any_packets = Some((0.5f64 * u32::MAX as f64) as u32);
 
         let cp = temp;
-        assert!(decide_fake_status(&cp, None, None).is_err());
+        assert!(FakeMode::Random.resolve(&cp, None).is_err());
     }
 
     #[test]
@@ -77,7 +107,7 @@ mod tests {
         // when `force=None` and `coeff=Some(...)`, it must delegate `check_probability` as is.
         for rand in [0u32, 1, u32::MAX / 2, u32::MAX - 1, u32::MAX] {
             let expected = check_probability(coeff, rand);
-            let actual = decide_fake_status(&cp, None, Some(rand)).unwrap();
+            let actual = FakeMode::Random.resolve(&cp, Some(rand)).unwrap();
             assert_eq!(
                 actual, expected,
                 "decide_fake_status diverged from check_probability at rand={rand}, coeff={coeff}"
@@ -86,8 +116,8 @@ mod tests {
 
         // Note: At a 50% threshold, the extreme values ​​of `rand` should yield
         // different results — otherwise, the coefficient is effectively "not working."
-        let low = decide_fake_status(&cp, None, Some(0)).unwrap();
-        let high = decide_fake_status(&cp, None, Some(u32::MAX)).unwrap();
+        let low = FakeMode::Random.resolve(&cp, Some(0)).unwrap();
+        let high = FakeMode::Random.resolve(&cp, Some(u32::MAX)).unwrap();
         assert_ne!(
             low, high,
             "50% threshold should distinguish rand=0 from rand=u32::MAX"
@@ -162,7 +192,8 @@ mod tests {
         assert!(!cp.need_init_random());
 
         assert_eq!(
-            get_pack_len_and_is_fake(&cp, None, None, false, &77, &13, None, None).unwrap(),
+            get_pack_len_and_is_fake(&cp, FakeMode::Random, None, false, &77, &13, None, None)
+                .unwrap(),
             (77, false, false)
         );
     }
@@ -174,7 +205,7 @@ mod tests {
         temp.need_use_random.length_trimming_range = None;
 
         assert_eq!(
-            get_pack_len_and_is_fake(&temp, Some(false), Some(100), true, &77, &13, None, None)
+            get_pack_len_and_is_fake(&temp, FakeMode::Fake, Some(100), true, &77, &13, None, None)
                 .unwrap(),
             (0, true, false)
         );
@@ -187,8 +218,17 @@ mod tests {
         temp.need_use_random.length_trimming_range = Some(500);
 
         assert_eq!(
-            get_pack_len_and_is_fake(&temp, Some(true), Some(120), true, &100, &13, None, None)
-                .unwrap(),
+            get_pack_len_and_is_fake(
+                &temp,
+                FakeMode::Real,
+                Some(120),
+                true,
+                &100,
+                &13,
+                None,
+                None
+            )
+            .unwrap(),
             (120, false, false)
         );
     }
@@ -201,7 +241,7 @@ mod tests {
         assert!(
             get_pack_len_and_is_fake(
                 &temp,
-                Some(true),
+                FakeMode::Real,
                 Some(free_zone + 1),
                 true,
                 &10,

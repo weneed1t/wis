@@ -26,7 +26,7 @@ use crate::w1types::{
 };
 
 use crate::t0pology::PackTopology;
-use crate::t5coon_d3_rand::get_pack_len_and_is_fake;
+use crate::t5coon_d3_rand::{FakeMode, get_pack_len_and_is_fake};
 use crate::t5pack_flds::init_all_pack_to_send;
 use crate::w1utils::pad_maker;
 //#[cfg(test)]
@@ -505,14 +505,14 @@ impl_ws_connection! {
 
     /// Build one outbound packet into `non_alloc_buf[..sent_len]`.
     ///
-    /// `force_no_edit_pack_type`: `None` keeps the random fake decision, `Some(true)`
-    /// forces a real packet, and `Some(false)` forces a fake packet. Fake packets get
-    /// zero useful payload and never call the payload callback.
+    /// `fake_mode`: `Random` keeps the random fake decision, `Real` forces a real
+    /// packet, and `Fake` forces a fake packet. Fake packets get zero useful payload
+    /// and never call the payload callback.
     /// `force_payload_len` bypasses random length trimming for resends and fback.
     pub(crate) fn send_any_pack<F>(
         &mut self,
         what_should_send: WhatSend,
-        force_no_edit_pack_type: Option<bool>,
+        fake_mode: FakeMode,
         force_payload_len: Option<usize>,
         real_payload_len: usize,
         pack_ctr: u64,
@@ -551,7 +551,7 @@ impl_ws_connection! {
 
         let (payload_len_final, is_fake, needs_trim) = get_pack_len_and_is_fake(
             &cp,
-            force_no_edit_pack_type,
+            fake_mode,
             force_payload_len,
             sp.can_trim,
             &sp.payload_len_real,

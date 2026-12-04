@@ -17,6 +17,7 @@ use crate::t1dumb_srct::{DumpEnc, DumpEndCrypt, DumpNonser};
 use crate::t1fields::{crypt, get_counter, get_headbyte};
 use crate::t5conn_new::UnconfirmedPacket;
 use crate::t5connecta::{SendKind, SendOutcome};
+use crate::t5coon_d3_rand::FakeMode;
 use crate::tests::harness_test::{
     TestConn, test_connection, test_connection_with_random, test_connection_with_sleep_time_fback,
     test_connection_with_timing, test_param,
@@ -32,12 +33,6 @@ enum DueState {
     NoneDue,
     OneDue,
     ManyDue,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum FakeMode {
-    Real,
-    Fake,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -824,7 +819,7 @@ fn fback_is_never_present_in_the_resend_queue() {
         .unwrap()
         .push(0, NOW - 1.0)
         .unwrap();
-    conn.send_fback(Some(true), |_gate| Ok(()), NOW)
+    conn.send_fback(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
         .unwrap();
 

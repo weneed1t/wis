@@ -12,6 +12,7 @@
 use std::rc::Rc;
 
 use crate::t5conn_new::UnconfirmedPacket;
+use crate::t5coon_d3_rand::FakeMode;
 use crate::tests::harness_test::{
     TestConn, test_connection_with_fresh_handshake, test_connection_with_fresh_handshake_and_sleep,
     test_connection_with_fresh_handshake_and_timing,
@@ -58,7 +59,7 @@ fn send_data_next_resend_at_includes_sleep_time_fback() {
     let latency = conn.network_latency();
 
     let outcome = conn
-        .send_data(Some(false), |_gate| Ok(()), NOW)
+        .send_data(FakeMode::Fake, |_gate| Ok(()), NOW)
         .unwrap()
         .unwrap();
 
@@ -86,7 +87,7 @@ fn send_data_next_resend_at_includes_rto_noise_filtering() {
     let latency = conn.network_latency();
 
     let outcome = conn
-        .send_data(Some(false), |_gate| Ok(()), NOW)
+        .send_data(FakeMode::Fake, |_gate| Ok(()), NOW)
         .unwrap()
         .unwrap();
 
@@ -113,7 +114,7 @@ fn send_data_secwake_uses_the_promoted_oldest_deadline() {
     write_body(&mut conn, &[0x5A; 4096]);
     let latency = conn.network_latency();
     let first = conn
-        .send_data(Some(false), |_gate| Ok(()), NOW)
+        .send_data(FakeMode::Fake, |_gate| Ok(()), NOW)
         .unwrap()
         .unwrap();
     let oldest_p_order = NOW + latency;
@@ -124,7 +125,7 @@ fn send_data_secwake_uses_the_promoted_oldest_deadline() {
     // maximum. Both the returned hint and secwake must use the applied deadline.
     conn.network_latency = 10.0;
     let second = conn
-        .send_data(Some(false), |_gate| Ok(()), NOW + 1.0)
+        .send_data(FakeMode::Fake, |_gate| Ok(()), NOW + 1.0)
         .unwrap()
         .unwrap();
     assert_eq!(second.next_resend_at, Some(f64::from(oldest_p_order)));
@@ -387,7 +388,7 @@ fn failed_send_data_does_not_feed_the_ema() {
     assert_eq!(conn.wait_queue.elems_in_me(), capacity);
 
     write_body(&mut conn, &[9u8; 64]);
-    let result = conn.send_data(Some(true), |_gate| Ok(()), NOW);
+    let result = conn.send_data(FakeMode::Real, |_gate| Ok(()), NOW);
     assert!(result.is_err(), "full wait_queue must reject send_data");
     assert_eq!(conn.f_resend_share_share(), before);
 }
@@ -402,7 +403,7 @@ fn successful_send_data_feeds_zero_for_real_and_fake_packets() {
 
         write_body(&mut conn, &[7u8; 64]);
         let outcome = conn
-            .send_data(Some(!is_fake), |_gate| Ok(()), NOW)
+            .send_data(FakeMode::from_is_fake(is_fake), |_gate| Ok(()), NOW)
             .unwrap()
             .unwrap();
         assert_eq!(outcome.is_fake, is_fake);
@@ -426,7 +427,7 @@ fn send_fback_does_not_feed_the_ema() {
         .unwrap();
     let before = conn.f_resend_share_share();
 
-    conn.send_fback(Some(true), |_gate| Ok(()), NOW)
+    conn.send_fback(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
         .unwrap();
 

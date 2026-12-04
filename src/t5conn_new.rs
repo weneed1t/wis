@@ -213,11 +213,12 @@ pub struct WsConnection<
     /// callback. The callback must copy or consume those bytes before returning; the
     /// next build overwrites the buffer.
     pub(crate) non_alloc_buf: Box<[u8]>,
-    /// Fully reassembled user files waiting for the next `recv_data` outcome.
+    /// Fully reassembled user files waiting for the next `get_files` call.
     ///
-    /// Normally a file is returned by the same `recv_data` call that completed it.
-    /// A queued deferred packet can complete a file during key installation, where
-    /// there is no outcome to return yet; such files wait here.
+    /// `recv_data` never returns files itself. A queued deferred packet can complete
+    /// a file during key installation, and one data packet can complete several
+    /// small files; all of them wait here in stream order until the caller drains
+    /// the queue with `get_files`.
     pub(crate) completed_files: VecDeque<Vec<u8>>,
     pub(crate) ctrs: Countrs,
     /// Whether at least one incoming data packet has been accepted.

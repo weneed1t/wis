@@ -15,6 +15,7 @@ use crate::t1fields::crypt;
 use crate::t1queues::WSFbackQueue;
 use crate::t5conn_new::{FBACK_START_CTR, add_two};
 use crate::t5connecta::{PayloadErr, PayloadSource, SendKind, SendOutcome, get_any_payload};
+use crate::t5coon_d3_rand::FakeMode;
 use crate::tests::harness_test::{TestConn, test_connection_with_trim, test_param};
 use crate::w1types::{Cryptlag, EncWis, MyRole, PackType, PackTypeGroup, WTypeErr};
 use crate::w1utils::bytes_to_u64;
@@ -27,13 +28,6 @@ enum QueueState {
     One,
     Many,
     Capacity,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum FakeMode {
-    Real,
-    Fake,
-    Random,
 }
 
 fn new_conn(trim: Option<usize>) -> TestConn {
@@ -139,7 +133,7 @@ fn real_fback_serializes_exact_bytes_and_clears_queue() {
         let data_before = conn.my_ctr_data();
 
         let outcome = conn
-            .send_fback(Some(true), |_gate| Ok(()), NOW)
+            .send_fback(FakeMode::Real, |_gate| Ok(()), NOW)
             .unwrap()
             .unwrap();
 
@@ -179,7 +173,7 @@ fn fake_fback_preserves_queue_and_has_no_payload() {
     let first_before = conn.fback_queue.try_borrow().unwrap().first_p_in_queue();
 
     let outcome = conn
-        .send_fback(Some(false), |_gate| Ok(()), NOW)
+        .send_fback(FakeMode::Fake, |_gate| Ok(()), NOW)
         .unwrap()
         .unwrap();
 
@@ -203,14 +197,14 @@ fn empty_queue_returns_none_and_allows_explicit_fake() {
     let mut conn = new_conn(None);
 
     assert!(
-        conn.send_fback(Some(true), |_gate| Ok(()), NOW)
+        conn.send_fback(FakeMode::Real, |_gate| Ok(()), NOW)
             .unwrap()
             .is_none()
     );
     assert_eq!(conn.my_ctr_fback(), FBACK_START_CTR);
 
     let outcome = conn
-        .send_fback(Some(false), |_gate| Ok(()), NOW)
+        .send_fback(FakeMode::Fake, |_gate| Ok(()), NOW)
         .unwrap()
         .unwrap();
     assert!(outcome.is_fake);
@@ -277,7 +271,7 @@ fn trim_configuration_never_changes_real_fback_length() {
         let overhead = fback_overhead(&conn);
 
         let outcome = conn
-            .send_fback(Some(true), |_gate| Ok(()), NOW)
+            .send_fback(FakeMode::Real, |_gate| Ok(()), NOW)
             .unwrap()
             .unwrap();
 
@@ -303,7 +297,7 @@ fn failed_build_restores_fback_queue_and_counter() {
     conn.fuck_mut_struct.get_mut().crc_gener = None;
 
     let error = conn
-        .send_fback(Some(true), |_gate| Ok(()), NOW)
+        .send_fback(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap_err();
 
     assert_eq!(
@@ -334,7 +328,7 @@ fn fback_uses_active_key_after_install() {
     let expected_len = expected.len();
 
     let outcome = conn
-        .send_fback(Some(true), |_gate| Ok(()), NOW)
+        .send_fback(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
         .unwrap();
 
@@ -354,7 +348,7 @@ fn fback_counter_progression_is_odd_and_increases_by_two() {
             .push(index * 2, NOW - 5.0)
             .unwrap();
         let outcome = conn
-            .send_fback(Some(true), |_gate| Ok(()), NOW)
+            .send_fback(FakeMode::Real, |_gate| Ok(()), NOW)
             .unwrap()
             .unwrap();
         assert!(!outcome.is_fake);
@@ -390,7 +384,7 @@ fn fback_serializes_hold_time_from_first_arrival() {
         .payload_len_in_bytes()
         .unwrap();
     let outcome = conn
-        .send_fback(Some(true), |_gate| Ok(()), NOW)
+        .send_fback(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
         .unwrap();
     let payload = decrypt_fback_payload(&conn, &outcome, FBACK_START_CTR, serialized_len);
@@ -449,12 +443,7 @@ fn check_matrix_case(
         fback_ctr,
         fback_overhead(&conn),
     );
-    let force = match fake_mode {
-        FakeMode::Real => Some(true),
-        FakeMode::Fake => Some(false),
-        FakeMode::Random => None,
-    };
-    let actual = conn.send_fback(force, |_gate| Ok(()), NOW);
+    let actual = conn.send_fback(fake_mode, |_gate| Ok(()), NOW);
 
     let context = format!(
         "queue_state={queue_state:?} fake_mode={fake_mode:?} trim={trim:?} mtu={mtu} \
@@ -517,7 +506,7 @@ fn fback_transport_receives_exact_packet() {
     let mut sent = Vec::new();
     let outcome = conn
         .send_fback(
-            Some(true),
+            FakeMode::Real,
             |bytes| {
                 sent.push(bytes.to_vec());
                 Ok(())
@@ -540,7 +529,7 @@ fn fback_empty_queue_does_not_call_transport() {
 
     let result = conn
         .send_fback(
-            Some(true),
+            FakeMode::Real,
             |_bytes| {
                 calls += 1;
                 Ok(())
@@ -562,7 +551,7 @@ fn fback_transport_error_restores_queue_and_counter() {
     let ctr_before = conn.my_ctr_fback();
 
     let error = conn
-        .send_fback(Some(true), |_bytes| Err("link down".to_string()), NOW)
+        .send_fback(FakeMode::Real, |_bytes| Err("link down".to_string()), NOW)
         .unwrap_err();
 
     assert_eq!(
@@ -580,7 +569,7 @@ fn fback_transport_error_restores_queue_and_counter() {
     assert_eq!(conn.my_ctr_fback(), ctr_before);
 
     let outcome = conn
-        .send_fback(Some(true), |_bytes| Ok(()), NOW)
+        .send_fback(FakeMode::Real, |_bytes| Ok(()), NOW)
         .unwrap()
         .unwrap();
     assert!(!outcome.is_fake);
@@ -596,7 +585,7 @@ fn fake_fback_transport_error_keeps_queue_and_counter() {
     let ctr_before = conn.my_ctr_fback();
 
     let error = conn
-        .send_fback(Some(false), |_bytes| Err("link down".to_string()), NOW)
+        .send_fback(FakeMode::Fake, |_bytes| Err("link down".to_string()), NOW)
         .unwrap_err();
 
     assert_eq!(
@@ -617,7 +606,7 @@ fn empty_fake_fback_reaches_transport() {
 
     let outcome = conn
         .send_fback(
-            Some(false),
+            FakeMode::Fake,
             |bytes| {
                 sent_len = bytes.len();
                 Ok(())

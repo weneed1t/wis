@@ -16,6 +16,7 @@ use crate::t1dumb_srct::{DumpEnc, DumpEndCrypt};
 use crate::t3files_m::WSFileSplitter;
 use crate::t5conn_new::{UnconfirmedPacket, add_two};
 use crate::t5connecta::SendKind;
+use crate::t5coon_d3_rand::FakeMode;
 use crate::tests::harness_test::{
     TestConn, dummy_deferred_packet, test_connection, test_connection_with_fresh_handshake,
 };
@@ -38,13 +39,6 @@ enum WaitFree {
     Capacity,
     One,
     Zero,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum FakeMode {
-    Real,
-    Fake,
-    Random,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -232,7 +226,7 @@ fn send_data_transport_receives_exact_packet() {
     let mut sent = Vec::new();
     let outcome = conn
         .send_data(
-            Some(true),
+            FakeMode::Real,
             |bytes| {
                 sent.push(bytes.to_vec());
                 Ok(())
@@ -254,7 +248,7 @@ fn send_data_empty_file_does_not_call_transport() {
 
     let result = conn
         .send_data(
-            Some(true),
+            FakeMode::Real,
             |_bytes| {
                 calls += 1;
                 Ok(())
@@ -282,7 +276,7 @@ fn send_data_transport_error_restores_file_and_state() {
     let handshake_before = conn.handshake_is_end();
 
     let error = conn
-        .send_data(Some(true), |_bytes| Err("link down".to_string()), NOW)
+        .send_data(FakeMode::Real, |_bytes| Err("link down".to_string()), NOW)
         .unwrap_err();
 
     assert_eq!(
@@ -304,7 +298,7 @@ fn send_data_transport_error_restores_file_and_state() {
     let mut sent = Vec::new();
     let outcome = conn
         .send_data(
-            Some(true),
+            FakeMode::Real,
             |bytes| {
                 sent.push(bytes.to_vec());
                 Ok(())
@@ -329,7 +323,7 @@ fn send_data_transport_error_keeps_existing_wait_queue_entries() {
     let ctr_before = conn.my_ctr_data();
 
     let error = conn
-        .send_data(Some(true), |_bytes| Err("link down".to_string()), NOW)
+        .send_data(FakeMode::Real, |_bytes| Err("link down".to_string()), NOW)
         .unwrap_err();
 
     assert_eq!(
@@ -355,7 +349,7 @@ fn send_data_fake_packet_reaches_transport_without_consuming_file() {
 
     let outcome = conn
         .send_data(
-            Some(false),
+            FakeMode::Fake,
             |bytes| {
                 sent_len = bytes.len();
                 Ok(())
@@ -383,7 +377,7 @@ fn real_packet_consumes_file_and_stores_exact_payload() {
     write_file(&mut conn, &body);
 
     let outcome = conn
-        .send_data(Some(true), |_gate| Ok(()), NOW)
+        .send_data(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
         .unwrap();
     let entries = scan_wait(&mut conn);
@@ -441,7 +435,7 @@ fn real_send_commits_weak_cursor_and_matches_reference_send_side() {
         .unwrap();
 
     let outcome = conn
-        .send_data(Some(true), |_gate| Ok(()), NOW)
+        .send_data(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
         .unwrap();
 
@@ -468,7 +462,7 @@ fn fake_packet_does_not_consume_file_but_is_queued() {
     let remaining_before = conn.file_splitter.remaining_len_of_send_file().unwrap();
 
     let outcome = conn
-        .send_data(Some(false), |_gate| Ok(()), NOW)
+        .send_data(FakeMode::Fake, |_gate| Ok(()), NOW)
         .unwrap()
         .unwrap();
     let entries = scan_wait(&mut conn);
@@ -490,7 +484,7 @@ fn wait_queue_removal_by_counter_finds_the_packet() {
     let mut conn = new_conn();
     install_test_key(&mut conn);
     write_body(&mut conn, 4);
-    conn.send_data(Some(true), |_gate| Ok(()), NOW)
+    conn.send_data(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
         .unwrap();
 
@@ -508,10 +502,10 @@ fn wait_queue_id_is_packet_counter_and_grows_by_two() {
     let free = free_payload_zone(&conn);
     write_body(&mut conn, free * 2 + 10);
 
-    conn.send_data(Some(true), |_gate| Ok(()), NOW)
+    conn.send_data(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
         .unwrap();
-    conn.send_data(Some(true), |_gate| Ok(()), NOW)
+    conn.send_data(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
         .unwrap();
 
@@ -528,7 +522,7 @@ fn empty_file_returns_none_without_touching_state() {
     let mut conn = new_conn();
     let before = conn.my_ctr_data();
 
-    let result = conn.send_data(Some(false), |_gate| Ok(()), NOW).unwrap();
+    let result = conn.send_data(FakeMode::Fake, |_gate| Ok(()), NOW).unwrap();
 
     assert!(result.is_none());
     assert_eq!(conn.my_ctr_data(), before);
@@ -550,7 +544,9 @@ fn full_wait_queue_rejects_without_consuming_file() {
     let remaining_before = conn.file_splitter.remaining_len_of_send_file().unwrap();
     let ctr_before = conn.my_ctr_data();
 
-    let error = conn.send_data(Some(true), |_gate| Ok(()), NOW).unwrap_err();
+    let error = conn
+        .send_data(FakeMode::Real, |_gate| Ok(()), NOW)
+        .unwrap_err();
 
     assert_eq!(
         error,
@@ -579,7 +575,7 @@ fn handshake_end_installs_key_boundaries_and_clears_queue() {
         .unwrap();
     write_body(&mut conn, 1);
 
-    conn.send_data(Some(true), |_gate| Ok(()), NOW)
+    conn.send_data(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
         .unwrap();
 
@@ -648,7 +644,9 @@ fn counter_overflow_does_not_insert_packet() {
 
     let mut tmp = conn.ctrs.my_data;
     let expected = WTypeErr::WorkTimeErr(add_two(&mut tmp).unwrap_err());
-    let error = conn.send_data(Some(true), |_gate| Ok(()), NOW).unwrap_err();
+    let error = conn
+        .send_data(FakeMode::Real, |_gate| Ok(()), NOW)
+        .unwrap_err();
 
     assert_eq!(error, expected);
     assert_eq!(conn.my_ctr_data(), u64::MAX - 1);
@@ -671,13 +669,15 @@ fn counter_boundary_loop_keeps_even_parity() {
         if ctr == u64::MAX - 1 {
             let mut tmp = ctr;
             let expected = WTypeErr::WorkTimeErr(add_two(&mut tmp).unwrap_err());
-            let error = conn.send_data(Some(true), |_gate| Ok(()), NOW).unwrap_err();
+            let error = conn
+                .send_data(FakeMode::Real, |_gate| Ok(()), NOW)
+                .unwrap_err();
             assert_eq!(error, expected, "ctr={ctr}");
             assert!(conn.wait_queue.is_empty(), "ctr={ctr}");
             continue;
         }
 
-        conn.send_data(Some(true), |_gate| Ok(()), NOW)
+        conn.send_data(FakeMode::Real, |_gate| Ok(()), NOW)
             .unwrap()
             .unwrap();
         assert_eq!(conn.my_ctr_data(), ctr + 2, "ctr={ctr}");
@@ -807,11 +807,7 @@ fn check_matrix_case(
         state.free,
         NOW + conn.network_latency(),
     );
-    let actual = conn.send_data(
-        Some(!matches!(fake_mode, FakeMode::Fake)),
-        |_gate| Ok(()),
-        NOW,
-    );
+    let actual = conn.send_data(fake_mode, |_gate| Ok(()), NOW);
 
     let context = format!(
         "file_state={file_state:?} wait_free={wait_free:?} fake_mode={fake_mode:?} \
