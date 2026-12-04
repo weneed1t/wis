@@ -16,7 +16,7 @@ use std::rc::Rc;
 use crate::t1dumb_srct::{DumpEnc, DumpEndCrypt, DumpNonser};
 use crate::t1fields::{crypt, get_counter, get_headbyte};
 use crate::t5conn_new::UnconfirmedPacket;
-use crate::t5connecta::{SendKind, SendOutcome};
+use crate::t5connecta::{SendKind, SendOutcome, SendResult};
 use crate::t5coon_d3_rand::FakeMode;
 use crate::tests::harness_test::{
     TestConn, test_connection, test_connection_with_random, test_connection_with_sleep_time_fback,
@@ -126,13 +126,8 @@ fn queue_entry(conn: &mut TestConn, ctr: u64) -> Option<(f32, UnconfirmedPacket)
         .map(|(_, p_order, packet)| (p_order, packet))
 }
 
-fn expected_outcome(
-    sent_len: usize,
-    is_fake: bool,
-    p_order: f32,
-    _secwake: f32,
-) -> Option<SendOutcome> {
-    Some(SendOutcome {
+fn expected_outcome(sent_len: usize, is_fake: bool, p_order: f32, _secwake: f32) -> SendResult {
+    SendResult::from_outcome(SendOutcome {
         sent_len,
         is_fake,
         sent_kind: SendKind::Resending,
@@ -246,6 +241,7 @@ fn one_due_real_packet_is_resent_with_same_counter() {
             NOW,
         )
         .unwrap()
+        .into_outcome()
         .unwrap();
 
     assert!(!outcome.is_fake);
@@ -292,7 +288,7 @@ fn resend_due_uses_p_order_plus_sleep_time_fback() {
             )
             .unwrap();
         assert!(
-            outcome.is_none(),
+            outcome.is_nothing(),
             "raw RTO is expired at {now}, but p_order + sleep_time_fback is not"
         );
     }
@@ -306,6 +302,7 @@ fn resend_due_uses_p_order_plus_sleep_time_fback() {
             70.0,
         )
         .unwrap()
+        .into_outcome()
         .unwrap();
     assert_eq!(callbacks, 1);
     assert_eq!(
@@ -340,7 +337,7 @@ fn resend_due_uses_p_order_plus_sleep_and_noise_filtering() {
             )
             .unwrap();
         assert!(
-            outcome.is_none(),
+            outcome.is_nothing(),
             "raw RTO plus guards is not expired at {now}"
         );
     }
@@ -354,6 +351,7 @@ fn resend_due_uses_p_order_plus_sleep_and_noise_filtering() {
             75.0,
         )
         .unwrap()
+        .into_outcome()
         .unwrap();
     assert_eq!(callbacks, 1);
     assert_eq!(
@@ -384,6 +382,7 @@ fn resend_secwake_uses_the_earliest_remaining_packet() {
             NOW,
         )
         .unwrap()
+        .into_outcome()
         .unwrap();
 
     assert_eq!(callbacks, 1);
@@ -411,6 +410,7 @@ fn fake_packet_stays_fake_and_invokes_transport_callback() {
             NOW,
         )
         .unwrap()
+        .into_outcome()
         .unwrap();
 
     assert_eq!(sent.len(), 1, "fake data must still reach the transport");
@@ -444,6 +444,7 @@ fn multiple_due_packets_keep_order_and_return_last_hint() {
             NOW,
         )
         .unwrap()
+        .into_outcome()
         .unwrap();
 
     assert_eq!(sent.len(), 3, "every due packet must reach the transport");
@@ -487,6 +488,7 @@ fn send_resending_backs_off_once_for_the_whole_scan() {
         NOW,
     )
     .unwrap()
+    .into_outcome()
     .unwrap();
 
     assert_eq!(callbacks, 3);
@@ -552,6 +554,7 @@ fn callback_failure_keeps_the_current_packet_and_retry_finishes() {
             NOW,
         )
         .unwrap()
+        .into_outcome()
         .unwrap();
 
     assert_eq!(retry.len(), 2, "only the remaining due packets are retried");
@@ -609,7 +612,7 @@ fn empty_and_not_due_queues_return_none_without_changes() {
             NOW,
         )
         .unwrap()
-        .is_none()
+        .is_nothing()
     );
     assert_eq!(conn.next_wake_in(NOW), None);
 
@@ -624,7 +627,7 @@ fn empty_and_not_due_queues_return_none_without_changes() {
             NOW,
         )
         .unwrap()
-        .is_none()
+        .is_nothing()
     );
     assert_eq!(callbacks, 0);
     assert_eq!(scan_wait(&mut conn), before);
@@ -651,6 +654,7 @@ fn attempt_limit_is_reached_before_the_next_build() {
         NOW,
     )
     .unwrap()
+    .into_outcome()
     .unwrap();
     assert_eq!(callbacks, 1);
     assert_eq!(queue_entry(&mut conn, 0).unwrap().1.attempts, limit);
@@ -752,6 +756,7 @@ fn random_fake_and_trim_settings_do_not_change_resend_identity() {
                 NOW,
             )
             .unwrap()
+            .into_outcome()
             .unwrap();
 
         assert_eq!(sent.len(), 1, "is_fake={is_fake}");
@@ -789,6 +794,7 @@ fn resend_key_selection_uses_the_queue_counter_boundary() {
                 NOW,
             )
             .unwrap()
+            .into_outcome()
             .unwrap();
 
         assert_eq!(sent.len(), 1, "ctr={ctr} use_old={use_old}");
@@ -821,6 +827,7 @@ fn fback_is_never_present_in_the_resend_queue() {
         .unwrap();
     conn.send_fback(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
+        .into_outcome()
         .unwrap();
 
     assert!(conn.wait_queue.is_empty());
@@ -835,7 +842,7 @@ fn fback_is_never_present_in_the_resend_queue() {
             NOW,
         )
         .unwrap()
-        .is_none()
+        .is_nothing()
     );
     assert_eq!(callbacks, 0);
     assert_eq!(conn.network_latency(), latency_before);
@@ -1075,9 +1082,9 @@ struct MatrixParams {
     failure_at: Option<usize>,
 }
 
-fn expected_matrix(params: MatrixParams) -> Result<Option<SendOutcome>, WTypeErr> {
+fn expected_matrix(params: MatrixParams) -> Result<SendResult, WTypeErr> {
     if due_count(params.due_state) == 0 {
-        return Ok(None);
+        return Ok(SendResult::Nothing);
     }
     if params.attempts >= params.limit {
         return Err(limit_error(0, params.attempts, params.limit));

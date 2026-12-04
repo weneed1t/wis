@@ -30,7 +30,7 @@
 use crate::t5coon_d3_rand::FakeMode;
 #[allow(unused_imports)]
 pub(crate) use crate::t5packets::build_head_byte;
-pub use crate::t5packets::{PayloadErr, SendKind, SendOutcome};
+pub use crate::t5packets::{PayloadErr, SendKind, SendOutcome, SendResult};
 pub(crate) use crate::t5packets::{PayloadSource, WhatSend, get_any_payload};
 
 use crate::t3files_m::WSFileSplitter;
@@ -93,7 +93,7 @@ macro_rules! impl_ws_connection {
 impl_ws_connection! {
     /// Build and physically send one data packet when the file splitter has payload.
     ///
-    /// Returns `Ok(None)` when there is nothing to send. `send_api` is the physical
+    /// Returns [`SendResult::Nothing`] when there is nothing to send. `send_api` is the physical
     /// transport sink: it is called exactly once with `non_alloc_buf[..sent_len]` and
     /// must copy or consume those bytes synchronously. It must not borrow the
     /// connection or call back into it.
@@ -112,7 +112,7 @@ impl_ws_connection! {
         fake_mode: FakeMode,
         mut send_api: F,
         curent_time: f32,
-    ) -> Result<Option<SendOutcome>, WTypeErr>
+    ) -> Result<SendResult, WTypeErr>
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
@@ -121,10 +121,10 @@ impl_ws_connection! {
             .remaining_len_of_send_file()
             .map_err(WTypeErr::WorkTimeErr)?
         else {
-            return Ok(None);
+            return Ok(SendResult::Nothing);
         };
         if remaining == 0 {
-            return Ok(None);
+            return Ok(SendResult::Nothing);
         }
 
         self.ensure_wait_queue_has_space()?;
@@ -184,7 +184,7 @@ impl_ws_connection! {
             self.effective_resend_deadline(applied_p_order),
         ));
         //outcome.secwake = self.next_resend_in(curent_time);
-        Ok(Some(outcome))
+        Ok(SendResult::from_outcome(outcome))
     }
 
     /// Borrow exactly the bytes of a built packet.
@@ -538,7 +538,7 @@ impl_ws_connection! {
 
     /// Build and physically send one feedback packet from the fback queue.
     ///
-    /// Returns `Ok(None)` when the queue is empty and no fake fback was requested.
+    /// Returns [`SendResult::Nothing`] when the queue is empty and no fake fback was requested.
     /// `send_api` is the physical transport sink: it is called exactly once with
     /// `non_alloc_buf[..sent_len]` and must copy or consume those bytes synchronously.
     /// It must not borrow the connection or call back into it.
@@ -553,7 +553,7 @@ impl_ws_connection! {
         fake_mode: FakeMode,
         mut send_api: F,
         curent_time: f32,
-    ) -> Result<Option<SendOutcome>, WTypeErr>
+    ) -> Result<SendResult, WTypeErr>
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
@@ -564,7 +564,7 @@ impl_ws_connection! {
                 WTypeErr::WorkTimeErr("fback_queue is already mutably borrowed".to_string())
             })?;
             if queue.is_empty() && !explicit_fake {
-                return Ok(None);
+                return Ok(SendResult::Nothing);
             }
             if queue.is_empty() {
                 0
@@ -590,7 +590,7 @@ impl_ws_connection! {
         )?;
 
         self.ctrs.my_fback = nctr;
-        Ok(Some(outcome))
+        Ok(SendResult::from_outcome(outcome))
     }
 
     /// Build and send one fback packet.
@@ -671,13 +671,14 @@ impl_ws_connection! {
     /// attempts are incremented, and it is reinserted under the same counter. If the
     /// packet was already acknowledged and queue removal returns `None`, it is not
     /// reinserted; sending that duplicate is a documented stale-snapshot limitation.
-    /// `next_resend_at` is the effective deadline of the last reinserted packet;
-    /// `secwake` is the earliest remaining deadline after the whole scan.
+    /// Returns [`SendResult::Nothing`] when no packet is due. `next_resend_at` is the
+    /// effective deadline of the last reinserted packet; `secwake` is the earliest
+    /// remaining deadline after the whole scan.
     pub fn send_resending<F>(
         &mut self,
         mut send_api: F,
         curent_time: f32,
-    ) -> Result<Option<SendOutcome>, WTypeErr>
+    ) -> Result<SendResult, WTypeErr>
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
@@ -685,7 +686,7 @@ impl_ws_connection! {
         let result = self.resend_due_packets(&mut due, &mut send_api, curent_time);
         due.clear();
         self.prealoc_buf_wait_queue = due;
-        result
+        result.map(SendResult::from_option)
     }
 
     /// Scan the wait queue, rebuild each expired packet, and deliver it to `send_api`.

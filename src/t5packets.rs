@@ -276,6 +276,69 @@ pub struct SendOutcome {
     // `None` means this send path did not schedule a wake.
     //pub secwake: Option<f64>,
 }
+
+/// Public result of a send/resend/fback call.
+///
+/// This distinguishes "nothing to send" from a fake packet and a real packet
+/// without relying on an ambiguous `Option`. The payload is report-only; flow
+/// control is the caller's job via `next_wake_in`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SendResult {
+    /// The path had no packet to send and did not call the transport.
+    Nothing,
+    /// A fake packet was sent; it carries no file bytes.
+    FakeSent(SendOutcome),
+    /// A real packet was sent.
+    RealSent(SendOutcome),
+}
+
+impl SendResult {
+    /// Classify a successfully sent packet by its fake flag.
+    pub fn from_outcome(outcome: SendOutcome) -> Self {
+        if outcome.is_fake {
+            Self::FakeSent(outcome)
+        } else {
+            Self::RealSent(outcome)
+        }
+    }
+
+    /// Convert the internal optional outcome used by resend scans.
+    pub fn from_option(outcome: Option<SendOutcome>) -> Self {
+        outcome.map_or(Self::Nothing, Self::from_outcome)
+    }
+
+    /// Borrow the report for a sent packet.
+    pub fn outcome(&self) -> Option<&SendOutcome> {
+        match self {
+            Self::Nothing => None,
+            Self::FakeSent(outcome) | Self::RealSent(outcome) => Some(outcome),
+        }
+    }
+
+    /// Take the report for a sent packet.
+    pub fn into_outcome(self) -> Option<SendOutcome> {
+        match self {
+            Self::Nothing => None,
+            Self::FakeSent(outcome) | Self::RealSent(outcome) => Some(outcome),
+        }
+    }
+
+    /// Whether no packet was sent.
+    pub fn is_nothing(&self) -> bool {
+        matches!(self, Self::Nothing)
+    }
+
+    /// Whether a fake or real packet was sent.
+    pub fn is_sent(&self) -> bool {
+        !self.is_nothing()
+    }
+
+    /// Whether the sent packet was fake. `Nothing` is not fake.
+    pub fn is_fake(&self) -> bool {
+        matches!(self, Self::FakeSent(_))
+    }
+}
+
 #[cfg(debug_assertions)]
 #[derive(Clone, Debug)]
 struct DebugPackSnapshot {

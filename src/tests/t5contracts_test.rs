@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use crate::t5connecta::{PayloadErr, RecvOutcome, SendKind, SendOutcome};
+use crate::t5connecta::{PayloadErr, RecvOutcome, SendKind, SendOutcome, SendResult};
 use crate::t5coon_d3_rand::FakeMode;
 use crate::tests::harness_test::{TestConn, test_connection_with_fresh_handshake};
 use crate::w1types::{MyRole, WTypeErr};
@@ -39,11 +39,11 @@ fn fake_mode_public_contract_covers_all_variants() {
 
 #[allow(dead_code)]
 fn assert_send_signatures(connection: &mut TestConn) -> Result<(), WTypeErr> {
-    let _data: Option<SendOutcome> =
+    let _data: SendResult =
         connection.send_data(FakeMode::Random, |_out: &[u8]| Ok::<(), String>(()), 0.0)?;
-    let _fback: Option<SendOutcome> =
+    let _fback: SendResult =
         connection.send_fback(FakeMode::Random, |_out: &[u8]| Ok::<(), String>(()), 0.0)?;
-    let _resending: Option<SendOutcome> =
+    let _resending: SendResult =
         connection.send_resending(|_out: &[u8]| Ok::<(), String>(()), 0.0)?;
     Ok(())
 }
@@ -109,6 +109,55 @@ fn sent_packet_rejects_out_of_range_length_without_panicking() {
             "sent_len {too_long} exceeds non_alloc_buf length {len}"
         ))
     );
+}
+
+#[test]
+fn send_result_classifies_nothing_fake_and_real() {
+    let base = SendOutcome {
+        sent_len: 7,
+        is_fake: false,
+        sent_kind: SendKind::Data,
+        next_resend_at: Some(1.5),
+    };
+
+    let nothing = SendResult::Nothing;
+    assert!(nothing.is_nothing());
+    assert!(!nothing.is_sent());
+    assert!(!nothing.is_fake());
+    assert!(nothing.outcome().is_none());
+    assert!(nothing.into_outcome().is_none());
+
+    let real = SendResult::from_outcome(base.clone());
+    assert!(matches!(real, SendResult::RealSent(_)));
+    assert!(real.is_sent());
+    assert!(!real.is_fake());
+    assert_eq!(real.outcome().map(|outcome| outcome.sent_len), Some(7));
+    assert_eq!(
+        real.into_outcome().map(|outcome| outcome.sent_kind),
+        Some(SendKind::Data)
+    );
+
+    let fake = SendResult::from_outcome(SendOutcome {
+        is_fake: true,
+        ..base
+    });
+    assert!(matches!(fake, SendResult::FakeSent(_)));
+    assert!(fake.is_sent());
+    assert!(fake.is_fake());
+
+    assert_eq!(SendResult::from_option(None), SendResult::Nothing);
+    assert!(matches!(
+        SendResult::from_option(Some(SendOutcome {
+            is_fake: true,
+            ..SendOutcome {
+                sent_len: 0,
+                is_fake: false,
+                sent_kind: SendKind::Fback,
+                next_resend_at: None,
+            }
+        })),
+        SendResult::FakeSent(_)
+    ));
 }
 
 #[test]

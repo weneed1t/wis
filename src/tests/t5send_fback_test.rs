@@ -14,7 +14,9 @@ use crate::t1dumb_srct::{DumpEnc, DumpEndCrypt, DumpNonser};
 use crate::t1fields::crypt;
 use crate::t1queues::WSFbackQueue;
 use crate::t5conn_new::{FBACK_START_CTR, add_two};
-use crate::t5connecta::{PayloadErr, PayloadSource, SendKind, SendOutcome, get_any_payload};
+use crate::t5connecta::{
+    PayloadErr, PayloadSource, SendKind, SendOutcome, SendResult, get_any_payload,
+};
 use crate::t5coon_d3_rand::FakeMode;
 use crate::tests::harness_test::{TestConn, test_connection_with_trim, test_param};
 use crate::w1types::{Cryptlag, EncWis, MyRole, PackType, PackTypeGroup, WTypeErr};
@@ -107,8 +109,8 @@ fn install_test_key(conn: &mut TestConn) {
     conn.encrypt.install_new(key, None, None).unwrap();
 }
 
-fn expected_outcome(sent_len: usize, is_fake: bool) -> Option<SendOutcome> {
-    Some(SendOutcome {
+fn expected_outcome(sent_len: usize, is_fake: bool) -> SendResult {
+    SendResult::from_outcome(SendOutcome {
         sent_len,
         is_fake,
         sent_kind: SendKind::Fback,
@@ -135,6 +137,7 @@ fn real_fback_serializes_exact_bytes_and_clears_queue() {
         let outcome = conn
             .send_fback(FakeMode::Real, |_gate| Ok(()), NOW)
             .unwrap()
+            .into_outcome()
             .unwrap();
 
         assert_eq!(outcome.sent_len, overhead + expected_len, "state={state:?}");
@@ -175,6 +178,7 @@ fn fake_fback_preserves_queue_and_has_no_payload() {
     let outcome = conn
         .send_fback(FakeMode::Fake, |_gate| Ok(()), NOW)
         .unwrap()
+        .into_outcome()
         .unwrap();
 
     assert!(outcome.is_fake);
@@ -199,13 +203,14 @@ fn empty_queue_returns_none_and_allows_explicit_fake() {
     assert!(
         conn.send_fback(FakeMode::Real, |_gate| Ok(()), NOW)
             .unwrap()
-            .is_none()
+            .is_nothing()
     );
     assert_eq!(conn.my_ctr_fback(), FBACK_START_CTR);
 
     let outcome = conn
         .send_fback(FakeMode::Fake, |_gate| Ok(()), NOW)
         .unwrap()
+        .into_outcome()
         .unwrap();
     assert!(outcome.is_fake);
     assert_eq!(outcome.sent_len, fback_overhead(&conn));
@@ -273,6 +278,7 @@ fn trim_configuration_never_changes_real_fback_length() {
         let outcome = conn
             .send_fback(FakeMode::Real, |_gate| Ok(()), NOW)
             .unwrap()
+            .into_outcome()
             .unwrap();
 
         assert_eq!(
@@ -330,6 +336,7 @@ fn fback_uses_active_key_after_install() {
     let outcome = conn
         .send_fback(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
+        .into_outcome()
         .unwrap();
 
     assert_eq!(
@@ -350,6 +357,7 @@ fn fback_counter_progression_is_odd_and_increases_by_two() {
         let outcome = conn
             .send_fback(FakeMode::Real, |_gate| Ok(()), NOW)
             .unwrap()
+            .into_outcome()
             .unwrap();
         assert!(!outcome.is_fake);
         assert_eq!(conn.my_ctr_fback(), FBACK_START_CTR + (index + 1) * 2);
@@ -386,6 +394,7 @@ fn fback_serializes_hold_time_from_first_arrival() {
     let outcome = conn
         .send_fback(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
+        .into_outcome()
         .unwrap();
     let payload = decrypt_fback_payload(&conn, &outcome, FBACK_START_CTR, serialized_len);
     let counter_len = fback_topology(&conn).counter_slice().unwrap().2;
@@ -451,8 +460,11 @@ fn check_matrix_case(
     );
     assert_eq!(actual, expected, "{context}");
 
-    let sent = matches!(actual, Ok(Some(_)));
-    let is_fake = matches!(&actual, Ok(Some(outcome)) if outcome.is_fake);
+    let sent = matches!(
+        actual,
+        Ok(SendResult::FakeSent(_) | SendResult::RealSent(_))
+    );
+    let is_fake = matches!(&actual, Ok(SendResult::FakeSent(outcome)) if outcome.is_fake);
     let expected_ctr = if sent { fback_ctr + 2 } else { fback_ctr };
     assert_eq!(conn.my_ctr_fback(), expected_ctr, "{context}");
     assert_eq!(conn.my_ctr_data(), data_before, "{context}");
@@ -480,10 +492,10 @@ fn expected_matrix(
     fake_mode: FakeMode,
     fback_ctr: u64,
     overhead: usize,
-) -> Result<Option<SendOutcome>, WTypeErr> {
+) -> Result<SendResult, WTypeErr> {
     let explicit_fake = matches!(fake_mode, FakeMode::Fake);
     if count == 0 && !explicit_fake {
-        return Ok(None);
+        return Ok(SendResult::Nothing);
     }
     if fback_ctr == u64::MAX {
         return Err(counter_overflow_error());
@@ -514,6 +526,7 @@ fn fback_transport_receives_exact_packet() {
             NOW,
         )
         .unwrap()
+        .into_outcome()
         .unwrap();
 
     assert_eq!(sent.len(), 1);
@@ -538,7 +551,7 @@ fn fback_empty_queue_does_not_call_transport() {
         )
         .unwrap();
 
-    assert!(result.is_none());
+    assert!(result.is_nothing());
     assert_eq!(calls, 0);
 }
 
@@ -571,6 +584,7 @@ fn fback_transport_error_restores_queue_and_counter() {
     let outcome = conn
         .send_fback(FakeMode::Real, |_bytes| Ok(()), NOW)
         .unwrap()
+        .into_outcome()
         .unwrap();
     assert!(!outcome.is_fake);
     assert!(conn.fback_queue.try_borrow().unwrap().is_empty());
@@ -614,6 +628,7 @@ fn empty_fake_fback_reaches_transport() {
             NOW,
         )
         .unwrap()
+        .into_outcome()
         .unwrap();
 
     assert!(outcome.is_fake);

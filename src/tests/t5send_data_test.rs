@@ -15,7 +15,7 @@ use std::rc::Rc;
 use crate::t1dumb_srct::{DumpEnc, DumpEndCrypt};
 use crate::t3files_m::WSFileSplitter;
 use crate::t5conn_new::{UnconfirmedPacket, add_two};
-use crate::t5connecta::SendKind;
+use crate::t5connecta::{SendKind, SendResult};
 use crate::t5coon_d3_rand::FakeMode;
 use crate::tests::harness_test::{
     TestConn, dummy_deferred_packet, test_connection, test_connection_with_fresh_handshake,
@@ -206,8 +206,8 @@ fn expected_outcome(
     is_fake: bool,
     next_resend_at: f32,
     _secwake: f64,
-) -> Option<crate::t5connecta::SendOutcome> {
-    Some(crate::t5connecta::SendOutcome {
+) -> SendResult {
+    SendResult::from_outcome(crate::t5connecta::SendOutcome {
         sent_len,
         is_fake,
         sent_kind: SendKind::Data,
@@ -234,6 +234,7 @@ fn send_data_transport_receives_exact_packet() {
             NOW,
         )
         .unwrap()
+        .into_outcome()
         .unwrap();
 
     assert_eq!(sent.len(), 1);
@@ -257,7 +258,7 @@ fn send_data_empty_file_does_not_call_transport() {
         )
         .unwrap();
 
-    assert!(result.is_none());
+    assert!(result.is_nothing());
     assert_eq!(calls, 0);
 }
 
@@ -306,6 +307,7 @@ fn send_data_transport_error_restores_file_and_state() {
             NOW,
         )
         .unwrap()
+        .into_outcome()
         .unwrap();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].len(), outcome.sent_len);
@@ -357,6 +359,7 @@ fn send_data_fake_packet_reaches_transport_without_consuming_file() {
             NOW,
         )
         .unwrap()
+        .into_outcome()
         .unwrap();
 
     assert!(outcome.is_fake);
@@ -379,6 +382,7 @@ fn real_packet_consumes_file_and_stores_exact_payload() {
     let outcome = conn
         .send_data(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
+        .into_outcome()
         .unwrap();
     let entries = scan_wait(&mut conn);
 
@@ -411,6 +415,7 @@ fn real_packet_consumes_file_and_stores_exact_payload() {
             NOW + conn.network_latency(),
             conn.next_resend_in(NOW).unwrap(),
         )
+        .into_outcome()
         .unwrap()
     );
 }
@@ -437,6 +442,7 @@ fn real_send_commits_weak_cursor_and_matches_reference_send_side() {
     let outcome = conn
         .send_data(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
+        .into_outcome()
         .unwrap();
 
     let remaining_after = conn
@@ -464,6 +470,7 @@ fn fake_packet_does_not_consume_file_but_is_queued() {
     let outcome = conn
         .send_data(FakeMode::Fake, |_gate| Ok(()), NOW)
         .unwrap()
+        .into_outcome()
         .unwrap();
     let entries = scan_wait(&mut conn);
 
@@ -486,6 +493,7 @@ fn wait_queue_removal_by_counter_finds_the_packet() {
     write_body(&mut conn, 4);
     conn.send_data(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
+        .into_outcome()
         .unwrap();
 
     assert_eq!(conn.wait_queue.max_elem_id_and_p().unwrap().0, 0);
@@ -504,9 +512,11 @@ fn wait_queue_id_is_packet_counter_and_grows_by_two() {
 
     conn.send_data(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
+        .into_outcome()
         .unwrap();
     conn.send_data(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
+        .into_outcome()
         .unwrap();
 
     let entries = scan_wait(&mut conn);
@@ -524,7 +534,7 @@ fn empty_file_returns_none_without_touching_state() {
 
     let result = conn.send_data(FakeMode::Fake, |_gate| Ok(()), NOW).unwrap();
 
-    assert!(result.is_none());
+    assert!(result.is_nothing());
     assert_eq!(conn.my_ctr_data(), before);
     assert!(conn.wait_queue.is_empty());
     assert!(
@@ -577,6 +587,7 @@ fn handshake_end_installs_key_boundaries_and_clears_queue() {
 
     conn.send_data(FakeMode::Real, |_gate| Ok(()), NOW)
         .unwrap()
+        .into_outcome()
         .unwrap();
 
     assert!(conn.handshake_is_end());
@@ -679,6 +690,7 @@ fn counter_boundary_loop_keeps_even_parity() {
 
         conn.send_data(FakeMode::Real, |_gate| Ok(()), NOW)
             .unwrap()
+            .into_outcome()
             .unwrap();
         assert_eq!(conn.my_ctr_data(), ctr + 2, "ctr={ctr}");
         assert_eq!(conn.my_ctr_data() & 1, 0, "ctr={ctr}");
@@ -750,12 +762,15 @@ fn prepare_matrix_case(
 }
 
 fn expected_side_effects(
-    actual: &Result<Option<crate::t5connecta::SendOutcome>, WTypeErr>,
+    actual: &Result<SendResult, WTypeErr>,
     state: &MatrixCaseState,
     handshake_state: HandshakeState,
 ) -> (u64, usize, bool, bool) {
-    let is_fake = matches!(actual, Ok(Some(outcome)) if outcome.is_fake);
-    let success = matches!(actual, Ok(Some(_)));
+    let is_fake = matches!(actual, Ok(SendResult::FakeSent(outcome)) if outcome.is_fake);
+    let success = matches!(
+        actual,
+        Ok(SendResult::FakeSent(_) | SendResult::RealSent(_))
+    );
     let consumed = if success && !is_fake {
         state.remaining.unwrap_or(0).min(state.free)
     } else {
@@ -830,9 +845,9 @@ fn expected_matrix(
     overhead: usize,
     free: usize,
     p_order: f32,
-) -> Result<Option<crate::t5connecta::SendOutcome>, WTypeErr> {
+) -> Result<SendResult, WTypeErr> {
     let Some(remaining) = remaining else {
-        return Ok(None);
+        return Ok(SendResult::Nothing);
     };
     if matches!(wait_free, WaitFree::Zero) {
         return Err(WTypeErr::WorkTimeErr("wait_queue is full".to_string()));
