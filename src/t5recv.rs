@@ -5,15 +5,15 @@
 //! [`ParsedPacket`]. All values in that structure are still untrusted candidates.
 //! `recv_data` changes counters, close state, queues, or files only after `crypt`
 //! has authenticated the packet.
-#![deny(clippy::indexing_slicing)]
-#![deny(clippy::unwrap_used)]
-#![deny(clippy::as_conversions)]
-#![deny(clippy::arithmetic_side_effects)]
-#![deny(clippy::integer_division)]
-//#![deny(clippy::expect_used)]
-#![deny(clippy::unreachable)]
-#![deny(clippy::todo)]
-#![deny(clippy::float_cmp)]
+#![forbid(clippy::indexing_slicing)]
+#![forbid(clippy::unwrap_used)]
+#![forbid(clippy::as_conversions)]
+#![forbid(clippy::arithmetic_side_effects)]
+#![forbid(clippy::integer_division)]
+#![forbid(clippy::expect_used)]
+#![forbid(clippy::unreachable)]
+#![forbid(clippy::todo)]
+#![forbid(clippy::float_cmp)]
 #![forbid(unsafe_code)]
 use crate::impl_ws_connection;
 use crate::t0pology::PackTopology;
@@ -160,11 +160,6 @@ impl_ws_connection! {
 
         outcome.file_splitter_has_send_data = self.file_splitter.i_have_some_send();
         outcome.completed_files.extend(self.completed_files.drain(..));
-        outcome.secwake = if outcome.missing_packet_detected {
-            Some(0.0)
-        } else {
-            self.next_fback_in(current_time)
-        };
         Ok(outcome)
     }
 }

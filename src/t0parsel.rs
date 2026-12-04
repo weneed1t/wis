@@ -3,15 +3,15 @@
 //! supports f64, u64, string, bytes, single byte, and bool.
 //! all numeric types use big-endian hex representation.
 //! all errors are returned as static string slices.
-#![deny(clippy::indexing_slicing)]
-#![deny(clippy::unwrap_used)]
-#![deny(clippy::as_conversions)]
-#![deny(clippy::arithmetic_side_effects)]
-#![deny(clippy::integer_division)]
-//#![deny(clippy::expect_used)]
-#![deny(clippy::unreachable)]
-#![deny(clippy::todo)]
-#![deny(clippy::float_cmp)]
+#![forbid(clippy::indexing_slicing)]
+#![forbid(clippy::unwrap_used)]
+#![forbid(clippy::as_conversions)]
+#![forbid(clippy::arithmetic_side_effects)]
+#![forbid(clippy::integer_division)]
+#![forbid(clippy::expect_used)]
+#![forbid(clippy::unreachable)]
+#![forbid(clippy::todo)]
+#![forbid(clippy::float_cmp)]
 #![forbid(unsafe_code)]
 use std::collections::HashSet;
 
@@ -188,11 +188,11 @@ impl Codec {
         if !s.len().is_multiple_of(2) {
             return Err("hex string must have even length".to_string());
         }
-        let mut out = Vec::with_capacity(
-            s.len()
-                .checked_div(2)
-                .expect("division by zero in s.len() / 2"),
-        );
+        let capacity = s
+            .len()
+            .checked_div(2)
+            .ok_or("division by zero in s.len() / 2")?;
+        let mut out = Vec::with_capacity(capacity);
         let mut chars = s.as_bytes().iter();
         while let (Some(&hi), Some(&lo)) = (chars.next(), chars.next()) {
             let h = Self::hex_digit(hi).ok_or("invalid hex digit")?;
@@ -271,21 +271,18 @@ impl Codec {
         if n == 0 {
             return vec![0];
         }
-        let leading = checked_cast!(n.leading_zeros() => usize, expect "Leading zeros conversion to usize failed")
-    .checked_div(8)
-    .expect("division by zero in leading / 8");
+        let leading = checked_cast!(n.leading_zeros() => usize, err "Leading zeros conversion to usize failed")
+    .ok()
+    .and_then(|v| v.checked_div(8))
+    .unwrap_or(0);
         let be_bytes = n.to_be_bytes();
         be_bytes.get(leading..).unwrap_or(&[]).to_vec()
     }
 
     pub(crate) fn hex_encode(bytes: &[u8]) -> String {
         const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(
-            bytes
-                .len()
-                .checked_mul(2)
-                .expect("overflow in bytes.len() * 2"),
-        );
+        let capacity = bytes.len().checked_mul(2).unwrap_or(0);
+        let mut out = String::with_capacity(capacity);
         for &b in bytes {
             let high = HEX
                 .get(checked_cast!(b >> 4 => usize, expect "High nibble index conversion failed"))

@@ -1,12 +1,12 @@
-#![deny(clippy::indexing_slicing)]
-#![deny(clippy::unwrap_used)]
-#![deny(clippy::as_conversions)]
-#![deny(clippy::arithmetic_side_effects)]
-#![deny(clippy::integer_division)]
-//#![deny(clippy::expect_used)]
-#![deny(clippy::unreachable)]
-#![deny(clippy::todo)]
-#![deny(clippy::float_cmp)]
+#![forbid(clippy::indexing_slicing)]
+#![forbid(clippy::unwrap_used)]
+#![forbid(clippy::as_conversions)]
+#![forbid(clippy::arithmetic_side_effects)]
+#![forbid(clippy::integer_division)]
+#![forbid(clippy::expect_used)]
+#![forbid(clippy::unreachable)]
+#![forbid(clippy::todo)]
+#![forbid(clippy::float_cmp)]
 #![forbid(unsafe_code)]
 #[cfg(test)]
 const PRINT_TOPOLOGY_IN_TEST: bool = false;
@@ -21,14 +21,14 @@ const fn maxval(a: usize, b: usize) -> usize {
     if a > b { a } else { b }
 }
 
-///Did I fucking get this right—that in this fucking programming language for morons,
-/// you can’t fucking use `result<>`
-/// in constants and have to use `“as”` with `#[allow(clippy::as_conversions)]`???????
-/// Are you fucking out of your minds over there?
 ///There's no real hard limit, but if you need that many user fields,
 ///  you're probably doing something wrong.
-#[allow(clippy::as_conversions)]
-pub const MAXIMAL_NUMS_USER_FIELDS: usize = 16 & (u8::MAX as usize);
+pub const MAXIMAL_NUMS_USER_FIELDS: usize = {
+    let mut bytes = [0u8; std::mem::size_of::<usize>()];
+    bytes[0] = u8::MAX;
+    16 & usize::from_le_bytes(bytes)
+};
+
 ///
 pub const MAX_BUF_SIZE: usize = maxval(MAXIMAL_CRC_LEN, maxval(MAXIMAL_TTL_LEN, MAXIMAL_NONCE_LEN));
 
@@ -502,21 +502,19 @@ impl PackTopology {
         let total_len = self.total_minimal_len;
 
         let st_data = "PAYLOADENC".to_string();
-        let mut layout: Vec<String> = vec![
-            '-'.to_string();
-            total_len
-                .checked_add(st_data.len())
-                .expect("total_len + st_data overflow")
-        ];
+        let Some(layout_len) = total_len.checked_add(st_data.len()) else {
+            return;
+        };
+        let mut layout: Vec<String> = vec!['-'.to_string(); layout_len];
 
-        for i in (self.content_start_pos()
-            ..self
-                .content_start_pos()
-                .checked_add(st_data.len())
-                .expect("content_start_pos + st_data overflow"))
-            .zip(st_data.chars())
-        {
-            let t = layout.get_mut(i.0).expect("unreal state");
+        let content_start = self.content_start_pos();
+        let Some(content_end) = content_start.checked_add(st_data.len()) else {
+            return;
+        };
+        for i in (content_start..content_end).zip(st_data.chars()) {
+            let Some(t) = layout.get_mut(i.0) else {
+                return;
+            };
             *t = i.1.to_string();
         }
 
@@ -532,19 +530,25 @@ impl PackTopology {
             label: char,
             sf: &mut usize,
         ) {
-            let t = layout
-                .get_mut(
-                    sf.checked_add(start).expect("sf + end overflow")
-                        ..sf.checked_add(end).expect("sf + end overflow"),
-                )
-                .expect("unreal state");
+            let Some(range_start) = sf.checked_add(start) else {
+                return;
+            };
+            let Some(range_end) = sf.checked_add(end) else {
+                return;
+            };
+            let Some(t) = layout.get_mut(range_start..range_end) else {
+                return;
+            };
             t.fill(label.to_string());
-            let t2 = layout
-                .get_mut(
-                    sf.checked_add(end.checked_sub(1).expect("-1 end overflow"))
-                        .expect("sf  overflow"),
-                )
-                .expect("unreal_state");
+            let Some(last) = end.checked_sub(1) else {
+                return;
+            };
+            let Some(last_pos) = sf.checked_add(last) else {
+                return;
+            };
+            let Some(t2) = layout.get_mut(last_pos) else {
+                return;
+            };
             *t2 += "_";
         }
         {
@@ -607,8 +611,9 @@ impl PackTopology {
                 vector_legend.push(format!(" [T - {} bytes] - TTL", lenme));
             }
 
-            let t2 = layout.get_mut(self.head_byte_pos()).expect("unreal state");
-            *t2 = "@_".to_string();
+            if let Some(t2) = layout.get_mut(self.head_byte_pos()) {
+                *t2 = "@_".to_string();
+            }
 
             // Convert the layout to a string and print it
             println!("|.-.-.-.-.-.-.-.-.-.-.-.-.-.-.-.-.-.-.-.-.-.-.-.-|");

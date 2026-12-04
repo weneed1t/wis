@@ -540,10 +540,10 @@ mod tests_ema {
         assert_eq!(ema.f_alpha(), 1.0);
 
         let ema_large = Ema::new(199); // alpha = 2 / 200 = 0.01
-        assert!((ema_large.f_alpha() - 0.01).abs() < f64::EPSILON);
+        assert!((ema_large.f_alpha() - 0.01).abs() < f32::EPSILON);
     }
 
-    fn shadow_ema_next(ema: &mut Ema, val: f64) -> f64 {
+    fn shadow_ema_next(ema: &mut Ema, val: f32) -> f32 {
         ema.next(val)
     }
 
@@ -554,7 +554,7 @@ mod tests_ema {
 
         let last_valid = ema.get();
         // передаем NaN
-        let result = ema.next(f64::NAN);
+        let result = ema.next(f32::NAN);
 
         assert_eq!(result, last_valid);
         assert!(!result.is_nan());
@@ -566,8 +566,8 @@ mod tests_ema {
         ema.next(100.0);
 
         let last_valid = ema.get();
-        ema.next(f64::INFINITY);
-        ema.next(f64::NEG_INFINITY);
+        ema.next(f32::INFINITY);
+        ema.next(f32::NEG_INFINITY);
 
         assert_eq!(ema.get(), last_valid);
     }
@@ -576,7 +576,7 @@ mod tests_ema {
     fn test_uninitialized_with_garbage() {
         let mut ema = Ema::new(10);
 
-        ema.next(f64::NAN);
+        ema.next(f32::NAN);
         assert!(!ema.f_is_initialized());
 
         ema.next(10.0);
@@ -587,9 +587,9 @@ mod tests_ema {
     #[test]
     fn test_large_values_stability() {
         let mut ema = Ema::new(2); // alpha = 0.666...
-        ema.next(f64::MAX / 2.0);
+        ema.next(f32::MAX / 2.0);
 
-        let result = ema.next(f64::MAX / 4.0);
+        let result = ema.next(f32::MAX / 4.0);
         assert!(result.is_finite());
         assert!(result > 0.0);
     }

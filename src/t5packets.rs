@@ -4,15 +4,15 @@
 //! head-byte creation, and `send_any_pack`. Connection-level orchestration
 //! (`send_data`, `send_fback`, `send_resending`, close/file APIs) lives in
 //! `t5connecta` and re-exports the public contracts from here.
-#![deny(clippy::indexing_slicing)]
-#![deny(clippy::unwrap_used)]
-#![deny(clippy::as_conversions)]
-#![deny(clippy::arithmetic_side_effects)]
-#![deny(clippy::integer_division)]
-//#![deny(clippy::expect_used)]
-#![deny(clippy::unreachable)]
-#![deny(clippy::todo)]
-#![deny(clippy::float_cmp)]
+#![forbid(clippy::indexing_slicing)]
+#![forbid(clippy::unwrap_used)]
+#![forbid(clippy::as_conversions)]
+#![forbid(clippy::arithmetic_side_effects)]
+#![forbid(clippy::integer_division)]
+#![forbid(clippy::expect_used)]
+#![forbid(clippy::unreachable)]
+#![forbid(clippy::todo)]
+#![forbid(clippy::float_cmp)]
 #![forbid(unsafe_code)]
 use crate::impl_ws_connection;
 use crate::t1queues::WSFbackQueue;
@@ -267,13 +267,14 @@ pub struct SendOutcome {
     /// This includes `sleep_time_fback` and `rto_noise_filtering`; the raw RTO stored
     /// in `wait_queue` includes neither.
     pub next_resend_at: Option<f64>,
-    /// Relative time until the caller should wake this connection again.
-    ///
-    /// The value is `max(0.0, earliest_deadline - current_time)` in the same units as
-    /// `current_time`. `Some(0.0)` means work is already due and the caller should
-    /// continue or yield immediately; the library never loops or sleeps internally.
-    /// `None` means this send path did not schedule a wake.
-    pub secwake: Option<f64>,
+    //deprecated
+    // Relative time until the caller should wake this connection again.
+    //
+    // The value is `max(0.0, earliest_deadline - current_time)` in the same units as
+    // `current_time`. `Some(0.0)` means work is already due and the caller should
+    // continue or yield immediately; the library never loops or sleeps internally.
+    // `None` means this send path did not schedule a wake.
+    //pub secwake: Option<f64>,
 }
 #[cfg(debug_assertions)]
 #[derive(Clone, Debug)]
@@ -574,7 +575,7 @@ impl_ws_connection! {
             is_fake: sp.is_fake,
             sent_kind: what_should_send.send_kind(),
             next_resend_at: None,
-            secwake: None,
+           // secwake: None,
         })
     }
 

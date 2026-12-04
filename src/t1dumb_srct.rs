@@ -1,12 +1,14 @@
-#![deny(clippy::indexing_slicing)]
-#![deny(clippy::unwrap_used)]
+#![forbid(clippy::indexing_slicing)]
+#![forbid(clippy::unwrap_used)]
+#![forbid(clippy::arithmetic_side_effects)]
+#![forbid(clippy::integer_division)]
+#![forbid(clippy::expect_used)]
+#![forbid(clippy::unreachable)]
+#![forbid(clippy::todo)]
+#![forbid(clippy::float_cmp)]
+//###
 #![deny(clippy::as_conversions)]
-#![deny(clippy::arithmetic_side_effects)]
-#![deny(clippy::integer_division)]
-//#![deny(clippy::expect_used)]
-#![deny(clippy::unreachable)]
-#![deny(clippy::todo)]
-#![deny(clippy::float_cmp)]
+//###
 #![forbid(unsafe_code)]
 use crate::t0pology::PackTopology;
 use crate::w1types::*;
@@ -132,29 +134,29 @@ impl<FuserLogicBuf: Default + Clone> TrickyBMaker<FuserLogicBuf> for DumpTricker
         );
         #[cfg(test)]
         {
-            *self
-                .ctr_test
-                .try_borrow_mut()
-                .expect("unreal state in test code self.ctr_test") = *_ctr;
+            let Ok(mut ctr_test) = self.ctr_test.try_borrow_mut() else {
+                panic!("unreal state in test code self.ctr_test");
+            };
+            *ctr_test = *_ctr;
 
-            //*self.user_logic_buffer_clone.try_borrow_mut() = _user_logic_buffer.clone();
-            *self
-                .user_logic_buffer_clone
-                .try_borrow_mut()
-                .expect("unreal state in test code self.user_logic_buffer_clone") =
-                _user_logic_buffer.map(|b| b.clone());
+            let Ok(mut buffer) = self.user_logic_buffer_clone.try_borrow_mut() else {
+                panic!("unreal state in test code self.user_logic_buffer_clone");
+            };
+            *buffer = _user_logic_buffer.map(|b| b.clone());
 
-            *self
-                .pack_type_test
-                .try_borrow_mut()
-                .expect("unreal state in test code self.pack_type_test") = _pack_type;
+            let Ok(mut pack_type_test) = self.pack_type_test.try_borrow_mut() else {
+                panic!("unreal state in test code self.pack_type_test");
+            };
+            *pack_type_test = _pack_type;
         }
 
         #[cfg(test)]
-        *self
-            .what_i_set
-            .try_borrow()
-            .expect("unreal state in test code  *self.what_i_set.")
+        {
+            let Ok(what_i_set) = self.what_i_set.try_borrow() else {
+                panic!("unreal state in test code *self.what_i_set.");
+            };
+            *what_i_set
+        }
     }
 }
 #[cfg(test)]
@@ -168,21 +170,22 @@ impl<FuserLogicBuf: Default + Clone> DumpTricker<FuserLogicBuf> {
           serves to indicate it as None in variable:Option< TrickyBMaker<FuserLogicBuf> > = None;"
         );
         #[cfg(test)]
-        (
-            *self
-                .pack_type_test
-                .try_borrow()
-                .expect("unreal state in test code  self.pack_type_test"),
-            *self
-                .ctr_test
-                .try_borrow()
-                .expect("unreal state in test code  .ctr_test"),
-            self.user_logic_buffer_clone
-                .try_borrow()
-                .expect("unreal state in test code  .ser_logic_buffer_clone")
-                .clone()
-                .unwrap_or_default(),
-        )
+        {
+            let Ok(pack_type_test) = self.pack_type_test.try_borrow() else {
+                panic!("unreal state in test code self.pack_type_test");
+            };
+            let Ok(ctr_test) = self.ctr_test.try_borrow() else {
+                panic!("unreal state in test code self.ctr_test");
+            };
+            let Ok(buffer) = self.user_logic_buffer_clone.try_borrow() else {
+                panic!("unreal state in test code self.user_logic_buffer_clone");
+            };
+            (
+                *pack_type_test,
+                *ctr_test,
+                buffer.clone().unwrap_or_default(),
+            )
+        }
     }
     #[cfg(test)]
     /// for test only
@@ -195,10 +198,10 @@ impl<FuserLogicBuf: Default + Clone> DumpTricker<FuserLogicBuf> {
         );
         #[cfg(test)]
         {
-            *self
-                .what_i_set
-                .try_borrow_mut()
-                .expect("unreal state in test code self.what_i_set") = _b;
+            let Ok(mut what_i_set) = self.what_i_set.try_borrow_mut() else {
+                panic!("unreal state in test code self.what_i_set");
+            };
+            *what_i_set = _b;
         }
     }
 }
@@ -295,15 +298,15 @@ impl<FuserLogicBuf: Clone + Default> Thrasher<FuserLogicBuf> for DumpThrasher<Fu
                 *x = *t;
             }
 
-            *self
-                .counter_pack
-                .try_borrow_mut()
-                .expect("unreal state in test code self.counter_pack") = *_counter_pack;
+            let Ok(mut counter_pack) = self.counter_pack.try_borrow_mut() else {
+                return Err("unreal state in test code self.counter_pack".to_string());
+            };
+            *counter_pack = *_counter_pack;
             if let Some(x) = _user_logic_buffer {
-                *self
-                    .user_logic_buffer_clone
-                    .try_borrow_mut()
-                    .expect("unreal state in test code user_logic_buffer_clone") = x.clone();
+                let Ok(mut buffer) = self.user_logic_buffer_clone.try_borrow_mut() else {
+                    return Err("unreal state in test code user_logic_buffer_clone".to_string());
+                };
+                *buffer = x.clone();
             }
             Ok(())
         }
@@ -321,16 +324,15 @@ impl<FuserLogicBuf: Default + Clone> DumpThrasher<FuserLogicBuf> {
           serves to indicate it as None in variable:Option< TrickyBMaker<FuserLogicBuf> > = None;"
         );
         #[cfg(test)]
-        (
-            *self
-                .counter_pack
-                .try_borrow()
-                .expect("unreal state in test code self.counter_pack"),
-            self.user_logic_buffer_clone
-                .try_borrow()
-                .expect("unreal state in test code self.user_logic_buffer_clone")
-                .clone(),
-        )
+        {
+            let Ok(counter_pack) = self.counter_pack.try_borrow() else {
+                panic!("unreal state in test code self.counter_pack");
+            };
+            let Ok(buffer) = self.user_logic_buffer_clone.try_borrow() else {
+                panic!("unreal state in test code self.user_logic_buffer_clone");
+            };
+            (*counter_pack, buffer.clone())
+        }
     }
 }
 
@@ -577,7 +579,6 @@ where
         }
         #[cfg(test)]
         {
-            #![allow(clippy::arithmetic_side_effects)]
             #![allow(clippy::as_conversions)]
             let mut staka: u64 = 0;
             for x in _seed {
@@ -614,7 +615,6 @@ where
         }
         #[cfg(test)]
         {
-            #![allow(clippy::arithmetic_side_effects)]
             #![allow(clippy::as_conversions)]
             let curent_step = self
                 ._in_state
@@ -627,14 +627,14 @@ where
             );
 
             if self._role.is_initiator() == curent_step.is_initiator() {
-                let t1 = (self._ptr_in_state * 17) as u8;
-                let t2 = ((self._ptr_in_state + 2) * 17) as u8;
+                let t1 = self._ptr_in_state.wrapping_mul(17) as u8;
+                let t2 = self._ptr_in_state.wrapping_add(2).wrapping_mul(17) as u8;
                 let t3 = self._ptr_in_state as u8;
 
                 self._private_key = self._private_key.rotate_left(t1 as u32);
                 self._private_key = self._private_key.wrapping_mul(t2 as u64);
 
-                self._ptr_in_state += 1;
+                self._ptr_in_state = self._ptr_in_state.wrapping_add(1);
 
                 return match curent_step {
                     AtomHandFile::InitiatorFileSize(x) | AtomHandFile::PassiveFileSize(x) => {
@@ -679,7 +679,6 @@ where
         }
         #[cfg(test)]
         {
-            #![allow(clippy::arithmetic_side_effects)]
             #![allow(clippy::as_conversions)]
             let curent_step = self
                 ._in_state
@@ -703,7 +702,7 @@ where
                     self._private_key = self._private_key.wrapping_add(byte2 as u64);
                 }
 
-                self._ptr_in_state += 1;
+                self._ptr_in_state = self._ptr_in_state.wrapping_add(1);
 
                 if _file.len() == 2 || _file.len() == 3 {
                     return Ok(());
@@ -737,16 +736,14 @@ where
                 if x.is_end() {
                     let mut terminal = T::new();
 
-                    terminal
+                    if terminal
                         .set_symmetric_key_byte_vec(&self._private_key.to_be_bytes())
-                        .expect(
-                            "err .set_symmetric_key_byte_vec(&self._private_key.to_be_bytes())",
-                        );
+                        .is_err()
+                    {
+                        return None;
+                    }
 
-                    self._ptr_in_state = self
-                        ._ptr_in_state
-                        .checked_add(1)
-                        .expect("err self._ptr_in_state =self._ptr_in_state.checked_add(1).expect");
+                    self._ptr_in_state = self._ptr_in_state.checked_add(1)?;
                     Some(AtomHandFile::EndOfHandMake(terminal))
                 } else {
                     temp

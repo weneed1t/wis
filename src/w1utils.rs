@@ -1,12 +1,12 @@
-#![deny(clippy::indexing_slicing)]
-#![deny(clippy::unwrap_used)]
-#![deny(clippy::as_conversions)]
-#![deny(clippy::arithmetic_side_effects)]
-#![deny(clippy::integer_division)]
-//#![deny(clippy::expect_used)]
-#![deny(clippy::unreachable)]
-#![deny(clippy::todo)]
-#![deny(clippy::float_cmp)]
+#![forbid(clippy::indexing_slicing)]
+#![forbid(clippy::unwrap_used)]
+#![forbid(clippy::as_conversions)]
+#![forbid(clippy::arithmetic_side_effects)]
+#![forbid(clippy::integer_division)]
+#![forbid(clippy::expect_used)]
+#![forbid(clippy::unreachable)]
+#![forbid(clippy::todo)]
+#![forbid(clippy::float_cmp)]
 #![forbid(unsafe_code)]
 
 use crate::checked_cast;
@@ -526,8 +526,8 @@ pub const fn check_probability(scaled_prob: u32, random_val: u32) -> bool {
 /// uses constant memory regardless of window size
 #[derive(Clone, Debug)]
 pub struct Ema {
-    alpha: f64,
-    current_avg: f64,
+    alpha: f32,
+    current_avg: f32,
     is_initialized: bool,
 }
 
@@ -537,21 +537,23 @@ impl Ema {
         self.is_initialized
     }
     #[cfg(test)]
-    pub fn f_current_avg(&self) -> f64 {
+    pub fn f_current_avg(&self) -> f32 {
         self.current_avg
     }
     #[cfg(test)]
-    pub fn f_alpha(&self) -> f64 {
+    pub fn f_alpha(&self) -> f32 {
         self.alpha
     }
 
     /// creates a new ema filter
     /// n - the virtual window size (period)
     pub fn new(n: usize) -> Self {
+        let n_f32 = u16::try_from(n)
+            .map(f32::from)
+            .unwrap_or(f32::from(u16::MAX));
+
         Self {
-            //Damn, it's not implemented for f64 either, damn it
-            #[allow(clippy::as_conversions)]
-            alpha: 2.0 / (n as f64 + 1.0),
+            alpha: 2.0 / (n_f32 + 1.0),
             current_avg: 0.0,
             is_initialized: false,
         }
@@ -559,7 +561,7 @@ impl Ema {
 
     /// updates the average with a new value and returns it
     /// uses the formula: s = s_prev + alpha * (x - s_prev)
-    pub fn next(&mut self, value: f64) -> f64 {
+    pub fn next(&mut self, value: f32) -> f32 {
         if value.is_nan() || value.is_infinite() {
             return self.current_avg;
         }
@@ -574,29 +576,68 @@ impl Ema {
     }
 
     /// returns the current average value without updating it
-    pub fn get(&self) -> f64 {
+    pub fn get(&self) -> f32 {
         self.current_avg
     }
 }
 
-/// Safely converts f64 from the range [0.0; 1.0] to [0; u32::MAX]
+/// Converts an f32 in [0.0, 1.0] to a u32 in [0, u32::MAX] using integer-only arithmetic.
 pub fn float_to_u32_scaled(val: f32) -> Result<u32, String> {
-    // Check the incoming bounds and NaN just in case
-    if !(0.0..=1.0).contains(&val) || val.is_nan() {
-        return Err("Value out of range [0.0, 1.0] or NaN".to_string());
+    if val.is_nan() {
+        return Err("Value is NaN".to_string());
     }
 
-    #[allow(clippy::as_conversions)]
-    let max_f32 = u32::MAX as f32;
+    let bits = val.to_bits();
+    let sign = bits >> 31;
+    let biased_exp = (bits >> 23) & 0xFF;
+    let fraction = bits & 0x7F_FFFF;
 
-    // Multiply the coefficient by the maximum value u32
-    let scaled = val * max_f32;
+    if sign == 1 && (biased_exp != 0 || fraction != 0) {
+        return Err("Value out of range [0.0, 1.0]".to_string());
+    }
 
-    // Round to the nearest integer and convert to u32
-    #[allow(clippy::as_conversions)]
-    let result = scaled.round() as u32;
+    // Zero (including -0.0)
+    if biased_exp == 0 && fraction == 0 {
+        return Ok(0);
+    }
 
-    Ok(result)
+    if biased_exp > 127 {
+        return Err("Value out of range [0.0, 1.0]".to_string());
+    }
+
+    // Exactly 1.0 is the only valid value in [1.0, 2.0)
+    if biased_exp == 127 {
+        if fraction != 0 {
+            return Err("Value out of range [0.0, 1.0]".to_string());
+        }
+        return Ok(u32::MAX);
+    }
+
+    // Subnormals are below 2^-126 and round to 0 after scaling
+    if biased_exp == 0 {
+        return Ok(0);
+    }
+
+    // val = mantissa * 2^(biased_exp - 150), with implicit leading bit
+    let mantissa: u64 = u64::from(fraction | (1 << 23));
+    let shift = 150u32.saturating_sub(biased_exp);
+
+    if shift >= 64 {
+        return Ok(0);
+    }
+
+    // mantissa < 2^24, u32::MAX < 2^32, product < 2^56 fits in u64
+    let product = mantissa.saturating_mul(u64::from(u32::MAX));
+
+    // Round to nearest by adding half of the divisor before shifting
+    let half = if shift == 0 {
+        0
+    } else {
+        1u64 << shift.saturating_sub(1)
+    };
+    let rounded = product.saturating_add(half) >> shift;
+
+    u32::try_from(rounded).map_err(|_| "Scaled value overflow".to_string())
 }
 
 /// Computes a new packet length based on random adjustment and trimming policy.

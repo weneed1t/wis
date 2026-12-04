@@ -103,14 +103,14 @@ fn send_outcome_exposes_public_fields() {
         is_fake: false,
         sent_kind: SendKind::Resending,
         next_resend_at: Some(12.5),
-        secwake: Some(3.0),
+        //secwake: Some(3.0),
     };
 
     assert_eq!(outcome.sent_len, 42);
     assert!(!outcome.is_fake);
     assert_eq!(outcome.sent_kind, SendKind::Resending);
     assert_eq!(outcome.next_resend_at, Some(12.5));
-    assert_eq!(outcome.secwake, Some(3.0));
+    //  assert_eq!(outcome.secwake, Some(3.0));
 }
 
 #[test]
@@ -122,7 +122,7 @@ fn recv_outcome_defaults_to_no_file_and_accepts_completed_files() {
     assert!(outcome.completed_files.is_empty());
     assert!(outcome.handshake_progressed);
     assert!(!outcome.fback_processed);
-    assert_eq!(outcome.secwake, None);
+    // assert_eq!(outcome.secwake, None);
 
     let file = vec![1u8, 2, 3];
     outcome.completed_files.push(file.clone());

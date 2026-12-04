@@ -17,15 +17,15 @@
 //! `non_alloc_buf[..sent_len]`, must copy or consume those bytes synchronously, and
 //! must not borrow the connection or call back into it. The library never opens a
 //! socket, spawns a thread, or retains a reference to the callback.
-#![deny(clippy::indexing_slicing)]
-#![deny(clippy::unwrap_used)]
-#![deny(clippy::as_conversions)]
-#![deny(clippy::arithmetic_side_effects)]
-#![deny(clippy::integer_division)]
-//#![deny(clippy::expect_used)]
-#![deny(clippy::unreachable)]
-#![deny(clippy::todo)]
-#![deny(clippy::float_cmp)]
+#![forbid(clippy::indexing_slicing)]
+#![forbid(clippy::unwrap_used)]
+#![forbid(clippy::as_conversions)]
+#![forbid(clippy::arithmetic_side_effects)]
+#![forbid(clippy::integer_division)]
+#![forbid(clippy::expect_used)]
+#![forbid(clippy::unreachable)]
+#![forbid(clippy::todo)]
+#![forbid(clippy::float_cmp)]
 #![forbid(unsafe_code)]
 #[allow(unused_imports)]
 pub(crate) use crate::t5packets::build_head_byte;
@@ -57,13 +57,14 @@ pub struct RecvOutcome {
     pub missing_packet_detected: bool,
     /// Whether the file splitter still has outgoing file data.
     pub file_splitter_has_send_data: bool,
-    /// Relative time until the next fback deadline.
-    ///
-    /// The value is `max(0.0, first_arrival + sleep_time_fback - current_time)` in the
-    /// same units as `current_time`. A gap with instant feedback reports `Some(0.0)`.
-    /// `None` means no fback wake is pending. The library never loops or sleeps
-    /// internally.
-    pub secwake: Option<f64>,
+    //derrecated
+    // Relative time until the next fback deadline.
+    //
+    // The value is `max(0.0, first_arrival + sleep_time_fback - current_time)` in the
+    // same units as `current_time`. A gap with instant feedback reports `Some(0.0)`.
+    // `None` means no fback wake is pending. The library never loops or sleeps
+    // internally.
+    //pub secwake: Option<f64>,
 }
 
 #[macro_export]
@@ -183,7 +184,7 @@ impl_ws_connection! {
         outcome.next_resend_at = Some(f64::from(
             self.effective_resend_deadline(applied_p_order),
         ));
-        outcome.secwake = self.next_resend_in(curent_time);
+        //outcome.secwake = self.next_resend_in(curent_time);
         Ok(Some(outcome))
     }
 
@@ -295,10 +296,8 @@ impl_ws_connection! {
     /// every recorded attempt was a resend.
     fn refresh_unstability(&mut self) {
         let share = self.resend_share.get();
-        #[allow(clippy::as_conversions)]
-        {
-            self.network_unstability = share.clamp(0.0, 1.0) as f32;
-        }
+            self.network_unstability = share.clamp(0.0, 1.0);
+
     }
 
     /// Apply one multiplicative RTO backoff for a resend scan.
@@ -339,7 +338,7 @@ impl_ws_connection! {
 
     /// Test-only access to the current EMA share.
     #[cfg(test)]
-    pub(crate) fn f_resend_share_share(&self) -> f64 {
+    pub(crate) fn f_resend_share_share(&self) -> f32 {
         self.resend_share.get()
     }
 
@@ -731,9 +730,9 @@ impl_ws_connection! {
             }
         }
 
-        if let Some(outcome) = last_reinserted.as_mut() {
-            outcome.secwake = self.next_resend_in(curent_time);
-        }
+       // if let Some(outcome) = last_reinserted.as_mut() {
+        //    outcome.secwake = self.next_resend_in(curent_time);
+       // }
         Ok(last_reinserted)
     }
 

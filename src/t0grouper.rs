@@ -1,12 +1,12 @@
-#![deny(clippy::indexing_slicing)]
-#![deny(clippy::unwrap_used)]
-#![deny(clippy::as_conversions)]
-#![deny(clippy::arithmetic_side_effects)]
-#![deny(clippy::integer_division)]
-//#![deny(clippy::expect_used)]
-#![deny(clippy::unreachable)]
-#![deny(clippy::todo)]
-#![deny(clippy::float_cmp)]
+#![forbid(clippy::indexing_slicing)]
+#![forbid(clippy::unwrap_used)]
+#![forbid(clippy::as_conversions)]
+#![forbid(clippy::arithmetic_side_effects)]
+#![forbid(clippy::integer_division)]
+#![forbid(clippy::expect_used)]
+#![forbid(clippy::unreachable)]
+#![forbid(clippy::todo)]
+#![forbid(clippy::float_cmp)]
 #![forbid(unsafe_code)]
 // specific imports for clarity and to avoid namespace pollution
 use crate::t0pology::{PackFields as PF, PackTopology};
@@ -124,7 +124,7 @@ impl GroupTopology {
                 .ok_or("Modulo operation failed: divisor is zero")?;
             let temp = topologs
                 .get_mut(idx)
-                .expect("An impossible condition due to modulo division");
+                .ok_or_else(|| "An impossible condition due to modulo division".to_string())?;
 
             let topology = if temp.is_some() {
                 panic!(
@@ -419,15 +419,10 @@ impl GroupTopology {
         trikly_byte: u8,
         type_conformity: PackTypeGroup,
     ) -> Option<&PackTopology> {
-        let idx = checked_cast!(trikly_byte => usize, expect "u8 to usize conversion failed")
-            .checked_rem(self.topologs.len())
-            .expect("Modulo by zero: topologs is empty");
-        if let Some((topol, my_type)) = self
-            .topologs
-            .get(idx)
-            .expect("impossible state since here the index is taken in the length model")
-            .as_ref()
-        {
+        let idx = checked_cast!(trikly_byte => usize, err "u8 to usize conversion failed")
+            .ok()?
+            .checked_rem(self.topologs.len())?;
+        if let Some((topol, my_type)) = self.topologs.get(idx)?.as_ref() {
             match (type_conformity, my_type) {
                 (PackTypeGroup::Data, PackTypeGroup::Data) => Some(topol),
                 (PackTypeGroup::Fback, PackTypeGroup::Fback) => Some(topol),

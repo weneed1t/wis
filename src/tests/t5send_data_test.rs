@@ -211,14 +211,14 @@ fn expected_outcome(
     sent_len: usize,
     is_fake: bool,
     next_resend_at: f32,
-    secwake: f64,
+    _secwake: f64,
 ) -> Option<crate::t5connecta::SendOutcome> {
     Some(crate::t5connecta::SendOutcome {
         sent_len,
         is_fake,
         sent_kind: SendKind::Data,
         next_resend_at: Some(f64::from(next_resend_at)),
-        secwake: Some(secwake),
+        // secwake: Some(secwake),
     })
 }
 

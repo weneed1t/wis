@@ -1,12 +1,12 @@
-#![deny(clippy::indexing_slicing)]
-#![deny(clippy::unwrap_used)]
-#![deny(clippy::as_conversions)]
-#![deny(clippy::arithmetic_side_effects)]
-#![deny(clippy::integer_division)]
-//#![deny(clippy::expect_used)]
-#![deny(clippy::unreachable)]
-#![deny(clippy::todo)]
-#![deny(clippy::float_cmp)]
+#![forbid(clippy::indexing_slicing)]
+#![forbid(clippy::unwrap_used)]
+#![forbid(clippy::as_conversions)]
+#![forbid(clippy::arithmetic_side_effects)]
+#![forbid(clippy::integer_division)]
+#![forbid(clippy::expect_used)]
+#![forbid(clippy::unreachable)]
+#![forbid(clippy::todo)]
+#![forbid(clippy::float_cmp)]
 #![forbid(unsafe_code)]
 
 use crate::impl_ws_connection;
@@ -507,7 +507,7 @@ impl_ws_connection! {
     }
     /// Test-only access to the EMA span used for the resend/send proxy.
     #[cfg(test)]
-    pub(crate) fn f_resend_share_alpha(&self) -> f64 {
+    pub(crate) fn f_resend_share_alpha(&self) -> f32 {
         self.resend_share.f_alpha()
     }
     /// Test-only access to the smoothed RTT.
