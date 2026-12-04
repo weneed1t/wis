@@ -2,7 +2,9 @@
 
 #![allow(clippy::unwrap_used)]
 
-use crate::t5connecta::{PayloadErr, RecvOutcome, SendKind, SendOutcome, SendResult};
+use crate::t5connecta::{
+    PayloadErr, RecvOutcome, SendKind, SendOutcome, SendResult, WakeDeadline, WakeState,
+};
 use crate::t5coon_d3_rand::FakeMode;
 use crate::tests::harness_test::{TestConn, test_connection_with_fresh_handshake};
 use crate::w1types::{MyRole, WTypeErr};
@@ -117,7 +119,7 @@ fn send_result_classifies_nothing_fake_and_real() {
         sent_len: 7,
         is_fake: false,
         sent_kind: SendKind::Data,
-        next_resend_at: Some(1.5),
+        reported_next_resend_at: Some(1.5),
     };
 
     let nothing = SendResult::Nothing;
@@ -153,7 +155,7 @@ fn send_result_classifies_nothing_fake_and_real() {
                 sent_len: 0,
                 is_fake: false,
                 sent_kind: SendKind::Fback,
-                next_resend_at: None,
+                reported_next_resend_at: None,
             }
         })),
         SendResult::FakeSent(_)
@@ -166,15 +168,13 @@ fn send_outcome_exposes_public_fields() {
         sent_len: 42,
         is_fake: false,
         sent_kind: SendKind::Resending,
-        next_resend_at: Some(12.5),
-        //secwake: Some(3.0),
+        reported_next_resend_at: Some(12.5),
     };
 
     assert_eq!(outcome.sent_len, 42);
     assert!(!outcome.is_fake);
     assert_eq!(outcome.sent_kind, SendKind::Resending);
-    assert_eq!(outcome.next_resend_at, Some(12.5));
-    //  assert_eq!(outcome.secwake, Some(3.0));
+    assert_eq!(outcome.reported_next_resend_at, Some(12.5));
 }
 
 #[test]
@@ -186,14 +186,74 @@ fn recv_outcome_defaults_to_no_work_and_reports_flags() {
     assert!(outcome.handshake_progressed);
     assert!(!outcome.fback_processed);
     assert!(!outcome.missing_packet_detected);
-    assert!(!outcome.file_splitter_has_send_data);
-    // assert_eq!(outcome.secwake, None);
 
     outcome.fback_processed = true;
     outcome.missing_packet_detected = true;
-    outcome.file_splitter_has_send_data = true;
 
     assert!(outcome.fback_processed);
     assert!(outcome.missing_packet_detected);
-    assert!(outcome.file_splitter_has_send_data);
+}
+
+#[test]
+fn wake_deadline_and_state_are_the_single_scheduling_contract() {
+    assert!(WakeDeadline::None.is_none());
+    assert!(!WakeDeadline::None.is_overdue());
+    assert_eq!(WakeDeadline::None.is_some(), f32::INFINITY);
+
+    assert!(!WakeDeadline::Some(1.5).is_none());
+    assert!(!WakeDeadline::Some(1.5).is_overdue());
+    assert_eq!(WakeDeadline::Some(1.5).is_some(), 1.5);
+
+    assert!(!WakeDeadline::Overdue.is_none());
+    assert!(WakeDeadline::Overdue.is_overdue());
+    assert_eq!(WakeDeadline::Overdue.is_some(), 0.0);
+
+    let states = [
+        WakeState {
+            fback: WakeDeadline::None,
+            resend: WakeDeadline::None,
+            send: false,
+        },
+        WakeState {
+            fback: WakeDeadline::Overdue,
+            resend: WakeDeadline::None,
+            send: false,
+        },
+        WakeState {
+            fback: WakeDeadline::None,
+            resend: WakeDeadline::Some(0.0),
+            send: false,
+        },
+        WakeState {
+            fback: WakeDeadline::None,
+            resend: WakeDeadline::None,
+            send: true,
+        },
+    ];
+    assert!(!states[0].has_work());
+    assert!(states[1].has_work());
+    assert!(states[2].has_work());
+    assert!(states[3].has_work());
+
+    for fback in [
+        WakeDeadline::None,
+        WakeDeadline::Some(0.0),
+        WakeDeadline::Overdue,
+    ] {
+        for resend in [
+            WakeDeadline::None,
+            WakeDeadline::Some(2.0),
+            WakeDeadline::Overdue,
+        ] {
+            for send in [false, true] {
+                let state = WakeState {
+                    fback,
+                    resend,
+                    send,
+                };
+                let expected = send || !fback.is_none() || !resend.is_none();
+                assert_eq!(state.has_work(), expected);
+            }
+        }
+    }
 }

@@ -250,7 +250,9 @@ pub enum SendKind {
     Resending,
 }
 
-/// Result of building and delivering one outbound packet.
+/// Report of one outbound packet built and delivered by the current call.
+///
+/// This is not a flow-control signal. Scheduling decisions belong to `next_wake_in()`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SendOutcome {
     /// Number of valid bytes in the connection's non-allocating send buffer.
@@ -262,19 +264,12 @@ pub struct SendOutcome {
     pub is_fake: bool,
     /// Send path that produced the packet.
     pub sent_kind: SendKind,
-    /// Absolute effective time of the next retransmission, when the packet is reliable.
+    /// Report-only absolute effective time of the next retransmission, when the packet
+    /// is reliable. Do not use this field for flow control; call `next_wake_in()`.
     ///
     /// This includes `sleep_time_fback` and `rto_noise_filtering`; the raw RTO stored
     /// in `wait_queue` includes neither.
-    pub next_resend_at: Option<f64>,
-    //deprecated
-    // Relative time until the caller should wake this connection again.
-    //
-    // The value is `max(0.0, earliest_deadline - current_time)` in the same units as
-    // `current_time`. `Some(0.0)` means work is already due and the caller should
-    // continue or yield immediately; the library never loops or sleeps internally.
-    // `None` means this send path did not schedule a wake.
-    //pub secwake: Option<f64>,
+    pub reported_next_resend_at: Option<f64>,
 }
 
 /// Public result of a send/resend/fback call.
@@ -637,8 +632,7 @@ impl_ws_connection! {
             sent_len,
             is_fake: sp.is_fake,
             sent_kind: what_should_send.send_kind(),
-            next_resend_at: None,
-           // secwake: None,
+            reported_next_resend_at: None,
         })
     }
 

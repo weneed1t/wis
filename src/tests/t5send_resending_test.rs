@@ -16,11 +16,11 @@ use std::rc::Rc;
 use crate::t1dumb_srct::{DumpEnc, DumpEndCrypt, DumpNonser};
 use crate::t1fields::{crypt, get_counter, get_headbyte};
 use crate::t5conn_new::UnconfirmedPacket;
-use crate::t5connecta::{SendKind, SendOutcome, SendResult};
+use crate::t5connecta::{SendKind, SendOutcome, SendResult, WakeDeadline};
 use crate::t5coon_d3_rand::FakeMode;
 use crate::tests::harness_test::{
-    TestConn, test_connection, test_connection_with_random, test_connection_with_sleep_time_fback,
-    test_connection_with_timing, test_param,
+    TestConn, test_connection, test_connection_with_fresh_handshake, test_connection_with_random,
+    test_connection_with_sleep_time_fback, test_connection_with_timing, test_param,
 };
 use crate::w1types::{Cryptlag, EncWis, MyRole, PackType, PackTypeGroup, WTypeErr};
 use crate::w1utils::Ema;
@@ -126,13 +126,12 @@ fn queue_entry(conn: &mut TestConn, ctr: u64) -> Option<(f32, UnconfirmedPacket)
         .map(|(_, p_order, packet)| (p_order, packet))
 }
 
-fn expected_outcome(sent_len: usize, is_fake: bool, p_order: f32, _secwake: f32) -> SendResult {
+fn expected_outcome(sent_len: usize, is_fake: bool, p_order: f32) -> SendResult {
     SendResult::from_outcome(SendOutcome {
         sent_len,
         is_fake,
         sent_kind: SendKind::Resending,
-        next_resend_at: Some(f64::from(p_order)),
-        //  secwake: Some(f64::from(secwake)),
+        reported_next_resend_at: Some(f64::from(p_order)),
     })
 }
 
@@ -250,12 +249,10 @@ fn one_due_real_packet_is_resent_with_same_counter() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].len(), outcome.sent_len);
     assert_callback_packet(&conn, 0, &sent[0], false, &payload);
-    assert_eq!(outcome.next_resend_at, Some(f64::from(NOW + latency_after)));
-    // assert_eq!(
-    //      outcome.secwake,
-    //     Some(f64::from(latency_after)),
-    //     "the only reinserted packet is the next deadline"
-    // );
+    assert_eq!(
+        outcome.reported_next_resend_at,
+        Some(f64::from(NOW + latency_after))
+    );
     assert_eq!(conn.network_latency(), latency_after);
     assert_eq!(conn.my_ctr_data(), data_before);
     assert_eq!(conn.prealoc_buf_wait_queue.capacity(), buffer_capacity);
@@ -306,7 +303,7 @@ fn resend_due_uses_p_order_plus_sleep_time_fback() {
         .unwrap();
     assert_eq!(callbacks, 1);
     assert_eq!(
-        outcome.next_resend_at,
+        outcome.reported_next_resend_at,
         Some(f64::from(70.0 + latency_after + SLEEP))
     );
     assert_eq!(conn.network_latency(), latency_after);
@@ -355,7 +352,7 @@ fn resend_due_uses_p_order_plus_sleep_and_noise_filtering() {
         .unwrap();
     assert_eq!(callbacks, 1);
     assert_eq!(
-        outcome.next_resend_at,
+        outcome.reported_next_resend_at,
         Some(f64::from(75.0 + latency_after + SLEEP + NOISE))
     );
     assert_eq!(conn.network_latency(), latency_after);
@@ -366,7 +363,7 @@ fn resend_due_uses_p_order_plus_sleep_and_noise_filtering() {
 }
 
 #[test]
-fn resend_secwake_uses_the_earliest_remaining_packet() {
+fn resend_next_wake_uses_the_earliest_remaining_packet() {
     let mut conn = new_conn();
     let latency_after = backed_off_latency(&conn, conn.network_latency());
     push_packet(&mut conn, 0, NOW - 1.0, 0, 0, true);
@@ -386,12 +383,15 @@ fn resend_secwake_uses_the_earliest_remaining_packet() {
         .unwrap();
 
     assert_eq!(callbacks, 1);
-    assert_eq!(outcome.next_resend_at, Some(f64::from(NOW + latency_after)));
-    // assert_eq!(
-    //     outcome.secwake,
-    //     Some(1.0),
-    //     "the non-due packet at +1 is earlier than the reinserted packet"
-    // );
+    assert_eq!(
+        outcome.reported_next_resend_at,
+        Some(f64::from(NOW + latency_after))
+    );
+    assert_eq!(
+        conn.next_wake_in(NOW).resend,
+        WakeDeadline::Some(1.0),
+        "the non-due packet at +1 is earlier than the reinserted packet"
+    );
 }
 
 #[test]
@@ -451,12 +451,15 @@ fn multiple_due_packets_keep_order_and_return_last_hint() {
     assert_callback_packet(&conn, 0, &sent[0], true, &[]);
     assert_callback_packet(&conn, 2, &sent[1], false, &[0x5A, 0x5A, 0x5A]);
     assert_callback_packet(&conn, 4, &sent[2], true, &[]);
-    assert_eq!(outcome.next_resend_at, Some(f64::from(expected_hint)));
-    // assert_eq!(
-    //     outcome.secwake,
-    //     Some(f64::from(latency_after)),
-    //    "secwake must use the earliest remaining deadline"
-    // );
+    assert_eq!(
+        outcome.reported_next_resend_at,
+        Some(f64::from(expected_hint))
+    );
+    assert_eq!(
+        conn.next_wake_in(NOW).resend,
+        WakeDeadline::Some(latency_after),
+        "the unified wake API uses the earliest remaining deadline"
+    );
     assert!(outcome.is_fake);
     assert_eq!(outcome.sent_len, data_overhead(&conn));
 
@@ -542,7 +545,10 @@ fn callback_failure_keeps_the_current_packet_and_retry_finishes() {
     assert_eq!(queue_entry(&mut conn, 4).unwrap().1.attempts, 0);
     assert_eq!(conn.network_latency(), latency_first);
     assert_eq!(conn.network_unstability(), expected_unstability(&conn, 1));
-    assert_eq!(conn.next_wake_in(NOW), Some(0.0));
+    assert!(matches!(
+        conn.next_wake_in(NOW).resend,
+        WakeDeadline::Overdue | WakeDeadline::Some(0.0)
+    ));
 
     let mut retry = Vec::new();
     let outcome = conn
@@ -567,14 +573,9 @@ fn callback_failure_keeps_the_current_packet_and_retry_finishes() {
     assert_eq!(queue_entry(&mut conn, 2).unwrap().1.attempts, 1);
     assert_eq!(queue_entry(&mut conn, 4).unwrap().1.attempts, 1);
     assert_eq!(
-        outcome.next_resend_at,
+        outcome.reported_next_resend_at,
         Some(f64::from(NOW + latency_second))
     );
-    // assert_eq!(
-    //     outcome.secwake,
-    //     Some(f64::from(latency_first)),
-    //     "the already reinserted packet is now the earliest deadline"
-    // );
 }
 
 #[test]
@@ -596,12 +597,15 @@ fn callback_failure_at_first_leaves_the_queue_untouched() {
     assert_eq!(scan_wait(&mut conn), before);
     assert_eq!(conn.network_latency(), latency_before);
     assert_eq!(conn.network_unstability(), 0.0);
-    assert_eq!(conn.next_wake_in(NOW), Some(0.0));
+    assert!(matches!(
+        conn.next_wake_in(NOW).resend,
+        WakeDeadline::Overdue | WakeDeadline::Some(0.0)
+    ));
 }
 
 #[test]
 fn empty_and_not_due_queues_return_none_without_changes() {
-    let mut conn = new_conn();
+    let mut conn = test_connection_with_fresh_handshake(MyRole::Initiator, 3001);
     let mut callbacks = 0usize;
     assert!(
         conn.send_resending(
@@ -614,7 +618,11 @@ fn empty_and_not_due_queues_return_none_without_changes() {
         .unwrap()
         .is_nothing()
     );
-    assert_eq!(conn.next_wake_in(NOW), None);
+    let wake = conn.next_wake_in(NOW);
+    assert_eq!(wake.fback, WakeDeadline::None);
+    assert_eq!(wake.resend, WakeDeadline::None);
+    assert!(!wake.send);
+    assert!(!wake.has_work());
 
     push_packet(&mut conn, 0, NOW + 1.0, 0, 2, false);
     let before = scan_wait(&mut conn);
@@ -632,8 +640,8 @@ fn empty_and_not_due_queues_return_none_without_changes() {
     assert_eq!(callbacks, 0);
     assert_eq!(scan_wait(&mut conn), before);
     assert_eq!(
-        conn.next_wake_in(NOW),
-        Some(1.0),
+        conn.next_wake_in(NOW).resend,
+        WakeDeadline::Some(1.0),
         "a not-due queue must still re-arm the external timer"
     );
 }
@@ -1065,9 +1073,10 @@ fn check_matrix_case(
         latency_after,
         &context,
     );
-    let has_wake =
-        !conn.wait_queue.is_empty() || !conn.fback_queue.try_borrow().unwrap().is_empty();
-    assert_eq!(conn.next_wake_in(NOW).is_some(), has_wake, "{context}");
+    let has_wake = !conn.wait_queue.is_empty()
+        || !conn.fback_queue.try_borrow().unwrap().is_empty()
+        || conn.file_splitter.i_have_some_send();
+    assert_eq!(conn.next_wake_in(NOW).has_work(), has_wake, "{context}");
 }
 
 struct MatrixParams {
@@ -1105,7 +1114,6 @@ fn expected_matrix(params: MatrixParams) -> Result<SendResult, WTypeErr> {
         sent_len,
         params.is_fake,
         NOW + params.latency_after,
-        params.latency_after,
     ))
 }
 

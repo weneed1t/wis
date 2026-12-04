@@ -201,18 +201,12 @@ fn read_file_bytes(body: &[u8], len: usize) -> Vec<u8> {
     out
 }
 
-fn expected_outcome(
-    sent_len: usize,
-    is_fake: bool,
-    next_resend_at: f32,
-    _secwake: f64,
-) -> SendResult {
+fn expected_outcome(sent_len: usize, is_fake: bool, reported_next_resend_at: f32) -> SendResult {
     SendResult::from_outcome(crate::t5connecta::SendOutcome {
         sent_len,
         is_fake,
         sent_kind: SendKind::Data,
-        next_resend_at: Some(f64::from(next_resend_at)),
-        // secwake: Some(secwake),
+        reported_next_resend_at: Some(f64::from(reported_next_resend_at)),
     })
 }
 
@@ -409,14 +403,9 @@ fn real_packet_consumes_file_and_stores_exact_payload() {
     );
     assert_eq!(
         outcome,
-        expected_outcome(
-            outcome.sent_len,
-            false,
-            NOW + conn.network_latency(),
-            conn.next_resend_in(NOW).unwrap(),
-        )
-        .into_outcome()
-        .unwrap()
+        expected_outcome(outcome.sent_len, false, NOW + conn.network_latency())
+            .into_outcome()
+            .unwrap()
     );
 }
 
@@ -859,12 +848,5 @@ fn expected_matrix(
     } else {
         overhead + remaining.min(free)
     };
-    // `WaitFree::One` already has older entries with priority 0.0, so the earliest
-    // wake is already due. Otherwise the newly pushed packet is the only entry.
-    let secwake = if matches!(wait_free, WaitFree::One) {
-        0.0
-    } else {
-        f64::from(p_order) - f64::from(NOW)
-    };
-    Ok(expected_outcome(sent_len, is_fake, p_order, secwake))
+    Ok(expected_outcome(sent_len, is_fake, p_order))
 }

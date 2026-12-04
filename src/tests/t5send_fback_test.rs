@@ -114,8 +114,7 @@ fn expected_outcome(sent_len: usize, is_fake: bool) -> SendResult {
         sent_len,
         is_fake,
         sent_kind: SendKind::Fback,
-        next_resend_at: None,
-        // secwake: None,
+        reported_next_resend_at: None,
     })
 }
 
@@ -143,11 +142,7 @@ fn real_fback_serializes_exact_bytes_and_clears_queue() {
         assert_eq!(outcome.sent_len, overhead + expected_len, "state={state:?}");
         assert!(!outcome.is_fake, "state={state:?}");
         assert_eq!(outcome.sent_kind, SendKind::Fback, "state={state:?}");
-        assert_eq!(outcome.next_resend_at, None, "state={state:?}");
-        //assert_eq!(
-        //     outcome.secwake, None,
-        //    "fback is best-effort and must not schedule a wake, state={state:?}"
-        // );
+        assert_eq!(outcome.reported_next_resend_at, None, "state={state:?}");
         assert_eq!(
             fback_counter_type_bit(&conn),
             PackType::Fback.sate_to_bit(),

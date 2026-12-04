@@ -177,6 +177,12 @@ pub struct WsConnection<
     /// Access it only through `try_borrow` / `try_borrow_mut`, and reset a consumed
     /// batch through `WSFbackQueue::clear()`.
     pub(crate) fback_queue: Rc<RefCell<WSFbackQueue<f32>>>,
+    /// Whether the next fback batch must be sent without waiting for the normal hold
+    /// time because a gap was detected with `instant_feedback_on_packet_loss`.
+    ///
+    /// Set by `recv_data`; cleared only after a real fback is accepted and the queue is
+    /// cleared. It is an internal scheduling input for `next_wake_in`.
+    pub(crate) fback_immediate: bool,
     /// Holds pre-authentication packets that failed decryption during an unfinished
     /// handshake, so they can be retried after the new key is installed.
     ///
@@ -440,6 +446,7 @@ impl_ws_connection! {
                 connect_param.maximum_length_queue_unconfirmed_packages(),
             ),
             fback_queue,
+            fback_immediate: false,
             completed_files: VecDeque::new(),
             ctrs,
             incoming_data_seen: false,

@@ -10,6 +10,8 @@
 #![allow(clippy::todo)]
 
 use super::t5recv_helpers::*;
+use crate::t5connecta::WakeDeadline;
+use crate::t5coon_d3_rand::FakeMode;
 use crate::tests::harness_test::{
     test_connection_with_fresh_handshake_and_timing,
     test_connection_with_fresh_handshake_and_timing_instant_feedback,
@@ -117,18 +119,20 @@ fn recv_data_reports_relative_fback_deadline_without_noise() {
         conn.fback_queue.try_borrow().unwrap().first_p_in_queue(),
         Some(NOW)
     );
-    //assert_eq!(outcome.secwake, Some(f64::from(SLEEP)));
-    assert_eq!(conn.next_fback_in(NOW), Some(f64::from(SLEEP)));
-    assert_eq!(conn.next_fback_in(NOW + 5.0), Some(f64::from(SLEEP - 5.0)));
+    assert_eq!(conn.next_wake_in(NOW).fback, WakeDeadline::Some(SLEEP));
     assert_eq!(
-        conn.next_fback_in(NOW + SLEEP),
-        Some(0.0),
+        conn.next_wake_in(NOW + 5.0).fback,
+        WakeDeadline::Some(SLEEP - 5.0)
+    );
+    assert_eq!(
+        conn.next_wake_in(NOW + SLEEP).fback,
+        WakeDeadline::Some(0.0),
         "the noise guard must not delay fback"
     );
 }
 
 #[test]
-fn gap_with_instant_feedback_reports_immediate_secwake() {
+fn gap_with_instant_feedback_reports_missing_packet_without_changing_fback_deadline() {
     const SLEEP: f32 = 20.0;
     let mut conn = test_connection_with_fresh_handshake_and_timing_instant_feedback(
         MyRole::Initiator,
@@ -145,11 +149,62 @@ fn gap_with_instant_feedback_reports_immediate_secwake() {
 
     let outcome = conn.recv_data(parsed).unwrap();
     assert!(outcome.missing_packet_detected);
-    // assert_eq!(outcome.secwake, Some(0.0));
     assert_eq!(
-        conn.next_fback_in(NOW),
-        Some(f64::from(SLEEP)),
-        "the helper still reports the normal fback deadline"
+        conn.next_wake_in(NOW).fback,
+        WakeDeadline::Some(0.0),
+        "instant feedback makes the fback batch immediately due"
+    );
+
+    let fake = conn
+        .send_fback(FakeMode::Fake, |_gate| Ok(()), NOW)
+        .unwrap();
+    assert!(fake.is_fake());
+    assert_eq!(
+        conn.next_wake_in(NOW).fback,
+        WakeDeadline::Some(0.0),
+        "a fake fback must not clear the immediate request or the queue"
+    );
+
+    let real = conn
+        .send_fback(FakeMode::Real, |_gate| Ok(()), NOW)
+        .unwrap();
+    assert!(real.is_sent());
+    assert_eq!(
+        conn.next_wake_in(NOW).fback,
+        WakeDeadline::None,
+        "a successful real fback clears both the queue and the immediate request"
+    );
+}
+
+#[test]
+fn filling_gap_clears_immediate_feedback_request() {
+    const SLEEP: f32 = 20.0;
+    let mut conn = test_connection_with_fresh_handshake_and_timing_instant_feedback(
+        MyRole::Initiator,
+        1000,
+        SLEEP,
+        5.0,
+        true,
+    );
+    install_new_key(&mut conn, &NEW_KEY, None);
+    let topology = one_topology();
+
+    let mut later = build_packet(2, PackType::Data, true, false, false, false, &NEW_KEY, &[]);
+    let info = parse_info(&mut later, &topology, 0, 1);
+    conn.recv_data(parsed_from(&mut later, &topology, info))
+        .unwrap();
+    assert_eq!(conn.next_wake_in(NOW).fback, WakeDeadline::Some(0.0));
+
+    let mut first = build_packet(0, PackType::Data, true, false, false, false, &NEW_KEY, &[]);
+    let info = parse_info(&mut first, &topology, 0, 1);
+    conn.recv_data(parsed_from(&mut first, &topology, info))
+        .unwrap();
+
+    assert!(!conn.udp_queue.gap_in_queue());
+    assert_eq!(
+        conn.next_wake_in(NOW).fback,
+        WakeDeadline::Some(SLEEP),
+        "a filled gap removes the immediate override and restores the normal hold time"
     );
 }
 
@@ -408,7 +463,7 @@ fn handshake_file_is_consumed_only_after_authentication() {
         .unwrap();
 
     assert!(outcome.handshake_progressed);
-    assert!(outcome.file_splitter_has_send_data);
+    assert!(passive.next_wake_in(NOW).send);
     assert!(!passive.handshake_is_end());
     assert_eq!(passive.ctrs.frend_data, 0);
     assert!(passive.file_splitter.i_have_some_send());

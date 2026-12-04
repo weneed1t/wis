@@ -4,10 +4,9 @@
 //!
 //! # Wake contract
 //!
-//! The caller owns the timer. `next_wake_in(now)` watches both the resend and fback
-//! queues and returns a relative duration; `next_resend_in(now)` and
-//! `next_fback_in(now)` identify the due path. `secwake` is a convenience hint from the
-//! call that just ran. `Some(0.0)` means continue or yield immediately; the library
+//! The caller owns the timer. `next_wake_in(now)` is the single scheduling API: it
+//! reports the resend and fback deadlines, plus whether outgoing file data is ready.
+//! A deadline is either absent, still in the future, or already overdue. The library
 //! never runs an internal timer loop, thread, sleep, or yield.
 //!
 //! # Transport contract
@@ -41,11 +40,71 @@ use crate::w1types::{
 };
 use crate::w1types::{PackAddedStatus, WSQueueState, WTypeErr};
 use std::rc::Rc;
+/// Relative resend/fback deadline reported by [`WakeState`].
+///
+/// `None` means there is no deadline. `Some(seconds)` is a non-negative remaining
+/// time. `Overdue` means the deadline has already passed and the corresponding path
+/// should run immediately.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WakeDeadline {
+    /// No pending deadline.
+    None,
+    /// Remaining time in seconds, always non-negative.
+    Some(f32),
+    /// The deadline has passed.
+    Overdue,
+}
+
+impl WakeDeadline {
+    /// Whether no deadline is pending.
+    pub fn is_none(self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// Whether the deadline has already passed.
+    pub fn is_overdue(self) -> bool {
+        matches!(self, Self::Overdue)
+    }
+
+    /// Remaining seconds for `Some`, `0.0` for `Overdue`, and infinity for `None`.
+    ///
+    /// This is a convenience accessor. Match on the enum when the exact state matters.
+    pub fn is_some(self) -> f32 {
+        match self {
+            Self::Some(seconds) => seconds,
+            Self::Overdue => 0.0,
+            Self::None => f32::INFINITY,
+        }
+    }
+}
+
+/// One scheduling snapshot for the caller.
+///
+/// This is the only flow-control signal. `send` means outgoing file data is ready;
+/// `fback` and `resend` report the two timer paths. `has_work` is true when any path
+/// needs attention.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WakeState {
+    /// Deadline for sending the current fback batch.
+    pub fback: WakeDeadline,
+    /// Deadline for retransmitting the earliest wait-queue packet.
+    pub resend: WakeDeadline,
+    /// Whether the file splitter has outgoing data ready for `send_data`.
+    pub send: bool,
+}
+
+impl WakeState {
+    /// Whether any send, resend, or fback work is pending.
+    pub fn has_work(&self) -> bool {
+        self.send || !self.fback.is_none() || !self.resend.is_none()
+    }
+}
+
 /// Result of processing one inbound packet.
 ///
-/// Completed user files are not returned here. Pull them with `get_files()` so
-/// that files completed outside a `recv_data` call (for example during deferred
-/// replay) use the same delivery path.
+/// This is a report of work done by the current call. It is not a flow-control signal;
+/// use [`WakeState`] / `next_wake_in()` to decide what to do next. Completed user files
+/// are pulled separately with `get_files()`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RecvOutcome {
     /// Whether the handshake state advanced during this call.
@@ -54,16 +113,6 @@ pub struct RecvOutcome {
     pub fback_processed: bool,
     /// Whether fback processing detected a missing data packet.
     pub missing_packet_detected: bool,
-    /// Whether the file splitter still has outgoing file data.
-    pub file_splitter_has_send_data: bool,
-    //derrecated
-    // Relative time until the next fback deadline.
-    //
-    // The value is `max(0.0, first_arrival + sleep_time_fback - current_time)` in the
-    // same units as `current_time`. A gap with instant feedback reports `Some(0.0)`.
-    // `None` means no fback wake is pending. The library never loops or sleeps
-    // internally.
-    //pub secwake: Option<f64>,
 }
 
 #[macro_export]
@@ -105,8 +154,9 @@ impl_ws_connection! {
     /// a real packet; fake packets and every error path abort the tentative read. On
     /// callback error the wait queue entry is removed, and the file splitter, counter,
     /// handshake, and EMA are unchanged. Fake packets never commit file progress.
-    /// `next_resend_at` and `secwake` use the priority actually stored by the queue,
-    /// which may be promoted to an older packet's deadline.
+    /// `reported_next_resend_at` uses the priority actually stored by the queue, which
+    /// may be promoted to an older packet's deadline. It is a report only; use
+    /// `next_wake_in()` for scheduling.
     pub fn send_data<F>(
         &mut self,
         fake_mode: FakeMode,
@@ -180,10 +230,9 @@ impl_ws_connection! {
         self.advance_handshake_after_empty_file()?;
 
         self.record_send();
-        outcome.next_resend_at = Some(f64::from(
+        outcome.reported_next_resend_at = Some(f64::from(
             self.effective_resend_deadline(applied_p_order),
         ));
-        //outcome.secwake = self.next_resend_in(curent_time);
         Ok(SendResult::from_outcome(outcome))
     }
 
@@ -233,44 +282,59 @@ impl_ws_connection! {
             + self.connect_param().rto_noise_filtering()
     }
 
-    /// Relative time until the earliest wait-queue packet may be resent.
+    /// Relative deadline for the earliest wait-queue packet, as an internal helper.
     ///
     /// The scan uses the queue's earliest applied `p_order`. `WSWaitQueue::push`
     /// promotes a smaller requested priority to the current maximum, so this is the
     /// actual deadline of the oldest packet, not necessarily the newest request.
-    /// `None` means the wait queue is empty; a past deadline is clamped to `Some(0.0)`.
-    pub fn next_resend_in(&self, now: f32) -> Option<f64> {
-        let (_, p_order) = self.wait_queue.min_elem_id_and_p()?;
-        let deadline = f64::from(self.effective_resend_deadline(p_order));
-        Some((deadline - f64::from(now)).max(0.0))
+    fn next_resend_in(&self, now: f32) -> WakeDeadline {
+        let Some((_, p_order)) = self.wait_queue.min_elem_id_and_p() else {
+            return WakeDeadline::None;
+        };
+        let deadline = self.effective_resend_deadline(p_order);
+        if deadline < now {
+            WakeDeadline::Overdue
+        } else {
+            WakeDeadline::Some(deadline - now)
+        }
     }
 
-    /// Relative time until the current fback batch should be sent.
+    /// Relative deadline for the current fback batch, as an internal helper.
     ///
     /// The deadline is based on the first packet that arrived in the current batch:
     /// `first_p_in_queue + sleep_time_fback`. Later arrivals do not move it, and
-    /// `rto_noise_filtering` is deliberately not added. `None` means the fback queue
-    /// is empty; a past deadline is clamped to `Some(0.0)`.
-    pub fn next_fback_in(&self, now: f32) -> Option<f64> {
+    /// `rto_noise_filtering` is deliberately not added. A gap detected with
+    /// `instant_feedback_on_packet_loss` makes the batch immediately due without
+    /// changing the stored arrival time used by the fback payload.
+    fn next_fback_in(&self, now: f32) -> WakeDeadline {
         // This read-only path never nests another fback borrow. A borrow conflict is
         // treated as "no deadline" instead of panicking.
-        let queue = self.fback_queue.try_borrow().ok()?;
-        let first = queue.first_p_in_queue()?;
-        let deadline = f64::from(first + self.connect_param().sleep_time_fback());
-        Some((deadline - f64::from(now)).max(0.0))
+        let Ok(queue) = self.fback_queue.try_borrow() else {
+            return WakeDeadline::None;
+        };
+        let Some(first) = queue.first_p_in_queue() else {
+            return WakeDeadline::None;
+        };
+        if self.fback_immediate {
+            return WakeDeadline::Some(0.0);
+        }
+        let deadline = first + self.connect_param().sleep_time_fback();
+        if deadline < now {
+            WakeDeadline::Overdue
+        } else {
+            WakeDeadline::Some(deadline - now)
+        }
     }
 
-    /// Relative time until either the resend or the fback queue needs attention.
+    /// Return the single scheduling snapshot for this connection.
     ///
-    /// This is the minimum of [`Self::next_resend_in`] and [`Self::next_fback_in`].
-    /// It is `None` only when both queues are empty. `Some(0.0)` means the caller
-    /// should continue or yield immediately; the library does not run an internal loop.
-    pub fn next_wake_in(&self, now: f32) -> Option<f64> {
-        match (self.next_resend_in(now), self.next_fback_in(now)) {
-            (Some(resend), Some(fback)) => Some(resend.min(fback)),
-            (Some(resend), None) => Some(resend),
-            (None, Some(fback)) => Some(fback),
-            (None, None) => None,
+    /// `fback` and `resend` are relative deadlines. `send` is true when the file
+    /// splitter has outgoing data, so the caller should run `send_data`.
+    pub fn next_wake_in(&self, now: f32) -> WakeState {
+        WakeState {
+            fback: self.next_fback_in(now),
+            resend: self.next_resend_in(now),
+            send: self.file_splitter.i_have_some_send(),
         }
     }
 
@@ -415,7 +479,7 @@ impl_ws_connection! {
     /// Returns the `p_order` actually stored by `WSWaitQueue`. The queue is ordered by
     /// insertion and promotes a smaller priority to the current maximum, so a packet
     /// requested for an earlier deadline may be stored at the later deadline already in
-    /// the queue. Use the returned value for `next_resend_at` and `secwake`; the input
+    /// the queue. Use the returned value for `reported_next_resend_at`; the input
     /// argument is only a request, not necessarily the applied deadline.
     fn push_wait_packet(
         &mut self,
@@ -546,8 +610,8 @@ impl_ws_connection! {
     /// A real fback consumes the queue only after the callback accepts the packet; a
     /// fake fback never consumes it. On callback error the queue, including its first
     /// arrival timestamp, is restored and the fback counter does not advance. Fback
-    /// packets are best-effort, never enter `wait_queue`, and therefore return
-    /// `secwake: None`.
+    /// packets are best-effort and never enter `wait_queue`. The result reports only
+    /// the send that this call performed; scheduling comes from `next_wake_in()`.
     pub fn send_fback<F>(
         &mut self,
         fake_mode: FakeMode,
@@ -646,6 +710,7 @@ impl_ws_connection! {
                     WTypeErr::WorkTimeErr("fback_queue is already borrowed".to_string())
                 })?
                 .clear();
+            self.fback_immediate = false;
         }
         Ok(outcome)
     }
@@ -668,12 +733,13 @@ impl_ws_connection! {
     ///
     /// A successful callback records one EMA resend event; the first success in the
     /// scan also applies the one-scan RTO backoff. Then the packet is removed, its
-    /// attempts are incremented, and it is reinserted under the same counter. If the
-    /// packet was already acknowledged and queue removal returns `None`, it is not
-    /// reinserted; sending that duplicate is a documented stale-snapshot limitation.
-    /// Returns [`SendResult::Nothing`] when no packet is due. `next_resend_at` is the
-    /// effective deadline of the last reinserted packet; `secwake` is the earliest
-    /// remaining deadline after the whole scan.
+    /// attempts are incremented, and it is reinserted under the same counter. The
+    /// snapshot contract guarantees that every packet yielded by `get_elements_to` is
+    /// still present for the matching `remove(ctr)` in the same scan, so a successful
+    /// send is never silently dropped and never produces a duplicate.
+    /// Returns [`SendResult::Nothing`] when no packet is due. `reported_next_resend_at`
+    /// is the effective deadline of the last reinserted packet, for reporting only.
+    /// Use `next_wake_in()` for the next scheduling decision.
     pub fn send_resending<F>(
         &mut self,
         mut send_api: F,
@@ -725,14 +791,9 @@ impl_ws_connection! {
                 )));
             }
             let outcome = self.send_one_resend(*ctr, packet, send_api, curent_time, &mut backed_off)?;
-            if outcome.is_some() {
-                last_reinserted = outcome;
-            }
+            last_reinserted = Some(outcome);
         }
 
-       // if let Some(outcome) = last_reinserted.as_mut() {
-        //    outcome.secwake = self.next_resend_in(curent_time);
-       // }
         Ok(last_reinserted)
     }
 
@@ -741,6 +802,10 @@ impl_ws_connection! {
     /// The queue update happens only after the transport callback accepts the bytes.
     /// A callback failure therefore leaves the current packet with its old attempts and
     /// `p_order`; earlier successful packets in the same scan stay processed.
+    ///
+    /// `packet` came from the snapshot taken by this same `resend_due_packets` call, so
+    /// `wait_queue.remove(ctr)` must find it. A missing entry is an internal invariant
+    /// violation, reported as an error instead of being treated as a successful no-op.
     fn send_one_resend<F>(
         &mut self,
         ctr: u64,
@@ -748,7 +813,7 @@ impl_ws_connection! {
         send_api: &mut F,
         curent_time: f32,
         backed_off: &mut bool,
-    ) -> Result<Option<SendOutcome>, WTypeErr>
+    ) -> Result<SendOutcome, WTypeErr>
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
@@ -773,13 +838,15 @@ impl_ws_connection! {
             *backed_off = true;
         }
 
-        let removed = self
+        let (mut stored, _old_p_order) = self
             .wait_queue
             .remove(ctr)
-            .map_err(|error| WTypeErr::WorkTimeErr(format!("wait_queue.remove({ctr}): {error:?}")))?;
-        let Some((mut stored, _old_p_order)) = removed else {
-            return Ok(None);
-        };
+            .map_err(|error| WTypeErr::WorkTimeErr(format!("wait_queue.remove({ctr}): {error:?}")))?
+            .ok_or_else(|| {
+                WTypeErr::WorkTimeErr(format!(
+                    "wait_queue.remove({ctr}): snapshot invariant violated: packet disappeared during resend scan"
+                ))
+            })?;
 
         stored.attempts = stored
             .attempts
@@ -787,10 +854,10 @@ impl_ws_connection! {
             .ok_or_else(|| WTypeErr::WorkTimeErr("resend attempts overflow".to_string()))?;
         let p_order = curent_time + self.network_latency;
         let applied_p_order = self.push_wait_packet(ctr, p_order, stored)?;
-        outcome.next_resend_at = Some(f64::from(
+        outcome.reported_next_resend_at = Some(f64::from(
             self.effective_resend_deadline(applied_p_order),
         ));
-        Ok(Some(outcome))
+        Ok(outcome)
     }
 }
 
