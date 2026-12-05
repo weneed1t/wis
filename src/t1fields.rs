@@ -690,19 +690,41 @@ pub fn get_counter(
         //resulting in the packet being identified as a damaged packet, thanks to the tag field.
 
         //                     older bytes       ctr_ pack
-        let real_countr = (countr & (!max_cap)) | pack_ctr;
+        let mut real_countr = (countr & (!max_cap)) | pack_ctr;
         // A packet may arrive slightly out of order, so a smaller compact counter is
         // not automatically a wraparound. Only add the next counter epoch when the
         // backward distance is larger than half of the compact-counter range. Without
         // this check a packet with counter 0 received after counter 2 would be
         // reconstructed as counter 0 + epoch, which is far outside the reorder window.
         let base_low = countr & max_cap;
+        // A packet may arrive slightly out of order, so a smaller compact counter is
+        // not automatically a wraparound. Only add the next counter epoch when the
+        // backward distance is larger than half of the compact-counter range. Without
+        // this check a packet with counter 0 received after counter 2 would be
+        // reconstructed as counter 0 + epoch, which is far outside the reorder window.
         let wrapped = if pack_ctr < base_low {
             let backward = base_low
                 .checked_sub(pack_ctr)
                 .ok_or_else(|| WTypeErr::WorkTimeErr("counter comparison underflow".to_string()))?;
             backward > (max_cap >> 1)
         } else {
+            // pack_ctr >= base_low: prefer smaller counter when forward distance exceeds half_capacity
+            let forward_dist = pack_ctr.checked_sub(base_low).ok_or(WTypeErr::WorkTimeErr(
+                "unreal state, pack_ctr - base_low underflow".to_string(),
+            ))?;
+
+            let max_plus_one = max_cap.checked_add(1).ok_or(WTypeErr::WorkTimeErr(
+                "unreal state, max_cap + 1 owerflow".to_string(),
+            ))?;
+
+            if forward_dist > (max_cap >> 1) && real_countr >= max_plus_one {
+                real_countr =
+                    real_countr
+                        .checked_sub(max_plus_one)
+                        .ok_or(WTypeErr::WorkTimeErr(
+                            "unreal state, real_countr -=max_plus_one".to_string(),
+                        ))?;
+            }
             false
         };
         return Ok((
