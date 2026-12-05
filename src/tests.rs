@@ -17,6 +17,7 @@ mod t5contracts_test;
 mod t5coon_d3_rand_test;
 mod t5handshake_init_test;
 mod t5head_flags_test;
+mod t5key_swap_test;
 mod t5pack_flds_test;
 mod t5payload_test;
 mod t5recv_commit_test;
