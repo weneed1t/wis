@@ -1,0 +1,89 @@
+unstable_features = true
+
+
+# Specify the Rust edition for the parser (preferably pulled from Cargo.toml, but duplicated here for safety)
+edition = "2024"
+
+# Global maximum line width (standard for most projects)
+max_width = 100
+
+# Width for comments (should be slightly less than the overall max to look nice)
+comment_width = 90
+# Enable comment wrapping (required together with comment_width)
+wrap_comments = true
+
+# Import formatting
+# Group imports into blocks (std, external, self, super)
+group_imports = "StdExternalCrate"
+# Merge nested imports onto one line: use a::{b, c};
+imports_granularity = "Module"
+# Sort imports alphabetically within a block
+reorder_imports = true
+# Sort import list members alphabetically (a::{b, c} -> a::{c, b})
+reorder_imported_names = true
+
+# Style for multi-line binary operators (operator at the start of the line - easier to read)
+binop_separator = "Front"
+
+# Where to place "where" clauses in functions and structs (after parentheses on the same line - compact)
+brace_style = "SameLineWhere"
+
+# Style for control constructs (if, loop) - opening brace on the same line
+control_brace_style = "AlwaysSameLine"
+
+# Formatting of function argument lists
+# "Tall" - standard mode: one argument per line when they don't fit
+fn_params_layout = "Tall"
+
+# Use "small heuristics" - automatically choose line breaks for arrays, call chains, etc.
+# This enables smart settings for array_width, chain_width, and others.
+use_small_heuristics = "Default"
+
+# Trailing commas in multi-line macros (for consistency)
+trailing_comma = "Vertical"
+
+# Format string literals if they are too long
+format_strings = true
+
+# Line breaks in macro bodies
+format_macro_bodies = true
+format_macro_matchers = true
+
+# Do not format nested modules (usually convenient)
+# format_generated_files = false
+
+# Collapse multiple '_' into '..' in tuple patterns (cleaner)
+condense_wildcard_suffixes = true
+
+# Empty function and impl bodies on one line (saves space)
+empty_item_single_line = true
+
+# Add a blank line before the last element in a struct/enum (visually pleasing)
+#empty_item_single_line = true
+# (For version >1.9.0):
+# struct_lit_single_line = true
+# struct_variant_single_line = true
+
+# Add trailing commas in match arms (for clarity)
+match_block_trailing_comma = true
+# Align arrows in match (if enabled, makes code neater)
+match_arm_leading_pipes = "Preserve"
+
+# Indentation for where predicates
+where_single_line = false
+where_predicates_terminal = true
+allow-unwrap-in-tests = true
+# Disable formatting for specified paths (e.g. generated code)
+# ignore = [
+#     "target/",
+#     "src/generated_code.rs",
+#     "tests/compiletests/",
+# ]
+
+# Enable unstable features if you use nightly (optional, for the latest features)
+# unstable_features = true
+# If unstable is enabled, you can add:
+# # Use Rust 2024 style for formatting (when available)
+# style_edition = "2024"
+# # Add indentation in attributes
+# # (other options see documentation)

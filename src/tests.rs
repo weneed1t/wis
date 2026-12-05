@@ -27,4 +27,6 @@ mod t5send_any_pack_test;
 mod t5send_data_test;
 mod t5send_fback_test;
 mod t5send_resending_test;
+mod t5thread_boundary_test;
 mod t5timing_test;
+mod t5watchdog_hard_test;

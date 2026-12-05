@@ -287,7 +287,7 @@ impl_ws_connection! {
     /// The scan uses the queue's earliest applied `p_order`. `WSWaitQueue::push`
     /// promotes a smaller requested priority to the current maximum, so this is the
     /// actual deadline of the oldest packet, not necessarily the newest request.
-    fn next_resend_in(&self, now: f32) -> WakeDeadline {
+    pub(crate) fn next_resend_in(&self, now: f32) -> WakeDeadline {
         let Some((_, p_order)) = self.wait_queue.min_elem_id_and_p() else {
             return WakeDeadline::None;
         };
@@ -306,7 +306,7 @@ impl_ws_connection! {
     /// `rto_noise_filtering` is deliberately not added. A gap detected with
     /// `instant_feedback_on_packet_loss` makes the batch immediately due without
     /// changing the stored arrival time used by the fback payload.
-    fn next_fback_in(&self, now: f32) -> WakeDeadline {
+     pub (crate) fn next_fback_in(&self, now: f32) -> WakeDeadline {
         // This read-only path never nests another fback borrow. A borrow conflict is
         // treated as "no deadline" instead of panicking.
         let Ok(queue) = self.fback_queue.try_borrow() else {

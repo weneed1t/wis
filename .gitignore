@@ -5,8 +5,6 @@
 /.idea
 /.continue
 /.wisdelmaintest
-private.key.asc
-rustfmt.toml
 /.for_agents_medeps
 /.for_agents
 /.for_agents_me
