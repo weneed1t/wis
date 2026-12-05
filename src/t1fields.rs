@@ -646,10 +646,12 @@ pub fn set_counter(
 /// - the flag bit (LSB) indicating packet type (via WPackageType)
 /// selects base counter: countr1 if flag bit is 1, countr2 if 0 — used for packet stream
 /// differentiation reconstructs full counter by combining high bits from base counter
-/// with low bits from packet if reconstructed counter is less than base, assumes
-/// wraparound and adds (max_cap + 1) to handle overflow enables reliable counter recovery
-/// in lossy or out-of-order networks, supporting anti-replay and ordering critical for
-/// protocols using sliding windows or requiring full sequence tracking across restarts
+/// with low bits from packet. A smaller compact value is treated as a normal
+/// out-of-order packet; wraparound is assumed only when the backward distance exceeds
+/// half of the compact-counter range, in which case (max_cap + 1) is added. This enables
+/// reliable counter recovery in lossy or out-of-order networks, supporting anti-replay
+/// and ordering critical for protocols using sliding windows or requiring full sequence
+/// tracking across restarts.
 pub fn get_counter(
     pack: &[u8],
     topology: &PackTopology,
@@ -689,8 +691,22 @@ pub fn get_counter(
 
         //                     older bytes       ctr_ pack
         let real_countr = (countr & (!max_cap)) | pack_ctr;
+        // A packet may arrive slightly out of order, so a smaller compact counter is
+        // not automatically a wraparound. Only add the next counter epoch when the
+        // backward distance is larger than half of the compact-counter range. Without
+        // this check a packet with counter 0 received after counter 2 would be
+        // reconstructed as counter 0 + epoch, which is far outside the reorder window.
+        let base_low = countr & max_cap;
+        let wrapped = if pack_ctr < base_low {
+            let backward = base_low
+                .checked_sub(pack_ctr)
+                .ok_or_else(|| WTypeErr::WorkTimeErr("counter comparison underflow".to_string()))?;
+            backward > (max_cap >> 1)
+        } else {
+            false
+        };
         return Ok((
-            if real_countr < countr {
+            if wrapped {
                 real_countr
                     .checked_add(
                         max_cap

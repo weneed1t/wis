@@ -12,6 +12,7 @@
 #![allow(clippy::unreachable)]
 #![allow(clippy::todo)]
 
+pub(crate) use std::borrow::Cow;
 pub(crate) use std::rc::Rc;
 
 pub(crate) use crate::t0pology::PackTopology;
@@ -27,7 +28,7 @@ pub(crate) use crate::t5connecta::build_head_byte;
 pub(crate) use crate::t5pack_flds::{
     MutCockSuck, get_all_pub_info_of_package, init_all_pack_to_send,
 };
-pub(crate) use crate::t5recv::ParsedPacket;
+pub(crate) use crate::t5recv::{PacketBytes, ParsedPacket};
 pub(crate) use crate::tests::harness_test::{
     TestConn, dummy_deferred_packet, test_connection, test_connection_with_fresh_handshake,
     test_param, test_seeds,
@@ -215,6 +216,7 @@ pub(crate) struct RecvState {
     frend_data: u64,
     frend_fback: u64,
     incoming_data_seen: bool,
+    fback_immediate: bool,
     was_killed: bool,
     peer_kill_received: bool,
     close_request_counter: Option<u64>,
@@ -335,31 +337,20 @@ pub(crate) struct ParsedInfo {
     pub(crate) len: usize,
     pub(crate) ttl: Option<u64>,
     pub(crate) tricky_byte: Option<u8>,
-    pub(crate) counter: u64,
-    pub(crate) pack_type: PackType,
 }
 
-pub(crate) fn parse_info(
-    bytes: &mut [u8],
-    topology: &PackTopology,
-    frend_data: u64,
-    frend_fback: u64,
-) -> ParsedInfo {
+pub(crate) fn parse_info(bytes: &mut [u8], topology: &PackTopology) -> ParsedInfo {
     let seeds = test_seeds();
     let mut crc = <DumpCrcser as Crcser>::new(seeds.crc.as_deref().unwrap()).unwrap();
     let ttl = test_param().ttl_max_start_cost().unwrap();
-    let (identified, len, ttl_value, tricky_byte, pack) =
+    let (identified, len, ttl_value, tricky_byte, _pack) =
         get_all_pub_info_of_package(1000, bytes, topology, Some(&mut crc), Some((&ttl, true)))
             .unwrap();
-    let (counter, pack_type) =
-        t1fields::get_counter(pack, topology, frend_fback, frend_data).unwrap();
     ParsedInfo {
         identified,
         len,
         ttl: ttl_value,
         tricky_byte,
-        counter,
-        pack_type,
     }
 }
 
@@ -369,14 +360,12 @@ pub(crate) fn parsed_from<'a>(
     info: ParsedInfo,
 ) -> ParsedPacket<'a, 'a> {
     ParsedPacket {
-        pack: bytes,
-        topology,
+        pack: PacketBytes::PackRef(bytes),
+        topology: Cow::Borrowed(topology),
         identified: info.identified,
         len: info.len,
         ttl: info.ttl,
         tricky_byte: info.tricky_byte,
-        counter: Some(info.counter),
-        pack_type: Some(info.pack_type),
         current_time: NOW,
     }
 }
@@ -637,6 +626,7 @@ macro_rules! recv_state_body {
             frend_data: $conn.ctrs.frend_data,
             frend_fback: $conn.ctrs.frend_fback,
             incoming_data_seen: $conn.incoming_data_seen,
+            fback_immediate: $conn.fback_immediate,
             was_killed: $conn.was_killed,
             peer_kill_received: $conn.peer_kill_received,
             close_request_counter: $conn.close_request_counter,

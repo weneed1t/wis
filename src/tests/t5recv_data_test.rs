@@ -54,12 +54,7 @@ fn authentication_failure_and_deferred_storage_matrix() {
                         &payload,
                     );
                     let topology = one_topology();
-                    let info = parse_info(
-                        &mut bytes,
-                        &topology,
-                        conn.ctrs.frend_data,
-                        conn.ctrs.frend_fback,
-                    );
+                    let info = parse_info(&mut bytes, &topology);
                     apply_corruption(&mut bytes, &topology, counter, key, corruption);
 
                     let before = recv_state(&mut conn);
@@ -95,7 +90,7 @@ fn deferred_packet_keeps_exact_pre_decryption_bytes() {
         &NEW_KEY,
         &payload,
     );
-    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let info = parse_info(&mut bytes, &topology);
     let pre_decryption = bytes.clone();
 
     let error = conn
@@ -110,7 +105,7 @@ fn deferred_packet_keeps_exact_pre_decryption_bytes() {
     let deferred = queue.take_all();
     assert_eq!(deferred.len(), 1);
     assert_eq!(
-        deferred.first().map(|packet| packet.bytes.as_ref()),
+        deferred.first().map(|packet| packet.pack.as_slice()),
         Some(pre_decryption.as_slice())
     );
 }
@@ -149,7 +144,7 @@ fn key_side_authentication_failure_matrix() {
                     &payload,
                 );
                 let topology = one_topology();
-                let info = parse_info(&mut bytes, &topology, 0, 1);
+                let info = parse_info(&mut bytes, &topology);
                 apply_corruption_keyed(&mut bytes, &topology, counter, key, corruption);
 
                 let before = recv_state_keyed(&mut conn);
@@ -166,5 +161,62 @@ fn key_side_authentication_failure_matrix() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn new_key_packet_with_old_receiver_keeps_counter_candidate_and_state() {
+    for kind in [PacketKind::DataReal, PacketKind::FbackReal] {
+        let context = format!("kind={kind:?}");
+        let mut conn = keyed_connection(MyRole::Initiator, 1000);
+        conn.intermediate_questionable_packages_queue = None;
+        let topology = one_topology();
+        let counter = if kind.is_fback() { 1 } else { 2 };
+
+        // The packet is encrypted with the new key, but this endpoint still has only
+        // the old key. Authentication must fail. The public counter field and its
+        // reconstruction do not depend on which key is installed.
+        let mut bytes = build_keyed_packet(
+            counter,
+            kind.pack_type(),
+            false,
+            false,
+            false,
+            false,
+            &NEW_KEY,
+            &[],
+        );
+        let info = parse_info(&mut bytes, &topology);
+        let before_counter = t1fields::get_counter(
+            &bytes,
+            &topology,
+            conn.ctrs.frend_fback,
+            conn.ctrs.frend_data,
+        )
+        .unwrap();
+        assert_eq!(
+            before_counter,
+            (counter, kind.pack_type()),
+            "{context}: public counter reconstruction"
+        );
+
+        let before = recv_state_keyed(&mut conn);
+        let error = conn
+            .recv_data(parsed_from(&mut bytes, &topology, info))
+            .unwrap_err();
+        assert_eq!(error, auth_error(), "{context}");
+
+        let after_counter = t1fields::get_counter(
+            &bytes,
+            &topology,
+            conn.ctrs.frend_fback,
+            conn.ctrs.frend_data,
+        )
+        .unwrap();
+        assert_eq!(
+            after_counter, before_counter,
+            "{context}: failed authentication must not change counter reconstruction"
+        );
+        assert_eq!(recv_state_keyed(&mut conn), before, "{context}");
     }
 }

@@ -1,10 +1,12 @@
 //! Inbound packet processing: authenticate first, then commit state.
 //!
-//! The public caller parses a packet once with `get_all_pub_info_of_package`, extracts
-//! the compact counter with `get_counter`, and passes the result here as
-//! [`ParsedPacket`]. All values in that structure are still untrusted candidates.
-//! `recv_data` changes counters, close state, queues, or files only after `crypt`
-//! has authenticated the packet.
+//! The public caller parses a packet once with `get_all_pub_info_of_package` and passes
+//! the public metadata here as [`ParsedPacket`]. `recv_data` reconstructs the full
+//! counter from the compact public field and the current committed peer counters with
+//! `get_counter`; the caller never supplies or reconstructs that counter itself. All
+//! values in [`ParsedPacket`] are still untrusted candidates. `recv_data` changes
+//! counters, close state, queues, or files only after `crypt` has authenticated the
+//! packet.
 #![forbid(clippy::indexing_slicing)]
 #![forbid(clippy::unwrap_used)]
 #![forbid(clippy::as_conversions)]
@@ -19,25 +21,74 @@ use crate::impl_ws_connection;
 use crate::t0pology::PackTopology;
 use crate::t1fields;
 use crate::t1queues::WSFbackQueue;
-use crate::t5conn_new::{DeferredPacket, WsConnection};
+use crate::t5conn_new::WsConnection;
 use crate::t5connecta::RecvOutcome;
 use crate::w1types::{
     Crcser, Cryptlag, EncWis, EndCryptStuctor, HandMaker, HeadByteStruct, Identified, Noncer,
     PackType, Randomer, Thrasher, TrickyBMaker, WSQueueState, WTypeErr, WisErr,
 };
+use std::borrow::Cow;
 use std::rc::Rc;
+
+/// Storage for one packet's mutable bytes.
+///
+/// The normal receive path borrows the caller's buffer, so `recv_data` decrypts it in
+/// place without copying. A packet retained in the intermediate queue owns its bytes
+/// instead, because the queue outlives the caller's receive buffer.
+#[derive(Debug)]
+pub enum PacketBytes<'pack> {
+    /// Borrowed packet bytes for the immediate `recv_data` call.
+    PackRef(&'pack mut [u8]),
+    /// Owned packet bytes for an element stored in the intermediate queue.
+    PackBox(Box<[u8]>),
+}
+
+impl PacketBytes<'_> {
+    /// Returns the packet bytes as a shared slice.
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::PackRef(bytes) => bytes,
+            Self::PackBox(bytes) => bytes,
+        }
+    }
+
+    /// Returns the packet bytes as a mutable slice.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::PackRef(bytes) => bytes,
+            Self::PackBox(bytes) => bytes,
+        }
+    }
+}
+
+impl Clone for PacketBytes<'_> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::PackRef(bytes) => Self::PackBox(bytes.to_vec().into_boxed_slice()),
+            Self::PackBox(bytes) => Self::PackBox(bytes.clone()),
+        }
+    }
+}
+
+impl PartialEq for PacketBytes<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
 
 /// One packet whose public fields have already been parsed.
 ///
 /// The packet is **not authenticated**. `recv_data` treats every field as a candidate
 /// until decryption succeeds. The head byte is deliberately absent: it lives inside the
-/// encrypted region and is only read after authentication.
-#[derive(Debug)]
+/// encrypted region and is only read after authentication. The full counter and packet
+/// kind are deliberately absent too: `recv_data` reconstructs them from the compact
+/// public counter and the current committed peer counters.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ParsedPacket<'pack, 'topo> {
-    /// Packet bytes, normally the `pack` value returned by public parsing.
-    pub pack: &'pack mut [u8],
-    /// Topology selected for this packet.
-    pub topology: &'topo PackTopology,
+    /// Packet bytes. Borrowed for the immediate receive path, owned when queued.
+    pub pack: PacketBytes<'pack>,
+    /// Topology selected for this packet. Borrowed for immediate receive, owned when queued.
+    pub topology: Cow<'topo, PackTopology>,
     /// Publicly parsed connection identifiers.
     pub identified: Identified,
     /// Length accepted by public parsing.
@@ -46,12 +97,48 @@ pub struct ParsedPacket<'pack, 'topo> {
     pub ttl: Option<u64>,
     /// Public tricky byte, when configured.
     pub tricky_byte: Option<u8>,
-    /// Read-only reconstructed counter candidate.
-    pub counter: Option<u64>,
-    /// Packet kind reconstructed from the compact counter.
-    pub pack_type: Option<PackType>,
     /// Caller time used to schedule acknowledgements.
     pub current_time: f32,
+}
+
+impl<'pack, 'topo> ParsedPacket<'pack, 'topo> {
+    /// Builds a receive record from the tuple returned by
+    /// `get_all_pub_info_of_package`.
+    pub fn from_public_parse(
+        (identified, len, ttl, tricky_byte, pack): (
+            Identified,
+            usize,
+            Option<u64>,
+            Option<u8>,
+            &'pack mut [u8],
+        ),
+        topology: &'topo PackTopology,
+        current_time: f32,
+    ) -> Self {
+        Self {
+            pack: PacketBytes::PackRef(pack),
+            topology: Cow::Borrowed(topology),
+            identified,
+            len,
+            ttl,
+            tricky_byte,
+            current_time,
+        }
+    }
+
+    /// Converts this record into an owned queue element, replacing the packet bytes
+    /// with the pre-decryption copy retained on authentication failure.
+    pub(crate) fn into_owned_with_bytes(self, bytes: Box<[u8]>) -> ParsedPacket<'static, 'static> {
+        ParsedPacket {
+            pack: PacketBytes::PackBox(bytes),
+            topology: Cow::Owned(self.topology.into_owned()),
+            identified: self.identified,
+            len: self.len,
+            ttl: self.ttl,
+            tricky_byte: self.tricky_byte,
+            current_time: self.current_time,
+        }
+    }
 }
 
 /// Map a queue error to a protocol error without exposing a panic path.
@@ -65,68 +152,61 @@ fn map_wis_err(context: &str, error: WisErr<String, String>) -> WTypeErr {
 impl_ws_connection! {
     /// Process one inbound packet.
     ///
+    /// The full counter and packet kind are reconstructed here with
+    /// `t1fields::get_counter` from the compact public counter and the currently
+    /// committed peer counters. The caller must not supply either value.
+    ///
     /// Authentication is the first mutating boundary. A failed authentication returns a
     /// recoverable `PackageDamaged` warning and, only during an unfinished handshake with
     /// a non-full intermediate queue, retains the untouched packet for a later retry.
+    ///
+    /// Data ordering is deliberate: the packet is inserted into the reorder queue
+    /// first. `ElemIdIsBig` means it was not inserted, so the call returns without an
+    /// fback, counter update, drain, or any other state change. An accepted data packet
+    /// is acknowledged and then updates `frend_data`/`incoming_data_seen` before
+    /// `drain_udp_queue`, because a handshake key install reads those values while the
+    /// drain processes the completed handshake file. An fback updates `frend_fback` only
+    /// after its decrypted payload has been processed successfully.
+    ///
     /// The returned `RecvOutcome` reports only what this call did. Use `next_wake_in()`
     /// for the next scheduling decision.
     pub fn recv_data(
         &mut self,
-        parsed: ParsedPacket<'_, '_>,
+        mut parsed: ParsedPacket<'_, '_>,
     ) -> Result<RecvOutcome, WTypeErr> {
-        let ParsedPacket {
-            pack,
-            topology,
-            identified,
-            len,
-            ttl,
-            tricky_byte,
-            counter,
-            pack_type,
-            current_time,
-        } = parsed;
+        let len = parsed.len;
+        let (counter, pack_type, deferred_bytes, decrypt_result) = {
+            let pack = parsed.pack.as_mut_slice();
+            let pack = pack.get_mut(..len).ok_or_else(|| {
+                WTypeErr::LenSizeErr(format!(
+                    "recv_data: parsed len {len} exceeds packet length"
+                ))
+            })?;
+            let topology = parsed.topology.as_ref();
+            let (counter, pack_type) = t1fields::get_counter(
+                pack,
+                topology,
+                self.ctrs.frend_fback,
+                self.ctrs.frend_data,
+            )?;
 
-        let Some(counter) = counter else {
-            return Err(WTypeErr::CompileFieldsErr(
-                "recv_data: counter candidate is missing".to_string(),
-            ));
+            // Copy before decryption: a backend may mutate the buffer before reporting
+            // a tag failure and `crypt` may restore fields after a failed call.
+            let can_defer = !self.handshake_is_end()
+                && self
+                    .intermediate_questionable_packages_queue
+                    .as_ref()
+                    .is_some_and(|queue| queue.free_space() > 0);
+            let deferred_bytes = can_defer.then(|| pack.to_vec().into_boxed_slice());
+            let decrypt_result = self.decrypt_incoming(pack, topology, pack_type, counter);
+            (counter, pack_type, deferred_bytes, decrypt_result)
         };
-        let Some(pack_type) = pack_type else {
-            return Err(WTypeErr::CompileFieldsErr(
-                "recv_data: packet kind candidate is missing".to_string(),
-            ));
-        };
 
-        let pack = pack.get_mut(..len).ok_or_else(|| {
-            WTypeErr::LenSizeErr(format!(
-                "recv_data: parsed len {len} exceeds packet length"
-            ))
-        })?;
-
-        // Copy before decryption: a backend may mutate the buffer before reporting
-        // a tag failure and `crypt` may restore fields after a failed call.
-        let can_defer = !self.handshake_is_end()
-            && self
-                .intermediate_questionable_packages_queue
-                .as_ref()
-                .is_some_and(|queue| queue.free_space() > 0);
-        let deferred_bytes = can_defer.then(|| pack.to_vec().into_boxed_slice());
-
-        if let Err(error) = self.decrypt_incoming(pack, topology, pack_type, counter) {
+        if let Err(error) = decrypt_result {
             if matches!(error, WTypeErr::PackageDamaged(_))
                 && let Some(bytes) = deferred_bytes
             {
-                let deferred = DeferredPacket {
-                    bytes,
-                    topology: topology.clone(),
-                    identified,
-                    len,
-                    ttl,
-                    tricky_byte,
-                    counter,
-                    pack_type,
-                    current_time,
-                };
+                let deferred = parsed.into_owned_with_bytes(bytes);
                 if let Some(queue) = self.intermediate_questionable_packages_queue.as_mut() {
                     /*This is a deliberate design choice: this queue is intended for packets that
                     could not be decrypted—likely because they arrived before the packets responsible
@@ -142,24 +222,34 @@ impl_ws_connection! {
         }
 
         // From here the packet is authentic. Flags may be validated and then applied.
+        let pack = parsed.pack.as_mut_slice();
+        let topology = parsed.topology.as_ref();
         let head = t1fields::get_headbyte(pack, topology)?;
         Self::validate_received_flags(pack_type, head)?;
 
         let mut outcome = RecvOutcome::default();
         if pack_type.is_fback() {
-            self.recv_fback_packet(pack, topology, counter, head, current_time, &mut outcome)?;
+            self.recv_fback_packet(pack, topology, head, parsed.current_time, &mut outcome)?;
+            if counter > self.ctrs.frend_fback {
+                self.ctrs.frend_fback = counter;
+            }
         } else {
-            self.recv_data_packet(
-                pack,
-                topology,
-                counter,
-                head,
-                current_time,
-                &mut outcome,
-            )?;
+            let accepted =
+                self.recv_data_packet(pack, topology, counter, head, parsed.current_time)?;
+            if !accepted {
+                // The packet is outside the reorder window. It was not inserted, not
+                // acknowledged, and must not change any connection state.
+                return Ok(outcome);
+            }
+
+            if counter > self.ctrs.frend_data {
+                self.ctrs.frend_data = counter;
+            }
+            self.incoming_data_seen = true;
+            self.drain_udp_queue(&mut outcome)?;
         }
 
-       self.fback_immediate =  if self.connect_param().instant_feedback_on_packet_loss()
+        self.fback_immediate = if self.connect_param().instant_feedback_on_packet_loss()
             && self.udp_queue.gap_in_queue()
         {
             outcome.missing_packet_detected = true;
@@ -186,6 +276,20 @@ impl_ws_connection! {
 
 impl_ws_connection! {
     /// Select a key and authenticate one packet.
+    ///
+    /// Fback has no retransmission boundary and therefore always uses the currently
+    /// active key. After a local key switch, a late fback encrypted with the old key is
+    /// deliberately not accepted: fback is best-effort and is not retransmitted, so the
+    /// protocol does not define an old-key fback fallback.
+    ///
+    /// Data is different. Data packets may be retransmitted and can arrive after the
+    /// receiver has installed the new key. `incoming_data_key(counter)` therefore
+    /// selects the old key for counters at or below the incoming old-data boundary and
+    /// the new key for counters above it.
+    ///
+    /// `pack_type` and `counter` are still public candidates until `crypt` succeeds.
+    /// This helper only chooses a key and authenticates the packet in place; it must not
+    /// mutate any connection state.
     fn decrypt_incoming(
         &self,
         pack: &mut [u8],
@@ -231,6 +335,12 @@ impl_ws_connection! {
     }
 
     /// Apply an authenticated data or fake-data packet.
+    ///
+    /// Returns `false` when the reorder queue reports `ElemIdIsBig`. In that case the
+    /// packet was not inserted, is not acknowledged, and no connection state may be
+    /// changed. Returns `true` when the packet was accepted into the reorder queue and
+    /// the fback queue. The caller updates `frend_data`/`incoming_data_seen` and drains
+    /// the reorder queue only after `true`.
     fn recv_data_packet(
         &mut self,
         pack: &[u8],
@@ -238,8 +348,7 @@ impl_ws_connection! {
         counter: u64,
         head: HeadByteStruct,
         current_time: f32,
-        outcome: &mut RecvOutcome,
-    ) -> Result<(), WTypeErr> {
+    ) -> Result<bool, WTypeErr> {
         let payload = t1fields::payload_sls(pack, topology)?;
         let useful = if head.need_trim() {
             let len = crate::w1utils::pad_trim(payload);
@@ -264,16 +373,12 @@ impl_ws_connection! {
         })?;
 
         // A packet outside the reorder window cannot be acknowledged yet. It is
-        // authentic, but it is not committed, so the peer can retransmit it.
+        // authentic, but it is not committed, so the peer can retransmit it. Do not
+        // touch the fback queue or any counter in this case.
         let queue_state = self.udp_queue.insert(reorder_counter, &queued_payload);
         if queue_state == WSQueueState::ElemIdIsBig {
-            return Ok(());
+            return Ok(false);
         }
-
-        if counter > self.ctrs.frend_data {
-            self.ctrs.frend_data = counter;
-        }
-        self.incoming_data_seen = true;
 
         let free = self
             .fback_queue.try_borrow().map_err(|_| WTypeErr::WorkTimeErr("unreal state fback_queue.try_borrow().map_err is borrow ".to_string()))?
@@ -297,7 +402,7 @@ impl_ws_connection! {
             }
         }
 
-        self.drain_udp_queue(outcome)
+        Ok(true)
     }
 
     /// Apply an authenticated fback or fake-fback packet.
@@ -305,14 +410,10 @@ impl_ws_connection! {
         &mut self,
         pack: &[u8],
         topology: &PackTopology,
-        counter: u64,
         head: HeadByteStruct,
         current_time: f32,
         outcome: &mut RecvOutcome,
     ) -> Result<(), WTypeErr> {
-        if counter > self.ctrs.frend_fback {
-            self.ctrs.frend_fback = counter;
-        }
         outcome.fback_processed = true;
 
         if !head.is_fake() {
@@ -502,20 +603,7 @@ impl_ws_connection! {
             return;
         };
 
-        for mut deferred in queue.take_all() {
-
-            let parsed = ParsedPacket {
-                pack: &mut deferred.bytes,
-                topology: &deferred.topology,
-                identified: deferred.identified,
-                len: deferred.len,
-                ttl: deferred.ttl,
-                tricky_byte: deferred.tricky_byte,
-                counter: Some(deferred.counter),
-                pack_type: Some(deferred.pack_type),
-                current_time: deferred.current_time,
-            };
-
+        for deferred in queue.take_all() {
             /*
             If there were any errors as a result of processing this queue, there are two options:
             1. The error is critical, then it will also appear with other calls to self.recv_data,
@@ -525,7 +613,9 @@ impl_ws_connection! {
             */
             // Replay is best-effort; completed files are queued directly by
             // `handle_completed_file` and wait for the next `get_files` call.
-            let _ = self.recv_data(parsed);
+            // The full counter and packet kind are reconstructed again from the current
+            // committed counters, not from values stored when the packet was deferred.
+            let _ = self.recv_data(deferred);
         }
     }
 }

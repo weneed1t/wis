@@ -9,6 +9,7 @@
 #![allow(clippy::unreachable)]
 #![allow(clippy::todo)]
 
+use std::borrow::Cow;
 use std::marker::PhantomData;
 
 use crate::t1dumb_srct::{
@@ -16,11 +17,12 @@ use crate::t1dumb_srct::{
     DumpTricker,
 };
 use crate::t3files_m::WSFileSplitter;
-use crate::t5conn_new::{DeferredPacket, WsConnection};
+use crate::t5conn_new::WsConnection;
+use crate::t5recv::{PacketBytes, ParsedPacket};
 use crate::tests::harness_test::{clear_send_file, test_connection, test_param, test_seeds};
 use crate::w1types::{
     AtomHandFile, EndCryptStuctor, HandMaker, Identified, IntermediatePackets, MyRole, PackScheme,
-    PackType, Rcc, WTypeErr, WisErr,
+    Rcc, WTypeErr, WisErr,
 };
 
 const SCRIPT_PAYLOAD: [u8; 2] = [0x33, 0x44];
@@ -180,7 +182,7 @@ enum IntermediateState {
 struct Fixture {
     conn: ScriptConn,
     before_splitter: WSFileSplitter,
-    before_intermediate: Option<IntermediatePackets<DeferredPacket>>,
+    before_intermediate: Option<IntermediatePackets<ParsedPacket<'static, 'static>>>,
     before_outgoing_boundary: Option<u64>,
     before_incoming_boundary: Option<u64>,
     queued_splitter: WSFileSplitter,
@@ -209,14 +211,14 @@ fn step_for(kind: StepKind) -> AtomHandFile<DumpEndCrypt> {
     }
 }
 
-fn deferred_for(bytes: &[u8]) -> DeferredPacket {
+fn deferred_for(bytes: &[u8]) -> ParsedPacket<'static, 'static> {
     let topology = match test_param().sheme() {
         PackScheme::OnePack(topology) => topology.clone(),
         PackScheme::GroupPack(_) => panic!("test parameters use one topology"),
     };
-    DeferredPacket {
-        bytes: bytes.to_vec().into_boxed_slice(),
-        topology,
+    ParsedPacket {
+        pack: PacketBytes::PackBox(bytes.to_vec().into_boxed_slice()),
+        topology: Cow::Owned(topology),
         identified: Identified {
             my_metall_id: 4001,
             my_s_r_id: None,
@@ -225,13 +227,13 @@ fn deferred_for(bytes: &[u8]) -> DeferredPacket {
         len: bytes.len(),
         ttl: Some(19),
         tricky_byte: None,
-        counter: 0,
-        pack_type: PackType::Data,
         current_time: 0.0,
     }
 }
 
-fn intermediate_for(state: IntermediateState) -> Option<IntermediatePackets<DeferredPacket>> {
+fn intermediate_for(
+    state: IntermediateState,
+) -> Option<IntermediatePackets<ParsedPacket<'static, 'static>>> {
     match state {
         IntermediateState::Absent => None,
         IntermediateState::Empty => Some(IntermediatePackets::new(4).unwrap()),

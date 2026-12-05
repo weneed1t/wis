@@ -10,7 +10,7 @@
 #![allow(clippy::todo)]
 
 use super::t5recv_helpers::*;
-use crate::t5connecta::WakeDeadline;
+use crate::t5connecta::{RecvOutcome, WakeDeadline};
 use crate::t5coon_d3_rand::FakeMode;
 use crate::tests::harness_test::{
     test_connection_with_fresh_handshake_and_timing,
@@ -47,7 +47,7 @@ fn data_key_boundary_success_matrix() {
             &payload,
         );
         let topology = one_topology();
-        let info = parse_info(&mut bytes, &topology, 0, 1);
+        let info = parse_info(&mut bytes, &topology);
         let ttl_after_parse = info.ttl;
         let parsed = parsed_from(&mut bytes, &topology, info);
 
@@ -85,7 +85,7 @@ fn fake_data_is_authenticated_and_acknowledged_without_file_bytes() {
     install_new_key(&mut conn, &NEW_KEY, None);
     let mut bytes = build_packet(0, PackType::Data, true, false, false, false, &NEW_KEY, &[]);
     let topology = one_topology();
-    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let info = parse_info(&mut bytes, &topology);
     let parsed = parsed_from(&mut bytes, &topology, info);
 
     let _outcome = conn.recv_data(parsed).unwrap();
@@ -111,7 +111,7 @@ fn recv_data_reports_relative_fback_deadline_without_noise() {
     install_new_key(&mut conn, &NEW_KEY, None);
     let mut bytes = build_packet(0, PackType::Data, true, false, false, false, &NEW_KEY, &[]);
     let topology = one_topology();
-    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let info = parse_info(&mut bytes, &topology);
     let parsed = parsed_from(&mut bytes, &topology, info);
 
     let _outcome = conn.recv_data(parsed).unwrap();
@@ -144,7 +144,7 @@ fn gap_with_instant_feedback_reports_missing_packet_without_changing_fback_deadl
     install_new_key(&mut conn, &NEW_KEY, None);
     let mut bytes = build_packet(2, PackType::Data, true, false, false, false, &NEW_KEY, &[]);
     let topology = one_topology();
-    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let info = parse_info(&mut bytes, &topology);
     let parsed = parsed_from(&mut bytes, &topology, info);
 
     let outcome = conn.recv_data(parsed).unwrap();
@@ -190,13 +190,13 @@ fn filling_gap_clears_immediate_feedback_request() {
     let topology = one_topology();
 
     let mut later = build_packet(2, PackType::Data, true, false, false, false, &NEW_KEY, &[]);
-    let info = parse_info(&mut later, &topology, 0, 1);
+    let info = parse_info(&mut later, &topology);
     conn.recv_data(parsed_from(&mut later, &topology, info))
         .unwrap();
     assert_eq!(conn.next_wake_in(NOW).fback, WakeDeadline::Some(0.0));
 
     let mut first = build_packet(0, PackType::Data, true, false, false, false, &NEW_KEY, &[]);
-    let info = parse_info(&mut first, &topology, 0, 1);
+    let info = parse_info(&mut first, &topology);
     conn.recv_data(parsed_from(&mut first, &topology, info))
         .unwrap();
 
@@ -238,7 +238,7 @@ fn real_fback_removes_confirmed_wait_entries_after_authentication() {
         &payload,
     );
     let topology = one_topology();
-    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let info = parse_info(&mut bytes, &topology);
     let parsed = parsed_from(&mut bytes, &topology, info);
 
     let outcome = conn.recv_data(parsed).unwrap();
@@ -267,7 +267,7 @@ fn fake_fback_is_authenticated_but_does_not_delete_wait_entries() {
 
     let mut bytes = build_packet(1, PackType::Fback, true, false, false, false, &NEW_KEY, &[]);
     let topology = one_topology();
-    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let info = parse_info(&mut bytes, &topology);
     let parsed = parsed_from(&mut bytes, &topology, info);
 
     let outcome = conn.recv_data(parsed).unwrap();
@@ -292,7 +292,7 @@ fn close_flags_are_applied_only_after_authentication() {
         &payload,
     );
     let topology = one_topology();
-    let info = parse_info(&mut data, &topology, 0, 1);
+    let info = parse_info(&mut data, &topology);
     let _outcome = data_conn
         .recv_data(parsed_from(&mut data, &topology, info))
         .unwrap();
@@ -304,7 +304,7 @@ fn close_flags_are_applied_only_after_authentication() {
     let mut fback_conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
     install_new_key(&mut fback_conn, &NEW_KEY, None);
     let mut fback = build_packet(1, PackType::Fback, true, false, true, false, &NEW_KEY, &[]);
-    let info = parse_info(&mut fback, &topology, 0, 1);
+    let info = parse_info(&mut fback, &topology);
     fback_conn
         .recv_data(parsed_from(&mut fback, &topology, info))
         .unwrap();
@@ -313,7 +313,7 @@ fn close_flags_are_applied_only_after_authentication() {
     let mut final_conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
     install_new_key(&mut final_conn, &NEW_KEY, None);
     let mut final_packet = build_packet(1, PackType::Fback, true, false, true, true, &NEW_KEY, &[]);
-    let info = parse_info(&mut final_packet, &topology, 0, 1);
+    let info = parse_info(&mut final_packet, &topology);
     final_conn
         .recv_data(parsed_from(&mut final_packet, &topology, info))
         .unwrap();
@@ -338,7 +338,7 @@ fn invalid_flag_combinations_are_rejected_before_state_commit() {
         &NEW_KEY,
         &payload,
     );
-    let info = parse_info(&mut last_data, &topology, 0, 1);
+    let info = parse_info(&mut last_data, &topology);
     let before = recv_state(&mut last_data_conn);
     let error = last_data_conn
         .recv_data(parsed_from(&mut last_data, &topology, info))
@@ -364,7 +364,7 @@ fn invalid_flag_combinations_are_rejected_before_state_commit() {
         &NEW_KEY,
         &payload,
     );
-    let info = parse_info(&mut trim_fback, &topology, 0, 1);
+    let info = parse_info(&mut trim_fback, &topology);
     let before = recv_state(&mut trim_fback_conn);
     let error = trim_fback_conn
         .recv_data(parsed_from(&mut trim_fback, &topology, info))
@@ -396,7 +396,7 @@ fn nedt_trims_padding_before_file_reassembly() {
         &payload,
     );
     let topology = one_topology();
-    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let info = parse_info(&mut bytes, &topology);
     let _outcome = conn
         .recv_data(parsed_from(&mut bytes, &topology, info))
         .unwrap();
@@ -414,7 +414,7 @@ fn reordered_data_waits_for_gap_and_then_drains() {
     let topology = one_topology();
 
     let mut later = build_packet(2, PackType::Data, true, false, false, false, &NEW_KEY, &[]);
-    let info = parse_info(&mut later, &topology, 0, 1);
+    let info = parse_info(&mut later, &topology);
     let outcome = conn
         .recv_data(parsed_from(&mut later, &topology, info))
         .unwrap();
@@ -427,7 +427,7 @@ fn reordered_data_waits_for_gap_and_then_drains() {
     );
 
     let mut first = build_packet(0, PackType::Data, true, false, false, false, &NEW_KEY, &[]);
-    let info = parse_info(&mut first, &topology, 0, 1);
+    let info = parse_info(&mut first, &topology);
     conn.recv_data(parsed_from(&mut first, &topology, info))
         .unwrap();
     assert_eq!(conn.udp_queue.how_items_in_me(), 0);
@@ -457,7 +457,7 @@ fn handshake_file_is_consumed_only_after_authentication() {
         &OLD_KEY,
         &stream,
     );
-    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let info = parse_info(&mut bytes, &topology);
     let outcome = passive
         .recv_data(parsed_from(&mut bytes, &topology, info))
         .unwrap();
@@ -487,7 +487,7 @@ fn deferred_packet_is_replayed_only_after_key_install_and_reauth() {
         &NEW_KEY,
         &payload,
     );
-    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let info = parse_info(&mut bytes, &topology);
     let error = conn
         .recv_data(parsed_from(&mut bytes, &topology, info))
         .unwrap_err();
@@ -533,7 +533,7 @@ fn out_of_order_real_data_reassembles_one_file() {
         &NEW_KEY,
         second_part,
     );
-    let info = parse_info(&mut second, &topology, 0, 1);
+    let info = parse_info(&mut second, &topology);
     let _outcome = conn
         .recv_data(parsed_from(&mut second, &topology, info))
         .unwrap();
@@ -550,7 +550,7 @@ fn out_of_order_real_data_reassembles_one_file() {
         &NEW_KEY,
         first_part,
     );
-    let info = parse_info(&mut first, &topology, 0, 1);
+    let info = parse_info(&mut first, &topology);
     let _outcome = conn
         .recv_data(parsed_from(&mut first, &topology, info))
         .unwrap();
@@ -590,7 +590,7 @@ fn late_old_key_fback_is_dropped_without_wait_queue_changes() {
         &payload,
     );
     let topology = one_topology();
-    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let info = parse_info(&mut bytes, &topology);
     let before = recv_state_keyed(&mut conn);
     let error = conn
         .recv_data(parsed_from(&mut bytes, &topology, info))
@@ -612,14 +612,14 @@ fn final_close_waits_for_all_data_through_the_close_request() {
     let topology = one_topology();
 
     let mut early = build_packet(1, PackType::Fback, true, false, true, true, &NEW_KEY, &[]);
-    let info = parse_info(&mut early, &topology, 0, 1);
+    let info = parse_info(&mut early, &topology);
     conn.recv_data(parsed_from(&mut early, &topology, info))
         .unwrap();
     assert!(!conn.final_close_received);
 
     conn.ctrs.frend_data = 4;
     let mut late = build_packet(3, PackType::Fback, true, false, true, true, &NEW_KEY, &[]);
-    let info = parse_info(&mut late, &topology, 0, 1);
+    let info = parse_info(&mut late, &topology);
     conn.recv_data(parsed_from(&mut late, &topology, info))
         .unwrap();
     assert!(conn.final_close_received);
@@ -642,7 +642,7 @@ fn deferred_packet_that_still_fails_authentication_is_dropped() {
         &NEW_KEY,
         &payload,
     );
-    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let info = parse_info(&mut bytes, &topology);
     let last = bytes.len().checked_sub(1).unwrap();
     bytes[last] ^= 1;
     let error = conn
@@ -696,7 +696,7 @@ fn one_packet_can_return_multiple_small_files_in_stream_order() {
             &NEW_KEY,
             &payload,
         );
-        let info = parse_info(&mut bytes, &topology, 0, 1);
+        let info = parse_info(&mut bytes, &topology);
         let _outcome = conn
             .recv_data(parsed_from(&mut bytes, &topology, info))
             .unwrap();
@@ -730,7 +730,7 @@ fn deferred_packet_with_several_files_replays_them_in_order() {
         &NEW_KEY,
         &payload,
     );
-    let info = parse_info(&mut deferred_bytes, &topology, 0, 1);
+    let info = parse_info(&mut deferred_bytes, &topology);
     let error = conn
         .recv_data(parsed_from(&mut deferred_bytes, &topology, info))
         .unwrap_err();
@@ -753,11 +753,71 @@ fn deferred_packet_with_several_files_replays_them_in_order() {
 
     let mut marker =
         build_keyed_packet(1, PackType::Fback, true, false, false, false, &NEW_KEY, &[]);
-    let info = parse_info(&mut marker, &topology, 0, 1);
+    let info = parse_info(&mut marker, &topology);
     let _outcome = conn
         .recv_data(parsed_from(&mut marker, &topology, info))
         .unwrap();
 
     assert_eq!(conn.get_files(), expected);
     assert!(conn.get_files().is_empty());
+}
+
+#[test]
+fn elem_id_is_big_leaves_state_unchanged_like_authentication_failure() {
+    let mut conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
+    install_new_key(&mut conn, &NEW_KEY, None);
+    conn.udp_queue.last_give_ctr = Some(0);
+    conn.udp_queue.largest_ctr = Some(0);
+    let topology = one_topology();
+
+    // Reorder slot 101 is outside the 100-packet window, so the queue reports
+    // ElemIdIsBig. The packet is authentic, but it must be ignored exactly like a
+    // packet that failed authentication: no counter, fback, queue, or close state.
+    let mut bytes = build_packet(
+        202,
+        PackType::Data,
+        true,
+        false,
+        false,
+        false,
+        &NEW_KEY,
+        &[],
+    );
+    let info = parse_info(&mut bytes, &topology);
+    let before = recv_state(&mut conn);
+    let outcome = conn
+        .recv_data(parsed_from(&mut bytes, &topology, info))
+        .unwrap();
+
+    assert_eq!(outcome, RecvOutcome::default());
+    assert_eq!(recv_state(&mut conn), before);
+}
+
+#[test]
+fn failed_fback_payload_does_not_advance_frend_fback() {
+    let mut conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
+    install_new_key(&mut conn, &NEW_KEY, None);
+    let topology = one_topology();
+
+    // Authentication succeeds, but the fback payload is too short to contain the
+    // reference counter and timing field. Payload processing must fail without
+    // advancing frend_fback or changing any other state.
+    let mut bytes = build_packet(
+        3,
+        PackType::Fback,
+        false,
+        false,
+        false,
+        false,
+        &NEW_KEY,
+        &[0],
+    );
+    let info = parse_info(&mut bytes, &topology);
+    let before = recv_state(&mut conn);
+    let error = conn
+        .recv_data(parsed_from(&mut bytes, &topology, info))
+        .unwrap_err();
+
+    assert!(matches!(error, WTypeErr::PackageDamaged(_)));
+    assert_eq!(recv_state(&mut conn), before);
 }

@@ -2312,3 +2312,199 @@ mod tests_get_set_data_copy {
         );
     }
 }
+
+mod counter_reconstruction_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn one_byte_counter_topology() -> PackTopology {
+        let fields = vec![t0pology::PackFields::Counter(1)];
+        PackTopology::new(5, &fields, true, false).unwrap()
+    }
+
+    #[test]
+    fn small_backward_step_is_not_treated_as_wraparound() {
+        let topology = one_byte_counter_topology();
+        let mut pack = vec![0u8; topology.overhead_len() + 8];
+        set_counter(&mut pack, &topology, &0, PackType::Data).unwrap();
+
+        assert_eq!(
+            get_counter(&pack, &topology, 0, 2),
+            Ok((0, PackType::Data)),
+            "counter 0 after counter 2 is an ordinary out-of-order packet"
+        );
+    }
+
+    #[test]
+    fn large_backward_step_is_treated_as_wraparound() {
+        let topology = one_byte_counter_topology();
+        let mut pack = vec![0u8; topology.overhead_len() + 8];
+        set_counter(&mut pack, &topology, &0, PackType::Data).unwrap();
+
+        assert_eq!(
+            get_counter(&pack, &topology, 0, 127),
+            Ok((128, PackType::Data)),
+            "counter 0 after counter 127 belongs to the next compact-counter epoch"
+        );
+    }
+}
+
+#[cfg(test)]
+mod counter_reconstruction_tests1 {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn topology(len: usize) -> PackTopology {
+        // если Counter принимает не usize, поправьте тип len
+        let fields = vec![t0pology::PackFields::Counter(len)];
+        PackTopology::new(5, &fields, true, false).unwrap()
+    }
+
+    /// Maximum for a compact counter: 8 * len bits minus the flag bit
+    fn max_cap(len: usize) -> u64 {
+        u64::MAX >> (65 - 8 * len)
+    }
+
+    fn packet(t: &PackTopology, value: u64, bit: u8) -> Vec<u8> {
+        let mut pack = vec![0u8; t.overhead_len() + 8];
+        set_counter(&mut pack, t, &value, PackType::bit_to_state(bit)).unwrap();
+        pack
+    }
+
+    /// Нужный счётчик получает base, другой получает "мусор",
+    /// чтобы поймать перепутанный выбор базы
+    fn bases(bit: u8, base: u64) -> (u64, u64) {
+        let junk = base ^ 0x5555_5555_5555_5555;
+        if PackType::bit_to_state(bit).is_fback() {
+            (base, junk)
+        } else {
+            (junk, base)
+        }
+    }
+
+    fn check(t: &PackTopology, base: u64, real: u64, bit: u8) {
+        let pack = packet(t, real, bit);
+        let (fback, data) = bases(bit, base);
+        assert_eq!(
+            get_counter(&pack, t, fback, data),
+            Ok((real, PackType::bit_to_state(bit))),
+            "base={base}, real={real}, bit={bit}"
+        );
+    }
+
+    /// 1 byte: each step within the window for databases spanning multiple epochs
+    #[test]
+    fn one_byte_every_step_inside_window() {
+        let t = topology(1);
+        for bit in 0..=1u8 {
+            for base in 0..1024u64 {
+                for delta in -63..=63i64 {
+                    if let Some(real) = base.checked_add_signed(delta) {
+                        check(&t, base, real, bit);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 1 byte: all field values, including those outside the guaranteed window
+    #[test]
+    fn one_byte_every_wire_value() {
+        let t = topology(1);
+        for bit in 0..=1u8 {
+            for base in 0..512u64 {
+                for wire in 0..128u64 {
+                    let pack = packet(&t, wire, bit);
+                    let (fback, data) = bases(bit, base);
+                    let (got, _) = get_counter(&pack, &t, fback, data).unwrap();
+
+                    assert_eq!(got & 127, wire, "base={base}, wire={wire}");
+                    // beyond 64, you can only move forward, and only during the first era,
+                    // where no preceding era exists
+                    assert!(
+                        got.abs_diff(base) <= 64 || (base < 128 && got > base),
+                        "base={base}, wire={wire}, got={got}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// All field dimensions: epoch boundaries, windows, and the u64 range
+    #[test]
+    fn all_sizes_boundaries() {
+        for len in 1..=8usize {
+            let t = topology(len);
+            let max = max_cap(len);
+            let half = max >> 1;
+            let epoch = max + 1;
+
+            let bases_list = [
+                0,
+                1,
+                half,
+                half + 1,
+                max,
+                epoch,
+                epoch + 1,
+                epoch.saturating_add(half),
+                epoch.saturating_add(max),
+                u64::MAX / 2,
+                u64::MAX - max,
+                u64::MAX - 1,
+                u64::MAX,
+            ];
+            let h = i128::from(half);
+            let deltas = [-h, -h + 1, -h / 2, -2, -1, 0, 1, 2, h / 2, h - 1, h];
+
+            for bit in 0..=1u8 {
+                for base in bases_list {
+                    for delta in deltas {
+                        // skip values ​​that cannot be represented in a u64
+                        if let Ok(real) = u64::try_from(i128::from(base) + delta) {
+                            check(&t, base, real, bit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The next epoch does not fit into a u64
+    #[test]
+    fn overflow_returns_error() {
+        for len in 1..=8usize {
+            let t = topology(len);
+            for bit in 0..=1u8 {
+                let pack = packet(&t, 0, bit);
+                let (fback, data) = bases(bit, u64::MAX);
+                assert!(
+                    matches!(
+                        get_counter(&pack, &t, fback, data),
+                        Err(WTypeErr::WorkTimeErr(_))
+                    ),
+                    "len={len}, bit={bit}"
+                );
+            }
+        }
+    }
+
+    /// All lengths of the trimmed packet
+    #[test]
+    fn truncated_packet_returns_error() {
+        for len in 1..=8usize {
+            let t = topology(len);
+            let end = t.counter_slice().unwrap().1;
+            let pack = packet(&t, 0, 0);
+            for size in 0..=end {
+                assert!(
+                    matches!(
+                        get_counter(&pack[..size], &t, 0, 0),
+                        Err(WTypeErr::LenSizeErr(_))
+                    ),
+                    "len={len}, size={size}"
+                );
+            }
+        }
+    }
+}

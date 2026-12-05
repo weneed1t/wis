@@ -10,6 +10,7 @@
 #![allow(clippy::float_cmp)]
 #![allow(dead_code)]
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -20,8 +21,9 @@ use crate::t1dumb_srct::{
 };
 use crate::t3files_m::WSFileSplitter;
 use crate::t4param;
-use crate::t5conn_new::{DeferredPacket, Seeds, UnconfirmedPacket, WsConnection};
-use crate::w1types::{HandMaker, Identified, MyRole, PackScheme, PackType, Ttl};
+use crate::t5conn_new::{Seeds, UnconfirmedPacket, WsConnection};
+use crate::t5recv::{PacketBytes, ParsedPacket};
+use crate::w1types::{HandMaker, Identified, MyRole, PackScheme, Ttl};
 
 /// Connection type used by the deterministic test harness.
 pub type TestConn = WsConnection<
@@ -40,20 +42,21 @@ pub type TestConn = WsConnection<
 ///
 /// The bytes are not authenticated and are intended only for tests that inspect
 /// queue capacity or draining.
-pub fn dummy_deferred_packet(connection: &TestConn, bytes: &[u8]) -> DeferredPacket {
+pub fn dummy_deferred_packet(
+    connection: &TestConn,
+    bytes: &[u8],
+) -> ParsedPacket<'static, 'static> {
     let topology = match connection.connect_param().sheme() {
         PackScheme::OnePack(topology) => topology.clone(),
         PackScheme::GroupPack(_) => panic!("test parameters use one topology"),
     };
-    DeferredPacket {
-        bytes: bytes.to_vec().into_boxed_slice(),
-        topology,
+    ParsedPacket {
+        pack: PacketBytes::PackBox(bytes.to_vec().into_boxed_slice()),
+        topology: Cow::Owned(topology),
         identified: *connection.identified(),
         len: bytes.len(),
         ttl: Some(19),
         tricky_byte: None,
-        counter: 0,
-        pack_type: PackType::Data,
         current_time: 0.0,
     }
 }

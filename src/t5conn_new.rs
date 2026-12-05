@@ -10,14 +10,14 @@
 #![forbid(unsafe_code)]
 
 use crate::impl_ws_connection;
-use crate::t0pology::PackTopology;
 use crate::t1queues::{WSFbackQueue, WSUdpLike, WSWaitQueue};
 use crate::t3files_m::WSFileSplitter;
 use crate::t4param::WsConnectParam;
 use crate::t5pack_flds::MutCockSuck;
+use crate::t5recv::ParsedPacket;
 use crate::w1types::{
     Crcser, EncWis, EndCryptStuctor, HandMaker, Identified, IntermediatePackets, MyRole, Noncer,
-    PackScheme, PackType, Randomer, Rcc, SymmetricKeys, Thrasher, TrickyBMaker, WisErr,
+    PackScheme, Randomer, Rcc, SymmetricKeys, Thrasher, TrickyBMaker, WisErr,
 };
 use crate::w1utils::Ema;
 use std::cell::RefCell;
@@ -50,34 +50,6 @@ pub(crate) struct UnconfirmedPacket {
     pub(crate) payload: Rc<[u8]>,
     /// Whether the packet was sent without useful payload.
     pub(crate) is_fake: bool,
-}
-
-/// An unauthenticated packet retained until the handshake installs the new key.
-///
-/// The record stores only values that were already obtained by the public parser.
-/// None of them is trusted: every field is a candidate that is used solely to try
-/// authentication again after the key switch. The record must never update counters,
-/// close state, queues, or files by itself.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct DeferredPacket {
-    /// Complete packet bytes exactly as received.
-    pub(crate) bytes: Box<[u8]>,
-    /// Packet topology selected from the public tricky byte / scheme.
-    pub(crate) topology: PackTopology,
-    /// Publicly parsed identifiers, retained for the retry path.
-    pub(crate) identified: Identified,
-    /// Packet length accepted by public parsing.
-    pub(crate) len: usize,
-    /// TTL after the single public-parser decrement.
-    pub(crate) ttl: Option<u64>,
-    /// Public tricky byte.
-    pub(crate) tricky_byte: Option<u8>,
-    /// Read-only reconstructed packet counter candidate.
-    pub(crate) counter: u64,
-    /// Packet kind reconstructed from the compact counter.
-    pub(crate) pack_type: PackType,
-    /// Caller time that was used for the original receive attempt.
-    pub(crate) current_time: f32,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -200,15 +172,17 @@ pub struct WsConnection<
     /// - this field is `Some` and has free capacity.
     ///
     /// In every other case the packet is dropped with a recoverable damaged-packet
-    /// warning. Storing a packet does not commit its counter or flags: it remains
-    /// untrusted and must be fully re-authenticated when it is retried. As soon as the
-    /// new key is installed, queued packets are taken out at once with
-    /// [`IntermediatePackets::take_all`], retried, and the field is reset to `None`
-    /// (it stays `None` afterwards).
+    /// warning. The queue stores the same [`ParsedPacket`] type used by `recv_data`,
+    /// with owned packet bytes and an owned topology, but it deliberately stores no
+    /// counter or packet kind. Storing a packet does not commit its counter or flags:
+    /// it remains untrusted and is fully re-authenticated, with the counter and kind
+    /// reconstructed again, when it is retried. As soon as the new key is installed,
+    /// queued packets are taken out at once with [`IntermediatePackets::take_all`],
+    /// retried, and the field is reset to `None` (it stays `None` afterwards).
     ///
     /// The queue capacity is `connect_param.maximum_length_udp_queue_packages()`.
     pub(crate) intermediate_questionable_packages_queue:
-        Option<IntermediatePackets<DeferredPacket>>,
+        Option<IntermediatePackets<ParsedPacket<'static, 'static>>>,
 
     /// Reusable single-packet build buffer.
     ///

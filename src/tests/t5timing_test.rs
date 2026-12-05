@@ -640,7 +640,7 @@ fn authenticated_fback_updates_rtt_and_jitter() {
         &payload,
     );
     let topology = one_topology();
-    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let info = parse_info(&mut bytes, &topology);
     let parsed = parsed_from(&mut bytes, &topology, info);
 
     let outcome = conn.recv_data(parsed).unwrap();
@@ -687,7 +687,7 @@ fn authenticated_fback_uses_the_earliest_removed_deadline() {
         &payload,
     );
     let topology = one_topology();
-    let info = parse_info(&mut bytes, &topology, 0, 1);
+    let info = parse_info(&mut bytes, &topology);
     let parsed = parsed_from(&mut bytes, &topology, info);
 
     let outcome = conn.recv_data(parsed).unwrap();
