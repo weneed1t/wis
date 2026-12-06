@@ -591,6 +591,8 @@ fn fake_fback_transport_error_keeps_queue_and_counter() {
     let mut conn = new_conn(None);
     fill_fback(&mut conn, QueueState::One);
     let before = conn.fback_queue.try_borrow().unwrap().test_get_state();
+    let before_len = conn.fback_queue.try_borrow().unwrap().elems_in_me();
+    let first_before = conn.fback_queue.try_borrow().unwrap().first_p_in_queue();
     let ctr_before = conn.my_ctr_fback();
 
     let error = conn
@@ -604,6 +606,16 @@ fn fake_fback_transport_error_keeps_queue_and_counter() {
     assert_eq!(
         conn.fback_queue.try_borrow().unwrap().test_get_state(),
         before
+    );
+    assert_eq!(
+        conn.fback_queue.try_borrow().unwrap().elems_in_me(),
+        before_len,
+        "a callback error must not clear the fback queue"
+    );
+    assert_eq!(
+        conn.fback_queue.try_borrow().unwrap().first_p_in_queue(),
+        first_before,
+        "a callback error must not move the first arrival"
     );
     assert_eq!(conn.my_ctr_fback(), ctr_before);
 }

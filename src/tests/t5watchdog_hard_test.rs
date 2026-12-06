@@ -308,7 +308,7 @@ fn check_error_recovery(fail_index: usize, due_count: usize) {
     assert_eq!(conn.wait_queue.elems_in_me(), before_len);
     assert!(conn.next_wake_in(NOW).has_work());
 
-    for index in 0..due_count {
+    for (index, payload) in payloads.iter().enumerate() {
         let ctr = (index as u64) * 2;
         let (_, stored) = queue_entry(&mut conn, ctr).unwrap();
         let expected = usize::from(index < fail_index);
@@ -318,7 +318,7 @@ fn check_error_recovery(fail_index: usize, due_count: usize) {
         );
         assert_eq!(
             stored.payload.as_ref(),
-            payloads[index].as_slice(),
+            payload.as_slice(),
             "fail_index={fail_index} ctr={ctr}"
         );
     }
