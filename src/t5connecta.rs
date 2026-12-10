@@ -122,6 +122,7 @@ pub struct RecvOutcome {
 }
 
 #[macro_export]
+///macro to accelerate implementation
 macro_rules! impl_ws_connection {
     ( $( $item:item )* ) => {
         impl<
