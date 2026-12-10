@@ -398,6 +398,8 @@ fn check_matrix_case(
         },
         "{context}"
     );
+    assert!(!fixture.conn.was_killed, "{context}");
+    assert!(!fixture.conn.is_closed(), "{context}");
 }
 
 #[test]
@@ -628,6 +630,111 @@ fn queue_handshake_file_rejects_a_pending_outgoing_file() {
     assert_eq!(conn.file_splitter, before);
     assert_eq!(conn.handshake.send_calls, 0);
     assert_eq!(conn.handshake.ptr, 0);
+}
+
+#[test]
+fn queue_handshake_file_size_preconditions_do_not_abort() {
+    for (role, step, max_len, expected) in [
+        (
+            MyRole::Initiator,
+            AtomHandFile::InitiatorFileSize(0),
+            None,
+            "declares an empty file",
+        ),
+        (
+            MyRole::Initiator,
+            AtomHandFile::InitiatorFileSize(3),
+            Some(2),
+            "above max_len_of_file",
+        ),
+        (
+            MyRole::Passive,
+            AtomHandFile::PassiveFileSize(0),
+            None,
+            "declares an empty file",
+        ),
+        (
+            MyRole::Passive,
+            AtomHandFile::PassiveFileSize(4),
+            Some(3),
+            "above max_len_of_file",
+        ),
+    ] {
+        let mut conn = scripted_connection(role, 4020);
+        clear_script_send_file(&mut conn);
+        conn.handshake.steps = vec![step.clone()];
+        conn.handshake.ptr = 0;
+        conn.handshake.send_calls = 0;
+        conn.file_splitter.max_len_of_file = max_len;
+
+        let error = conn.queue_handshake_file(&step).unwrap_err();
+
+        assert!(
+            error.err_to_str().contains(expected),
+            "role={role:?} step={step:?}: {error:?}"
+        );
+        assert!(!conn.was_killed, "role={role:?} step={step:?}");
+        assert!(!conn.is_closed(), "role={role:?} step={step:?}");
+        assert_eq!(conn.handshake.send_calls, 0, "role={role:?} step={step:?}");
+        assert_eq!(conn.handshake.ptr, 0, "role={role:?} step={step:?}");
+        assert!(
+            conn.file_splitter.send_file.is_none(),
+            "role={role:?} step={step:?}"
+        );
+    }
+}
+
+#[test]
+fn queue_handshake_file_post_send_failure_matrix_sets_was_killed() {
+    for (role, step, declared_len) in [
+        (
+            MyRole::Initiator,
+            AtomHandFile::InitiatorFileSize(2),
+            2usize,
+        ),
+        (MyRole::Passive, AtomHandFile::PassiveFileSize(3), 3usize),
+    ] {
+        for send_fails in [false, true] {
+            let mut conn = scripted_connection(role, 4021);
+            clear_script_send_file(&mut conn);
+            conn.handshake.steps = if send_fails {
+                Vec::new()
+            } else {
+                vec![step.clone()]
+            };
+            conn.handshake.ptr = 0;
+            conn.handshake.send_calls = 0;
+            conn.handshake.send_payload = vec![0x5A; declared_len + 1];
+            if !send_fails {
+                // The declared size passes preflight, but `send()` returns one byte
+                // more, so the write fails after the handshake step was consumed.
+                conn.file_splitter.max_len_of_file = Some(declared_len);
+            }
+
+            let error = conn.queue_handshake_file(&step).unwrap_err();
+            let context = format!("role={role:?} step={step:?} send_fails={send_fails}");
+
+            assert!(conn.was_killed, "{context}");
+            assert!(conn.is_closed(), "{context}");
+            assert!(
+                error.err_to_str().contains(
+                    "connection aborted because the handshake step may already be consumed"
+                ),
+                "{context}: {error:?}"
+            );
+            assert!(
+                conn.file_splitter.send_file.is_none(),
+                "{context}: no file may be queued after the failure"
+            );
+            if send_fails {
+                assert_eq!(conn.handshake.send_calls, 0, "{context}");
+                assert_eq!(conn.handshake.ptr, 0, "{context}");
+            } else {
+                assert_eq!(conn.handshake.send_calls, 1, "{context}");
+                assert_eq!(conn.handshake.ptr, 1, "{context}");
+            }
+        }
+    }
 }
 
 #[test]

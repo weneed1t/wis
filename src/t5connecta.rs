@@ -9,6 +9,9 @@
 //! A deadline is either absent, still in the future, or already overdue. The library
 //! never runs an internal timer loop, thread, sleep, or yield.
 //!
+//! `now` and every timing parameter use caller-defined relative time units. The caller
+//! may use milliseconds, seconds, minutes, or any other consistent scale.
+//!
 //! # Transport contract
 //!
 //! Every outbound path takes `send_api: FnMut(&[u8]) -> Result<(), String>`. The
@@ -34,22 +37,22 @@ pub(crate) use crate::t5packets::{PayloadSource, WhatSend, get_any_payload};
 
 use crate::t3files_m::WSFileSplitter;
 use crate::t5conn_new::*;
+use crate::w1types::WTypeErr;
 use crate::w1types::{
     AtomHandFile, Crcser, EncWis, EndCryptStuctor, HandMaker, Noncer, Randomer, Rcc, Thrasher,
-    TrickyBMaker, WisErr,
+    TrickyBMaker,
 };
-use crate::w1types::{PackAddedStatus, WSQueueState, WTypeErr};
 use std::rc::Rc;
 /// Relative resend/fback deadline reported by [`WakeState`].
 ///
-/// `None` means there is no deadline. `Some(seconds)` is a non-negative remaining
-/// time. `Overdue` means the deadline has already passed and the corresponding path
-/// should run immediately.
+/// `None` means there is no deadline. `Some(remaining)` is a non-negative remaining
+/// time in the same caller-defined units as the `now` argument. `Overdue` means the
+/// deadline has already passed and the corresponding path should run immediately.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WakeDeadline {
     /// No pending deadline.
     None,
-    /// Remaining time in seconds, always non-negative.
+    /// Remaining time in caller-defined relative units, always non-negative.
     Some(f32),
     /// The deadline has passed.
     Overdue,
@@ -66,12 +69,13 @@ impl WakeDeadline {
         matches!(self, Self::Overdue)
     }
 
-    /// Remaining seconds for `Some`, `0.0` for `Overdue`, and infinity for `None`.
+    /// Remaining time for `Some`, `0.0` for `Overdue`, and infinity for `None`.
     ///
+    /// The value uses the same caller-defined relative units as the `now` argument.
     /// This is a convenience accessor. Match on the enum when the exact state matters.
     pub fn is_some(self) -> f32 {
         match self {
-            Self::Some(seconds) => seconds,
+            Self::Some(remaining) => remaining,
             Self::Overdue => 0.0,
             Self::None => f32::INFINITY,
         }
@@ -80,23 +84,25 @@ impl WakeDeadline {
 
 /// One scheduling snapshot for the caller.
 ///
-/// This is the only flow-control signal. `send` means outgoing file data is ready;
-/// `fback` and `resend` report the two timer paths. `has_work` is true when any path
-/// needs attention.
+/// This is the only flow-control signal. `send` means outgoing file data or a pending
+/// close request is ready; `fback`, `resend`, and `close` report the timer paths.
+/// `has_work` is true when any path needs attention.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WakeState {
     /// Deadline for sending the current fback batch.
     pub fback: WakeDeadline,
     /// Deadline for retransmitting the earliest wait-queue packet.
     pub resend: WakeDeadline,
-    /// Whether the file splitter has outgoing data ready for `send_data`.
+    /// Bounded close-wait deadline after the local queues are drained.
+    pub close: WakeDeadline,
+    /// Whether `send_data` has a file or a close request ready.
     pub send: bool,
 }
 
 impl WakeState {
-    /// Whether any send, resend, or fback work is pending.
+    /// Whether any send, resend, fback, or close work is pending.
     pub fn has_work(&self) -> bool {
-        self.send || !self.fback.is_none() || !self.resend.is_none()
+        self.send || !self.fback.is_none() || !self.resend.is_none() || !self.close.is_none()
     }
 }
 
@@ -157,6 +163,16 @@ impl_ws_connection! {
     /// `reported_next_resend_at` uses the priority actually stored by the queue, which
     /// may be promoted to an older packet's deadline. It is a report only; use
     /// `next_wake_in()` for scheduling.
+    ///
+    /// # Post-transport failures
+    ///
+    /// Once `send_api` returns `Ok`, the packet is treated as accepted by the
+    /// transport. A later `commit_send` or handshake-advance failure cannot be
+    /// rolled back safely. Such a failure is terminal: this function returns `Err`,
+    /// sets `was_killed`, and aborts the close state. The caller must drop the
+    /// connection instead of retrying; the same packet and counter cannot be replayed.
+    /// The send EMA, reported resend deadline, and close state are still updated
+    /// because the packet really left the local side.
     pub fn send_data<F>(
         &mut self,
         fake_mode: FakeMode,
@@ -166,74 +182,232 @@ impl_ws_connection! {
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
+        if self.close.is_closed() {
+            return Ok(SendResult::Nothing);
+        }
+        let close_request = self.close_request_needed();
         let Some(remaining) = self
             .file_splitter
             .remaining_len_of_send_file()
             .map_err(WTypeErr::WorkTimeErr)?
         else {
+            if close_request {
+                return self.send_close_request_packet(&mut send_api, curent_time);
+            }
             return Ok(SendResult::Nothing);
         };
         if remaining == 0 {
+            if close_request {
+                return self.send_close_request_packet(&mut send_api, curent_time);
+            }
             return Ok(SendResult::Nothing);
         }
 
-        self.ensure_wait_queue_has_space()?;
+        let (pack_ctr, nctr) = self.prepare_data_packet_send()?;
+        let close_on_this_packet = close_request
+            && fake_mode == FakeMode::Real
+            && remaining <= self.data_free_payload_zone()?;
 
+        let (outcome, payload) =
+            self.build_file_data_packet(fake_mode, remaining, pack_ctr, close_on_this_packet)?;
+
+        let packet = UnconfirmedPacket {
+            attempts: 0,
+            payload,
+            is_fake: outcome.is_fake,
+        };
+        let applied_p_order = match self.transport_reserved_data_packet(
+            pack_ctr,
+            outcome.sent_len,
+            packet,
+            curent_time,
+            &mut send_api,
+        ) {
+            Ok(applied) => applied,
+            Err(error) => {
+                self.file_splitter.abort_send();
+                return Err(error);
+            },
+        };
+
+        // From this point on `send_api` has accepted the packet: it is already in
+        // `wait_queue` and may already be on the wire. Any error below is therefore
+        // post-transport and terminal; retrying would replay a consumed counter/file
+        // or duplicate the queued packet.
+        let commit_error = if outcome.is_fake {
+            self.file_splitter.abort_send();
+            None
+        } else if let Err(error) = self.file_splitter.commit_send() {
+            self.file_splitter.abort_send();
+            Some(format!("commit_send: {error}"))
+        } else {
+            None
+        };
+
+        // The packet was sent, so commit its counter and record the send before the
+        // fallible handshake tail. This keeps accounting truthful even when the
+        // handshake step can no longer be advanced.
+        self.commit_data_send_counter(nctr, pack_ctr, close_on_this_packet);
+        let finalized = self.finalize_data_send(outcome, applied_p_order, curent_time);
+
+        if let Some(error) = commit_error {
+            // The file splitter could not commit the already-sent packet. It is now
+            // inconsistent, so there is no recoverable continuation.
+            return Err(self.abort_after_transport_success(error));
+        }
+
+        if let Err(error) = self.advance_handshake_after_empty_file() {
+            // `advance_handshake_after_empty_file` may consume the handshake step
+            // before failing. The packet is already sent, so the handshake cannot be
+            // replayed and the connection must be treated as terminal.
+            return Err(self.abort_after_transport_success(format!(
+                "handshake advance after data send: {}",
+                error.err_to_str()
+            )));
+        }
+
+        Ok(finalized)
+    }
+
+    /// Send one reliable fake-data packet carrying the local close request.
+    fn send_close_request_packet<F>(
+        &mut self,
+        send_api: &mut F,
+        curent_time: f32,
+    ) -> Result<SendResult, WTypeErr>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
+        let (pack_ctr, nctr) = self.prepare_data_packet_send()?;
+        let outcome = self.send_any_pack_with_flags(
+            WhatSend::Data,
+            FakeMode::Fake,
+            Some(0),
+            0,
+            pack_ctr,
+            true,
+            false,
+            |_gate| Ok(()),
+        )?;
+        let packet = UnconfirmedPacket {
+            attempts: 0,
+            payload: Rc::from(Vec::new().into_boxed_slice()),
+            is_fake: true,
+        };
+        let applied_p_order = self.transport_reserved_data_packet(
+            pack_ctr,
+            outcome.sent_len,
+            packet,
+            curent_time,
+            send_api,
+        )?;
+
+        self.commit_data_send_counter(nctr, pack_ctr, true);
+        Ok(self.finalize_data_send(outcome, applied_p_order, curent_time))
+    }
+
+    /// Reserve wait-queue space and compute the counters for one data packet.
+    ///
+    /// Queue space is checked before either caller builds a packet, so a full queue
+    /// cannot advance the tentative file cursor. `pack_ctr` identifies the packet being
+    /// built; `nctr` is committed only after the transport callback accepts it.
+    fn prepare_data_packet_send(&self) -> Result<(u64, u64), WTypeErr> {
+        self.ensure_wait_queue_has_space()?;
         let pack_ctr = self.ctrs.my_data;
         let nctr = {
             let mut x = self.ctrs.my_data;
             add_two(&mut x).map_err(WTypeErr::WorkTimeErr)?;
             x
         };
+        Ok((pack_ctr, nctr))
+    }
 
-        let (mut outcome, payload) =
-            self.build_file_data_packet(fake_mode, remaining, pack_ctr)?;
-
+    /// Queue one built data packet and pass its bytes to the transport callback.
+    ///
+    /// This helper owns only wait-queue and transport bookkeeping. It deliberately does
+    /// not touch `file_splitter`: `send_data` aborts its tentative file read on any
+    /// error, while the close-request path has no file progress to roll back. A packet
+    /// that fails length conversion or the callback is removed from the wait queue
+    /// before the error is returned.
+    fn transport_reserved_data_packet<F>(
+        &mut self,
+        pack_ctr: u64,
+        sent_len: usize,
+        packet: UnconfirmedPacket,
+        curent_time: f32,
+        send_api: &mut F,
+    ) -> Result<f32, WTypeErr>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
         let p_order = curent_time + self.network_latency;
-        let packet = UnconfirmedPacket {
-            attempts: 0,
-            payload,
-            is_fake: outcome.is_fake,
-        };
-        let applied_p_order = match self.push_wait_packet(pack_ctr, p_order, packet) {
-            Ok(priority) => priority,
-            Err(error) => {
-                self.file_splitter.abort_send();
-                return Err(error);
-            },
-        };
-        let packet_bytes = match self.sent_packet(outcome.sent_len) {
+        let applied_p_order = self.push_wait_packet(pack_ctr, p_order, packet)?;
+        let packet_bytes = match self.sent_packet(sent_len) {
             Ok(bytes) => bytes,
             Err(error) => {
-                self.file_splitter.abort_send();
                 let cause = error.err_to_str();
                 self.remove_reserved_wait_packet(pack_ctr, &cause)?;
                 return Err(error);
             },
         };
-
         if let Err(error) = send_api(packet_bytes) {
-            self.file_splitter.abort_send();
             let cause = format!("send_api: {error}");
             self.remove_reserved_wait_packet(pack_ctr, &cause)?;
             return Err(WTypeErr::WorkTimeErr(cause));
         }
+        Ok(applied_p_order)
+    }
 
-        if outcome.is_fake {
-            self.file_splitter.abort_send();
-        } else if let Err(error) = self.file_splitter.commit_send() {
-            self.file_splitter.abort_send();
-            return Err(WTypeErr::WorkTimeErr(error));
-        }
-
+    /// Commit a successfully transported data packet to the data counter.
+    ///
+    /// The close request is marked only after the transport callback accepted the
+    /// packet, so a failed send leaves the request pending for a later attempt.
+    fn commit_data_send_counter(
+        &mut self,
+        nctr: u64,
+        pack_ctr: u64,
+        close_on_this_packet: bool,
+    ) {
         self.ctrs.my_data = nctr;
-        self.advance_handshake_after_empty_file()?;
+        if close_on_this_packet {
+            self.close
+                .mark_local_request_sent(pack_ctr, self.ctrs.frend_fback);
+        }
+    }
 
+    /// Finish a successfully transported data packet.
+    ///
+    /// The caller must already have committed file progress and the data counter. This
+    /// updates the send EMA, reports the queue's actual resend deadline, and refreshes
+    /// close state in the same order as the original send paths. It is deliberately
+    /// infallible so a post-transport failure in the handshake tail cannot skip these
+    /// updates.
+    fn finalize_data_send(
+        &mut self,
+        mut outcome: SendOutcome,
+        applied_p_order: f32,
+        curent_time: f32,
+    ) -> SendResult {
         self.record_send();
         outcome.reported_next_resend_at = Some(f64::from(
             self.effective_resend_deadline(applied_p_order),
         ));
-        Ok(SendResult::from_outcome(outcome))
+        self.refresh_close_state(curent_time);
+        SendResult::from_outcome(outcome)
+    }
+
+    /// Convert a failure after transport acceptance into a terminal error.
+    ///
+    /// At this point the packet is already queued and may have left the process.
+    /// Rolling the counter or file cursor back would desynchronize the peer, and
+    /// retrying would duplicate the packet. Marking the connection terminal is the
+    /// only safe outcome.
+    fn abort_after_transport_success(&mut self, message: String) -> WTypeErr {
+        self.was_killed = true;
+        self.close.abort();
+        WTypeErr::WorkTimeErr(format!(
+            "{message}; connection aborted because the packet was already accepted by transport"
+        ))
     }
 
     /// Borrow exactly the bytes of a built packet.
@@ -248,6 +422,19 @@ impl_ws_connection! {
                 self.non_alloc_buf.len()
             ))
         })
+    }
+
+    /// Pass one built packet to the transport callback.
+    ///
+    /// The callback receives exactly `non_alloc_buf[..sent_len]`. A transport error is
+    /// mapped to the common send-path error without changing any queue or counter state.
+    fn deliver_packet<F>(&self, sent_len: usize, send_api: &mut F) -> Result<(), WTypeErr>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
+        let packet_bytes = self.sent_packet(sent_len)?;
+        send_api(packet_bytes)
+            .map_err(|error| WTypeErr::WorkTimeErr(format!("send_api: {error}")))
     }
 
     /// Remove a reserved wait-queue entry after a pre-callback failure.
@@ -288,6 +475,9 @@ impl_ws_connection! {
     /// promotes a smaller requested priority to the current maximum, so this is the
     /// actual deadline of the oldest packet, not necessarily the newest request.
     pub(crate) fn next_resend_in(&self, now: f32) -> WakeDeadline {
+        if self.close.is_closed() {
+            return WakeDeadline::None;
+        }
         let Some((_, p_order)) = self.wait_queue.min_elem_id_and_p() else {
             return WakeDeadline::None;
         };
@@ -307,6 +497,12 @@ impl_ws_connection! {
     /// `instant_feedback_on_packet_loss` makes the batch immediately due without
     /// changing the stored arrival time used by the fback payload.
      pub (crate) fn next_fback_in(&self, now: f32) -> WakeDeadline {
+        if self.close.is_closed() {
+            return WakeDeadline::None;
+        }
+        if self.close.close_ack_pending() || self.close.final_close_pending() {
+            return WakeDeadline::Some(0.0);
+        }
         // This read-only path never nests another fback borrow. A borrow conflict is
         // treated as "no deadline" instead of panicking.
         let Ok(queue) = self.fback_queue.try_borrow() else {
@@ -326,16 +522,128 @@ impl_ws_connection! {
         }
     }
 
+    /// Return the bounded close-wait deadline.
+    ///
+    /// `None` means no bounded wait is armed. `Some(0.0)` means the local queues are
+    /// drained and the caller should call [`Self::poll_close`] to arm or fire the
+    /// wait. `Overdue` means the wait has expired.
+    pub fn next_close_in(&self, now: f32) -> WakeDeadline {
+        if self.close.is_closed()
+            || self.close.final_close_received()
+            || self.close.final_close_sent()
+        {
+            return WakeDeadline::None;
+        }
+        if let Some(deadline) = self.close.linger_until() {
+            return if deadline < now {
+                WakeDeadline::Overdue
+            } else {
+                WakeDeadline::Some(deadline - now)
+            };
+        }
+        if self.close.local_close_requested()
+            && self.close.close_request_sent_ctr().is_some()
+            && self.close_own_send_drained()
+            && self.close_fback_drained()
+        {
+            return WakeDeadline::Some(0.0);
+        }
+        WakeDeadline::None
+    }
+
     /// Return the single scheduling snapshot for this connection.
     ///
-    /// `fback` and `resend` are relative deadlines. `send` is true when the file
-    /// splitter has outgoing data, so the caller should run `send_data`.
+    /// `fback`, `resend`, and `close` are relative deadlines. `send` is true when the
+    /// file splitter has outgoing data or a local close request has not been sent yet,
+    /// so the caller should run `send_data`.
     pub fn next_wake_in(&self, now: f32) -> WakeState {
         WakeState {
             fback: self.next_fback_in(now),
             resend: self.next_resend_in(now),
-            send: self.file_splitter.i_have_some_send(),
+            close: self.next_close_in(now),
+            send: !self.close.is_closed()
+                && (self.file_splitter.i_have_some_send() || self.close_request_needed()),
         }
+    }
+
+    /// Whether a local close request still needs a reliable data/fake-data packet.
+    pub(crate) fn close_request_needed(&self) -> bool {
+        self.close.close_request_needed()
+    }
+
+    /// Whether an outbound data/fback packet must carry `KILL=1`.
+    pub(crate) fn outbound_kill_flag(&self, what: WhatSend, pack_ctr: u64) -> bool {
+        match what {
+            WhatSend::Data | WhatSend::DataResending => self.close.outbound_data_kill(pack_ctr),
+            WhatSend::Fback => self.close.outbound_fback_kill(),
+        }
+    }
+
+    /// Whether an outbound fback must carry `LAST_PACKET_BEFORE_CLOSE=1`.
+    pub(crate) fn outbound_last_flag(&self, what: WhatSend) -> bool {
+        matches!(what, WhatSend::Fback) && self.close.outbound_last()
+    }
+
+    /// Whether the local send file and retransmission queue are drained.
+    pub(crate) fn close_own_send_drained(&self) -> bool {
+        !self.file_splitter.i_have_some_send() && self.wait_queue.is_empty()
+    }
+
+    /// Whether the outgoing fback queue is drained.
+    pub(crate) fn close_fback_drained(&self) -> bool {
+        self.fback_queue
+            .try_borrow()
+            .map(|queue| queue.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Recompute final-close and bounded-wait state after a public operation.
+    pub(crate) fn refresh_close_state(&mut self, now: f32) {
+        if self.close.is_closed() {
+            self.assert_close_state();
+            return;
+        }
+        if self.close.peer_kill_received()
+            && self.data_through_close_received()
+            && self.close_own_send_drained()
+            && self.close_fback_drained()
+        {
+            self.close.mark_final_pending();
+        }
+        if self.close.local_close_requested()
+            && self.close.close_request_sent_ctr().is_some()
+            && !self.close.final_close_received()
+            && !self.close.final_close_sent()
+            && self.close_own_send_drained()
+            && self.close_fback_drained()
+        {
+            let deadline = self
+                .close
+                .linger_until()
+                .unwrap_or(now + self.connect_param().max_ms_latency());
+            self.close.arm_linger(deadline);
+            if now >= deadline {
+                self.close.note_timed_out();
+                self.was_killed = true;
+            }
+        }
+        self.assert_close_state();
+    }
+
+    /// Assert the internal close-state invariants in debug builds.
+    fn assert_close_state(&self) {
+        debug_assert!(
+            self.close.validate().is_ok(),
+            "invalid close state: {:?}; error: {:?}",
+            self.close,
+            self.close.validate()
+        );
+    }
+
+    /// Arm or fire the bounded close wait and return whether the connection is closed.
+    pub fn poll_close(&mut self, now: f32) -> bool {
+        self.refresh_close_state(now);
+        self.close.is_closed()
     }
 
     /// Record one successful normal data send in the resend/send EMA.
@@ -417,6 +725,7 @@ impl_ws_connection! {
         fake_mode: FakeMode,
         real_payload_len: usize,
         packet_ctr: u64,
+        is_close_request: bool,
     ) -> Result<(SendOutcome, Rc<[u8]>), WTypeErr> {
         let staging = WSFileSplitter {
             max_len_of_file: self.file_splitter.max_len_of_file,
@@ -428,12 +737,15 @@ impl_ws_connection! {
 
         let result = {
             let mut source = PayloadSource::File(&staging);
-            self.send_any_pack(
+            let force_payload_len = is_close_request.then_some(real_payload_len);
+            self.send_any_pack_with_flags(
                 WhatSend::Data,
                 fake_mode,
-                None,
+                force_payload_len,
                 real_payload_len,
                 packet_ctr,
+                is_close_request,
+                false,
                 |gate| {
                     if captured.is_some() {
                         return Err(PayloadErr::FileSplitter(
@@ -521,6 +833,10 @@ impl_ws_connection! {
     /// Returns `true` when the handshake produced a new file or installed the key.
     /// Peer-owned size steps are left for the receive path and return `false`.
     /// Validation order: finished handshake, non-empty outgoing file, next step.
+    ///
+    /// Errors from installing the key or queueing the next file are terminal: the
+    /// handshake step may already be consumed. Callers must stop using the
+    /// connection after such an error.
     pub(crate) fn advance_handshake_after_empty_file(&mut self) -> Result<bool, WTypeErr> {
         if self.handshake_is_end() || self.file_splitter.i_have_some_send() {
             return Ok(false);
@@ -545,12 +861,22 @@ impl_ws_connection! {
 
     /// Ask the handshake for the next local file and put it into the splitter.
     ///
-    /// The step must belong to this role and the splitter must be free; otherwise
-    /// the state is left unchanged and a deterministic error is returned.
+    /// The role and splitter preconditions are checked before `handshake.send()`.
+    /// A role mismatch, a busy splitter, a zero declared size, or a declared size
+    /// above `max_len_of_file` is rejected without changing state.
+    ///
+    /// `HandMaker::send()` consumes the current handshake step. Any error from
+    /// `send()` or from writing the returned file is therefore terminal: the step
+    /// may already be consumed and cannot be replayed. Such errors set `was_killed`
+    /// and abort the close state; the connection must not be used again.
     pub(crate) fn queue_handshake_file(
         &mut self,
         step: &AtomHandFile<EndCpt>,
     ) -> Result<bool, WTypeErr> {
+        let declared_len = match step {
+            AtomHandFile::InitiatorFileSize(len) | AtomHandFile::PassiveFileSize(len) => Some(*len),
+            AtomHandFile::EndOfHandMake(_) => None,
+        };
         let (step_name, local_must_send) = match step {
             AtomHandFile::InitiatorFileSize(_) => {
                 ("InitiatorFileSize", self.my_role.is_initiator())
@@ -569,15 +895,48 @@ impl_ws_connection! {
                 "handshake file would overwrite a pending outgoing file".to_string(),
             ));
         }
+        if let Some(declared_len) = declared_len {
+            if declared_len == 0 {
+                return Err(WTypeErr::WorkTimeErr(format!(
+                    "handshake {step_name} declares an empty file"
+                )));
+            }
+            if let Some(max_len) = self.file_splitter.max_len_of_file
+                && declared_len > max_len
+            {
+                return Err(WTypeErr::WorkTimeErr(format!(
+                    "handshake {step_name} declares {declared_len} bytes, above max_len_of_file \
+                     {max_len}"
+                )));
+            }
+        }
 
-        let file = self
-            .handshake
-            .send()
-            .map_err(|error| WTypeErr::WorkTimeErr(format!("handshake.send: {error}")))?;
-        self.file_splitter
-            .write_new_rc_file(file)
-            .map_err(|error| WTypeErr::WorkTimeErr(format!("handshake file: {error}")))?;
+        let file = match self.handshake.send() {
+            Ok(file) => file,
+            Err(error) => {
+                return Err(self.abort_after_handshake_send_error(format!(
+                    "handshake.send: {error}"
+                )));
+            },
+        };
+        if let Err(error) = self.file_splitter.write_new_rc_file(file) {
+            return Err(self.abort_after_handshake_send_error(format!(
+                "handshake {step_name} file: {error}"
+            )));
+        }
         Ok(true)
+    }
+
+    /// Abort the connection after a handshake step may already be consumed.
+    ///
+    /// `HandMaker::send()` consumes the current step. A failure after that point
+    /// cannot be rolled back, so the only safe state is a terminal one.
+    fn abort_after_handshake_send_error(&mut self, message: String) -> WTypeErr {
+        self.was_killed = true;
+        self.close.abort();
+        WTypeErr::WorkTimeErr(format!(
+            "{message}; connection aborted because the handshake step may already be consumed"
+        ))
     }
 
     /// Install the handshake key and finalize both old-data boundaries.
@@ -609,9 +968,9 @@ impl_ws_connection! {
     ///
     /// A real fback consumes the queue only after the callback accepts the packet; a
     /// fake fback never consumes it. On callback error the queue, including its first
-    /// arrival timestamp, is restored and the fback counter does not advance. Fback
-    /// packets are best-effort and never enter `wait_queue`. The result reports only
-    /// the send that this call performed; scheduling comes from `next_wake_in()`.
+    /// arrival timestamp, remains untouched and the fback counter does not advance.
+    /// Fback packets are best-effort and never enter `wait_queue`. The result reports
+    /// only the send that this call performed; scheduling comes from `next_wake_in()`.
     pub fn send_fback<F>(
         &mut self,
         fake_mode: FakeMode,
@@ -621,39 +980,67 @@ impl_ws_connection! {
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
-
-        let explicit_fake = fake_mode.allows_empty_fback();
-        let serialized_len = {
-            let queue = self.fback_queue.try_borrow().map_err(|_| {
+        if self.close.is_closed() {
+            return Ok(SendResult::Nothing);
+        }
+        let queue_empty = self
+            .fback_queue
+            .try_borrow()
+            .map_err(|_| {
                 WTypeErr::WorkTimeErr("fback_queue is already mutably borrowed".to_string())
-            })?;
-            if queue.is_empty() && !explicit_fake {
-                return Ok(SendResult::Nothing);
-            }
-            if queue.is_empty() {
-                0
-            } else {
-                queue.payload_len_in_bytes().map_err(|error| {
+            })?
+            .is_empty();
+        let close_pending = self.close.close_ack_pending() || self.close.final_close_pending();
+        let explicit_fake = fake_mode.allows_empty_fback() || (queue_empty && close_pending);
+        if queue_empty && !explicit_fake {
+            return Ok(SendResult::Nothing);
+        }
+        let effective_fake = if queue_empty && close_pending {
+            FakeMode::Fake
+        } else {
+            fake_mode
+        };
+        let serialized_len = if queue_empty {
+            0
+        } else {
+            self.fback_queue
+                .try_borrow()
+                .map_err(|_| {
+                    WTypeErr::WorkTimeErr("fback_queue is already mutably borrowed".to_string())
+                })?
+                .payload_len_in_bytes()
+                .map_err(|error| {
                     WTypeErr::WorkTimeErr(format!(
                         "fback_queue payload_len_in_bytes: {error:?}"
                     ))
                 })?
-            }
         };
+        let close_ack = self.close.close_ack_pending();
+        let final_close = self.close.final_close_pending();
         let nctr = {
             let mut x = self.ctrs.my_fback;
             add_two(&mut x).map_err(WTypeErr::WorkTimeErr)?;
             x
         };
         let outcome = self.build_fback_packet(
-            fake_mode,
+            effective_fake,
             serialized_len,
             self.ctrs.my_fback,
+            close_ack,
+            final_close,
             curent_time,
             &mut send_api,
         )?;
 
         self.ctrs.my_fback = nctr;
+        if close_ack {
+            self.close.clear_ack_pending();
+        }
+        if final_close {
+            self.close.note_final_sent();
+            self.was_killed = true;
+        }
+        self.refresh_close_state(curent_time);
         Ok(SendResult::from_outcome(outcome))
     }
 
@@ -664,11 +1051,14 @@ impl_ws_connection! {
     /// build, length, or callback errors leave the batch untouched. The `Rc` handle is
     /// cloned so the payload closure can borrow the queue without borrowing `self`
     /// while `send_any_pack` holds `&mut self`.
+    #[allow(clippy::too_many_arguments)]
     fn build_fback_packet<F>(
         &mut self,
         fake_mode: FakeMode,
         serialized_len: usize,
         packet_ctr: u64,
+        close_ack: bool,
+        final_close: bool,
         curent_time: f32,
         send_api: &mut F,
     ) -> Result<SendOutcome, WTypeErr>
@@ -676,12 +1066,14 @@ impl_ws_connection! {
         F: FnMut(&[u8]) -> Result<(), String>,
     {
         let fback_queue = Rc::clone(&self.fback_queue);
-        let outcome = self.send_any_pack(
+        let outcome = self.send_any_pack_with_flags(
             WhatSend::Fback,
             fake_mode,
             Some(serialized_len),
             serialized_len,
             packet_ctr,
+            close_ack || final_close,
+            final_close,
             |gate| {
                 let queue = fback_queue.try_borrow().map_err(|_| {
                     PayloadErr::FbackQueue(
@@ -698,10 +1090,7 @@ impl_ws_connection! {
             },
         )?;
 
-        let packet_bytes = self.sent_packet(outcome.sent_len)?;
-        if let Err(error) = send_api(packet_bytes) {
-            return Err(WTypeErr::WorkTimeErr(format!("send_api: {error}")));
-        }
+        self.deliver_packet(outcome.sent_len, send_api)?;
 
         if !outcome.is_fake {
             self.fback_queue
@@ -734,9 +1123,13 @@ impl_ws_connection! {
     /// A successful callback records one EMA resend event; the first success in the
     /// scan also applies the one-scan RTO backoff. Then the packet is removed, its
     /// attempts are incremented, and it is reinserted under the same counter. The
-    /// snapshot contract guarantees that every packet yielded by `get_elements_to` is
-    /// still present for the matching `remove(ctr)` in the same scan, so a successful
-    /// send is never silently dropped and never produces a duplicate.
+    /// snapshot contract only guarantees that the entry was present when the scan
+    /// started. The remove/increment/push sequence can still fail on an inconsistent
+    /// queue (missing entry, attempts overflow, or rejected reinsertion). Because the
+    /// bytes were already sent, any such failure is terminal: the connection sets
+    /// `was_killed` and aborts its close state instead of pretending the resend scan
+    /// completed atomically. A callback failure happens before this boundary and leaves
+    /// the current packet queued with unchanged attempts.
     /// Returns [`SendResult::Nothing`] when no packet is due. `reported_next_resend_at`
     /// is the effective deadline of the last reinserted packet, for reporting only.
     /// Use `next_wake_in()` for the next scheduling decision.
@@ -748,11 +1141,18 @@ impl_ws_connection! {
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
+        if self.close.is_closed() {
+            return Ok(SendResult::Nothing);
+        }
         let mut due = std::mem::take(&mut self.prealoc_buf_wait_queue);
         let result = self.resend_due_packets(&mut due, &mut send_api, curent_time);
         due.clear();
         self.prealoc_buf_wait_queue = due;
-        result.map(SendResult::from_option)
+        let outcome = result.map(SendResult::from_option);
+        if outcome.is_ok() {
+            self.refresh_close_state(curent_time);
+        }
+        outcome
     }
 
     /// Scan the wait queue, rebuild each expired packet, and deliver it to `send_api`.
@@ -803,9 +1203,10 @@ impl_ws_connection! {
     /// A callback failure therefore leaves the current packet with its old attempts and
     /// `p_order`; earlier successful packets in the same scan stay processed.
     ///
-    /// `packet` came from the snapshot taken by this same `resend_due_packets` call, so
-    /// `wait_queue.remove(ctr)` must find it. A missing entry is an internal invariant
-    /// violation, reported as an error instead of being treated as a successful no-op.
+    /// Once `deliver_packet` succeeds, all remaining bookkeeping goes through
+    /// [`Self::finish_resend_after_transport`]. That wrapper makes every post-transport
+    /// error terminal in one place, so a future fallible step cannot leave the packet
+    /// sent but missing from the retransmission queue.
     fn send_one_resend<F>(
         &mut self,
         ctr: u64,
@@ -819,19 +1220,59 @@ impl_ws_connection! {
     {
         let payload_len = packet.payload.len();
         let is_fake = packet.is_fake;
-        let mut outcome = self.send_any_pack(
+        let is_close_request =
+            self.close.local_close_requested() && self.close.close_request_sent_ctr() == Some(ctr);
+        let outcome = self.send_any_pack_with_flags(
             WhatSend::DataResending,
             FakeMode::from_is_fake(is_fake),
             Some(payload_len),
             payload_len,
             ctr,
+            is_close_request,
+            false,
             |gate| get_any_payload(&mut PayloadSource::Resend(packet.payload.as_ref()), gate),
         )?;
 
-        let packet_bytes = self.sent_packet(outcome.sent_len)?;
-        send_api(packet_bytes)
-            .map_err(|error| WTypeErr::WorkTimeErr(format!("send_api: {error}")))?;
+        self.deliver_packet(outcome.sent_len, send_api)?;
+        self.finish_resend_after_transport(ctr, outcome, curent_time, backed_off)
+    }
 
+    /// Apply post-transport bookkeeping for one resent packet.
+    ///
+    /// This is the single terminal boundary for a packet whose bytes were already
+    /// accepted by `send_api`. The inner function contains all queue mutations; any
+    /// error escaping it means the packet was sent but its retransmission state could
+    /// not be updated atomically. There is no safe rollback, so the connection is
+    /// poisoned here rather than requiring every future error site to remember
+    /// `was_killed` / `close.abort()`.
+    fn finish_resend_after_transport(
+        &mut self,
+        ctr: u64,
+        outcome: SendOutcome,
+        curent_time: f32,
+        backed_off: &mut bool,
+    ) -> Result<SendOutcome, WTypeErr> {
+        match self.finish_resend_after_transport_inner(ctr, outcome, curent_time, backed_off) {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => Err(self.abort_after_transport_success(format!(
+                "resend queue update for ctr {ctr}: {}",
+                error.err_to_str()
+            ))),
+        }
+    }
+
+    /// Infallible-by-contract core of [`Self::finish_resend_after_transport`].
+    ///
+    /// Every returned error is post-transport and must be wrapped as terminal by the
+    /// caller. EMA/backoff are recorded before the queue update because the packet was
+    /// really sent even if the queue is inconsistent.
+    fn finish_resend_after_transport_inner(
+        &mut self,
+        ctr: u64,
+        mut outcome: SendOutcome,
+        curent_time: f32,
+        backed_off: &mut bool,
+    ) -> Result<SendOutcome, WTypeErr> {
         self.record_resend();
         if !*backed_off {
             self.backoff_latency_after_resend();
@@ -859,46 +1300,29 @@ impl_ws_connection! {
         ));
         Ok(outcome)
     }
+
+    /// Test-only entry point for the post-transport resend boundary.
+    #[cfg(test)]
+    pub(crate) fn f_finish_resend_after_transport(
+        &mut self,
+        ctr: u64,
+        outcome: SendOutcome,
+        curent_time: f32,
+        backed_off: &mut bool,
+    ) -> Result<SendOutcome, WTypeErr> {
+        self.finish_resend_after_transport(ctr, outcome, curent_time, backed_off)
+    }
 }
 
 //micro tools!
 impl_ws_connection! {
-    ///adds a packet to both the fback and udp queues simultaneously
-    pub(crate) fn get_queque_process(
-        &mut self,
-        ctr: u64,
-        ctr_p: f32,
-        data_pack: Rc<[u8]>,
-    ) -> Result<PackAddedStatus, WisErr<String, String>> {
-        let fback_queue = Rc::clone(&self.fback_queue);
-        let mut fback_queue = fback_queue.try_borrow_mut().map_err(|_| {
-            WisErr::Critical("fback_queue is already borrowed".to_string())
-        })?;
-
-        if fback_queue.free_space()? > 0 {
-            if WSQueueState::ElemIdIsBig != self.udp_queue.insert(ctr, &data_pack) {
-                fback_queue.push(ctr, ctr_p).map_err(|err| match err {
-                    WisErr::Warning(message) => {
-                        WisErr::Warning(format!("fback_queue err: {message}"))
-                    }
-                    WisErr::Critical(message) => {
-                        WisErr::Critical(format!("critical fback_queue err: {message}"))
-                    }
-                })?;
-
-                return Ok(PackAddedStatus::WasAdded);
-            }
-            return Ok(PackAddedStatus::UdpQueueCtrIsBig);
-        }
-        Ok(PackAddedStatus::FbackQueueIsfull)
-    }
-
     /// Request a local close. No new files are accepted after this call.
     ///
     /// The call is idempotent. An already queued file and reliable packets in the
     /// retransmission queue may continue to drain according to the send rules.
     pub fn kill(&mut self) -> Result<(), WTypeErr> {
         self.was_killed = true;
+        self.close.request_local();
         Ok(())
     }
 

@@ -12,6 +12,8 @@ mod w1types_test;
 mod w1utils_test;
 
 mod t4param_test;
+mod t5close_state_test;
+mod t5close_test;
 mod t5connector_test;
 mod t5contracts_test;
 mod t5coon_d3_rand_test;

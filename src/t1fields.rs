@@ -839,6 +839,19 @@ pub fn get_headbyte(pack: &mut [u8], topology: &PackTopology) -> Result<HeadByte
 /// if validation or crypto operation fails ensures packet length meets minimal required
 /// size (header + tag) before processing
 ///
+/// # Destructive in-place contract
+///
+/// `crypt` always works directly on the supplied `pack` buffer in place; it does not
+/// create a hidden copy of the packet. The original input bytes are not preserved:
+/// after any call, including an error, `pack` must be treated as consumed and must not
+/// be parsed as the original packet. On success it contains the ciphertext or plaintext
+/// result; on failure its contents are unspecified. A caller that needs the original
+/// bytes, for example to defer an unauthenticated packet for a later retry, must copy
+/// them before calling `crypt`.
+///
+/// The TTL and HeadCRC restoration described below is only field-level restoration for
+/// those unauthenticated fields. It does not restore the original packet.
+///
 /// during encryption:
 /// - requires either a counter, a nonce, or both; if neither present, returns error
 /// - if nonce is used, calls nonce_gener to fill the nonce field in the header with

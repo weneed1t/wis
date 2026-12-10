@@ -395,6 +395,7 @@ fn watchdog_no_busy_loop() {
         crate::t5connecta::WakeState {
             fback: WakeDeadline::None,
             resend: WakeDeadline::None,
+            close: WakeDeadline::None,
             send: false,
         }
     );

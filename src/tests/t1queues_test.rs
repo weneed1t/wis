@@ -808,6 +808,120 @@ mod tests_wudp {
     use crate::t1queues::*;
     use crate::w1types::WSQueueState;
 
+    #[derive(Clone, Copy)]
+    enum InsertApi {
+        Insert,
+        InsertWith,
+    }
+
+    /// Test-only adapter that runs the same insertion scenario through `insert` or
+    /// `insert_with`. Deref keeps the rest of the existing assertions unchanged.
+    struct InsertTestQueue<T> {
+        inner: WSUdpLike<T>,
+        api: InsertApi,
+    }
+
+    impl<T: Clone> InsertTestQueue<T> {
+        fn new(capacity: usize, api: InsertApi) -> Self {
+            Self {
+                inner: WSUdpLike::new(capacity).unwrap(),
+                api,
+            }
+        }
+
+        fn insert(&mut self, item_ctr: u64, item: &T) -> WSQueueState {
+            match self.api {
+                InsertApi::Insert => self.inner.insert(item_ctr, item),
+                InsertApi::InsertWith => self.inner.insert_with(item_ctr, || item.clone()),
+            }
+        }
+    }
+
+    impl<T> std::ops::Deref for InsertTestQueue<T> {
+        type Target = WSUdpLike<T>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.inner
+        }
+    }
+
+    impl<T> std::ops::DerefMut for InsertTestQueue<T> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.inner
+        }
+    }
+
+    fn assert_same_queue_state<T>(left: &WSUdpLike<T>, right: &WSUdpLike<T>)
+    where
+        T: Clone + PartialEq + std::fmt::Debug,
+    {
+        assert_eq!(left.in_queue, right.in_queue);
+        assert_eq!(left.k_mod, right.k_mod);
+        assert_eq!(left.last_give_ctr, right.last_give_ctr);
+        assert_eq!(left.largest_ctr, right.largest_ctr);
+        assert_eq!(left.test_get_state(), right.test_get_state());
+    }
+
+    #[test]
+    fn test_insert_with_matches_insert_and_builder_is_lazy() {
+        #[derive(Clone, Copy)]
+        enum Step {
+            Insert(u64),
+            Drain,
+        }
+
+        let steps = [
+            Step::Insert(4),
+            Step::Insert(0),
+            Step::Insert(2),
+            Step::Insert(3),
+            Step::Insert(5),
+            Step::Insert(1),
+            Step::Insert(6),
+            Step::Insert(7),
+            Step::Insert(3),
+            Step::Insert(8),
+            Step::Drain,
+            Step::Insert(8),
+            Step::Insert(7),
+            Step::Insert(9),
+            Step::Insert(10),
+            Step::Insert(16),
+            Step::Insert(15),
+        ];
+
+        let mut direct = WSUdpLike::<u32>::new(8).unwrap();
+        let mut lazy = WSUdpLike::<u32>::new(8).unwrap();
+
+        for step in steps {
+            match step {
+                Step::Insert(ctr) => {
+                    let direct_state = direct.insert(ctr, &7);
+                    let mut called = false;
+                    let lazy_state = lazy.insert_with(ctr, || {
+                        called = true;
+                        7
+                    });
+
+                    assert_eq!(direct_state, lazy_state);
+                    assert_eq!(
+                        called,
+                        direct_state == WSQueueState::SuccessfulInsertion,
+                        "builder for ctr {ctr} called={called}, state={direct_state:?}"
+                    );
+                },
+                Step::Drain => {
+                    assert_eq!(
+                        direct.get_queue(None).unwrap(),
+                        lazy.get_queue(None).unwrap()
+                    );
+                },
+            }
+
+            assert_same_queue_state(&direct, &lazy);
+        }
+    }
+
     #[test]
     fn test_segment() {
         let mut vv = vec![];
@@ -879,262 +993,266 @@ mod tests_wudp {
 
     #[test]
     fn test_hands() {
-        let mut vv = vec![];
+        for api in [InsertApi::Insert, InsertApi::InsertWith] {
+            let mut vv = vec![];
 
-        for is_pre in [false, true, false, true, true, true, false, false, false].iter() {
-            let mut xx: WSUdpLike<f32> = WSUdpLike::new(8).unwrap();
-            assert!(xx.capacity() == 8);
-            let eleme = 0.0;
-            {
+            for is_pre in [false, true, false, true, true, true, false, false, false].iter() {
+                let mut xx = InsertTestQueue::new(8, api);
+                assert!(xx.capacity() == 8);
+                let eleme = 0.0;
                 {
+                    {
+                        assert_eq!(xx.last_ctr_get(), None);
+                        assert_eq!(xx.how_items_in_me(), 0);
+                        assert_eq!(xx.free_space().unwrap(), xx.capacity());
+                        assert!(xx.is_empty());
+                        assert_eq!(xx.get_largest_ctr(), None);
+                        //
+                        assert_eq!(xx.insert(4, &eleme), WSQueueState::SuccessfulInsertion); //1
+                        assert!(xx.gap_in_queue());
+                        assert_eq!(xx.insert(0, &eleme), WSQueueState::SuccessfulInsertion); //2
+                        //
+                        assert_eq!(xx.last_ctr_get(), None);
+                        assert_eq!(xx.how_items_in_me(), 2);
+                        assert_eq!(xx.free_space().unwrap(), xx.capacity() - 2);
+                        assert!(!xx.is_empty());
+                        assert_eq!(xx.get_largest_ctr(), Some(4));
+                        //
+                        assert_eq!(xx.insert(2, &eleme), WSQueueState::SuccessfulInsertion); //3
+                        assert!(xx.gap_in_queue());
+                        assert_eq!(xx.insert(3, &eleme), WSQueueState::SuccessfulInsertion); //4
+                        assert_eq!(xx.insert(5, &eleme), WSQueueState::SuccessfulInsertion); //5
+                        //
+                        assert_eq!(xx.last_ctr_get(), None);
+                        assert_eq!(xx.how_items_in_me(), 5);
+                        assert!(!xx.is_empty());
+                        assert_eq!(xx.get_largest_ctr(), Some(5));
+                        //
+                    }
+                    assert_eq!(xx.insert(6, &eleme), WSQueueState::SuccessfulInsertion); //6
+                    assert_eq!(xx.insert(7, &eleme), WSQueueState::SuccessfulInsertion); //7
+                    assert_eq!(xx.insert(8, &eleme), WSQueueState::ElemIdIsBig); //8
+                    assert_eq!(xx.insert(3, &eleme), WSQueueState::ElemIsAlreadyIn); //9
+                    assert_eq!(xx.insert(1, &eleme), WSQueueState::SuccessfulInsertion); //10
+                    assert!(!xx.gap_in_queue());
+                    assert_eq!(xx.in_queue, 8);
+                    assert_eq!(xx.free_space().unwrap(), xx.capacity() - 8);
+                    //
                     assert_eq!(xx.last_ctr_get(), None);
-                    assert_eq!(xx.how_items_in_me(), 0);
-                    assert_eq!(xx.free_space().unwrap(), xx.capacity());
-                    assert!(xx.is_empty());
-                    assert_eq!(xx.get_largest_ctr(), None);
-                    //
-                    assert_eq!(xx.insert(4, &eleme), WSQueueState::SuccessfulInsertion); //1
-                    assert!(xx.gap_in_queue());
-                    assert_eq!(xx.insert(0, &eleme), WSQueueState::SuccessfulInsertion); //2
-                    //
-                    assert_eq!(xx.last_ctr_get(), None);
-                    assert_eq!(xx.how_items_in_me(), 2);
-                    assert_eq!(xx.free_space().unwrap(), xx.capacity() - 2);
-                    assert!(!xx.is_empty());
-                    assert_eq!(xx.get_largest_ctr(), Some(4));
-                    //
-                    assert_eq!(xx.insert(2, &eleme), WSQueueState::SuccessfulInsertion); //3
-                    assert!(xx.gap_in_queue());
-                    assert_eq!(xx.insert(3, &eleme), WSQueueState::SuccessfulInsertion); //4
-                    assert_eq!(xx.insert(5, &eleme), WSQueueState::SuccessfulInsertion); //5
-                    //
-                    assert_eq!(xx.last_ctr_get(), None);
-                    assert_eq!(xx.how_items_in_me(), 5);
-                    assert!(!xx.is_empty());
-                    assert_eq!(xx.get_largest_ctr(), Some(5));
-                    //
+                    assert_eq!(xx.how_items_in_me(), 8);
+                    assert_eq!(xx.get_largest_ctr(), Some(7));
                 }
-                assert_eq!(xx.insert(6, &eleme), WSQueueState::SuccessfulInsertion); //6
-                assert_eq!(xx.insert(7, &eleme), WSQueueState::SuccessfulInsertion); //7
-                assert_eq!(xx.insert(8, &eleme), WSQueueState::ElemIdIsBig); //8
-                assert_eq!(xx.insert(3, &eleme), WSQueueState::ElemIsAlreadyIn); //9
-                assert_eq!(xx.insert(1, &eleme), WSQueueState::SuccessfulInsertion); //10
-                assert!(!xx.gap_in_queue());
-                assert_eq!(xx.in_queue, 8);
-                assert_eq!(xx.free_space().unwrap(), xx.capacity() - 8);
-                //
-                assert_eq!(xx.last_ctr_get(), None);
-                assert_eq!(xx.how_items_in_me(), 8);
-                assert_eq!(xx.get_largest_ctr(), Some(7));
-            }
-            assert_eq!(
-                test_api(&mut xx, *is_pre, &mut vv),
-                vec![
-                    (0, 0.0),
-                    (1, 0.0),
-                    (2, 0.0),
-                    (3, 0.0),
-                    (4, 0.0),
-                    (5, 0.0),
-                    (6, 0.0),
-                    (7, 0.0)
-                ]
-            );
-            {
-                assert!(!xx.gap_in_queue());
-                assert_eq!(xx.insert(9, &eleme), WSQueueState::SuccessfulInsertion);
-
-                assert_eq!(xx.insert(11, &eleme), WSQueueState::SuccessfulInsertion);
-
-                assert_eq!(xx.insert(12, &eleme), WSQueueState::SuccessfulInsertion);
-                assert!(xx.gap_in_queue());
-                assert_eq!(test_api(&mut xx, *is_pre, &mut vv), vec![]);
-                //
-                assert_eq!(xx.last_ctr_get(), Some(7));
-                assert_eq!(xx.how_items_in_me(), 3);
-                assert_eq!(xx.get_largest_ctr(), Some(12));
-                //
-                assert_eq!(xx.insert(10, &eleme), WSQueueState::SuccessfulInsertion);
-                assert_eq!(xx.insert(13, &eleme), WSQueueState::SuccessfulInsertion);
-                assert_eq!(test_api(&mut xx, *is_pre, &mut vv), vec![]);
-                assert!(xx.gap_in_queue());
-                //
-                assert_eq!(xx.last_ctr_get(), Some(7));
-                assert_eq!(xx.how_items_in_me(), 5);
-                assert_eq!(xx.get_largest_ctr(), Some(13));
-                //
-                assert_eq!(xx.insert(8, &eleme), WSQueueState::SuccessfulInsertion);
                 assert_eq!(
-                    test_api(&mut xx, *is_pre, &mut vv),
+                    test_api(&mut xx.inner, *is_pre, &mut vv),
                     vec![
-                        (8, 0.0),
-                        (9, 0.0),
-                        (10, 0.0),
-                        (11, 0.0),
-                        (12, 0.0),
-                        (13, 0.0)
+                        (0, 0.0),
+                        (1, 0.0),
+                        (2, 0.0),
+                        (3, 0.0),
+                        (4, 0.0),
+                        (5, 0.0),
+                        (6, 0.0),
+                        (7, 0.0)
                     ]
                 );
+                {
+                    assert!(!xx.gap_in_queue());
+                    assert_eq!(xx.insert(9, &eleme), WSQueueState::SuccessfulInsertion);
+
+                    assert_eq!(xx.insert(11, &eleme), WSQueueState::SuccessfulInsertion);
+
+                    assert_eq!(xx.insert(12, &eleme), WSQueueState::SuccessfulInsertion);
+                    assert!(xx.gap_in_queue());
+                    assert_eq!(test_api(&mut xx.inner, *is_pre, &mut vv), vec![]);
+                    //
+                    assert_eq!(xx.last_ctr_get(), Some(7));
+                    assert_eq!(xx.how_items_in_me(), 3);
+                    assert_eq!(xx.get_largest_ctr(), Some(12));
+                    //
+                    assert_eq!(xx.insert(10, &eleme), WSQueueState::SuccessfulInsertion);
+                    assert_eq!(xx.insert(13, &eleme), WSQueueState::SuccessfulInsertion);
+                    assert_eq!(test_api(&mut xx.inner, *is_pre, &mut vv), vec![]);
+                    assert!(xx.gap_in_queue());
+                    //
+                    assert_eq!(xx.last_ctr_get(), Some(7));
+                    assert_eq!(xx.how_items_in_me(), 5);
+                    assert_eq!(xx.get_largest_ctr(), Some(13));
+                    //
+                    assert_eq!(xx.insert(8, &eleme), WSQueueState::SuccessfulInsertion);
+                    assert_eq!(
+                        test_api(&mut xx.inner, *is_pre, &mut vv),
+                        vec![
+                            (8, 0.0),
+                            (9, 0.0),
+                            (10, 0.0),
+                            (11, 0.0),
+                            (12, 0.0),
+                            (13, 0.0)
+                        ]
+                    );
+                }
+                {
+                    assert_eq!(xx.insert(12, &eleme), WSQueueState::ElemIdIsSmall);
+                    assert_eq!(xx.insert(13, &eleme), WSQueueState::ElemIdIsSmall);
+
+                    assert_eq!(xx.insert(22, &eleme), WSQueueState::ElemIdIsBig);
+                    assert_eq!(xx.insert(21, &eleme), WSQueueState::SuccessfulInsertion);
+                    assert_eq!(xx.insert(2, &eleme), WSQueueState::ElemIdIsSmall);
+
+                    //
+                    assert_eq!(xx.last_ctr_get(), Some(13));
+                    assert_eq!(xx.how_items_in_me(), 1);
+                    assert_eq!(xx.free_space().unwrap(), xx.capacity() - 1);
+                    assert_eq!(xx.get_largest_ctr(), Some(21));
+                    //
+                    assert_eq!(xx.insert(14, &eleme), WSQueueState::SuccessfulInsertion);
+                    assert_eq!(test_api(&mut xx.inner, *is_pre, &mut vv), vec![(14, 0.0)]);
+
+                    assert_eq!(xx.insert(15, &eleme), WSQueueState::SuccessfulInsertion);
+                    assert_eq!(xx.insert(16, &eleme), WSQueueState::SuccessfulInsertion);
+
+                    assert_eq!(xx.insert(17, &eleme), WSQueueState::SuccessfulInsertion);
+                    assert_eq!(xx.insert(18, &eleme), WSQueueState::SuccessfulInsertion);
+                    assert_eq!(xx.insert(19, &eleme), WSQueueState::SuccessfulInsertion);
+                    assert_eq!(xx.insert(20, &eleme), WSQueueState::SuccessfulInsertion);
+                }
+                assert_eq!(
+                    test_api(&mut xx.inner, *is_pre, &mut vv),
+                    vec![
+                        (15, 0.0),
+                        (16, 0.0),
+                        (17, 0.0),
+                        (18, 0.0),
+                        (19, 0.0),
+                        (20, 0.0),
+                        (21, 0.0)
+                    ]
+                );
+
+                let mut xx = InsertTestQueue::new(7, api);
+                assert!(!xx.gap_in_queue());
+                assert_eq!(xx.insert(0, &eleme), WSQueueState::SuccessfulInsertion); //1
+                assert!(!xx.gap_in_queue());
+                assert_eq!(xx.insert(1, &eleme), WSQueueState::SuccessfulInsertion); //2
+                assert_eq!(xx.insert(2, &eleme), WSQueueState::SuccessfulInsertion); //3
+                assert_eq!(xx.insert(3, &eleme), WSQueueState::SuccessfulInsertion); //4
+                assert!(!xx.gap_in_queue());
+                assert_eq!(xx.insert(4, &eleme), WSQueueState::SuccessfulInsertion); //5
+                assert_eq!(xx.insert(5, &eleme), WSQueueState::SuccessfulInsertion); //6
+                assert_eq!(xx.insert(6, &eleme), WSQueueState::SuccessfulInsertion); //7
+                assert_eq!(xx.in_queue, 7);
+                assert_eq!(
+                    test_api(&mut xx.inner, *is_pre, &mut vv),
+                    (vec![
+                        (0, 0.0),
+                        (1, 0.0),
+                        (2, 0.0),
+                        (3, 0.0),
+                        (4, 0.0),
+                        (5, 0.0),
+                        (6, 0.0)
+                    ])
+                );
+
+                let mut xx = InsertTestQueue::new(7, api);
+
+                assert_eq!(xx.insert(0, &eleme), WSQueueState::SuccessfulInsertion); //1
+                assert_eq!(xx.in_queue, 1);
+                assert_eq!(test_api(&mut xx.inner, *is_pre, &mut vv), (vec![(0, 0.0)]));
+
+                assert_eq!(xx.insert(1, &eleme), WSQueueState::SuccessfulInsertion); //2
+                assert_eq!(xx.in_queue, 1);
+                assert_eq!(
+                    test_api(&mut xx.inner, *is_pre, &mut vv),
+                    (vec![(1, 0.0)]),
+                    "{:?}",
+                    xx.data
+                );
+
+                assert_eq!(xx.insert(2, &eleme), WSQueueState::SuccessfulInsertion); //3
+
+                assert_eq!(xx.in_queue, 1);
+                assert_eq!(test_api(&mut xx.inner, *is_pre, &mut vv), (vec![(2, 0.0)]));
+
+                assert_eq!(xx.insert(3, &eleme), WSQueueState::SuccessfulInsertion); //4
+                assert_eq!(xx.in_queue, 1);
+                assert_eq!(test_api(&mut xx.inner, *is_pre, &mut vv), (vec![(3, 0.0)]));
+
+                assert_eq!(xx.insert(4, &eleme), WSQueueState::SuccessfulInsertion); //5
+                assert_eq!(xx.insert(5, &eleme), WSQueueState::SuccessfulInsertion); //6
+                assert_eq!(xx.insert(6, &eleme), WSQueueState::SuccessfulInsertion); //7
+                assert_eq!(xx.insert(7, &eleme), WSQueueState::SuccessfulInsertion); //5
+                assert_eq!(xx.insert(8, &eleme), WSQueueState::SuccessfulInsertion); //6
+                assert_eq!(xx.insert(9, &eleme), WSQueueState::SuccessfulInsertion); //7
+                assert_eq!(xx.insert(10, &eleme), WSQueueState::SuccessfulInsertion); //5
+                assert_eq!(xx.insert(11, &eleme), WSQueueState::ElemIdIsBig); //6
+                assert_eq!(xx.in_queue, 7);
+                assert_eq!(
+                    test_api(&mut xx.inner, *is_pre, &mut vv),
+                    (vec![
+                        (4, 0.0),
+                        (5, 0.0),
+                        (6, 0.0),
+                        (7, 0.0),
+                        (8, 0.0),
+                        (9, 0.0),
+                        (10, 0.0)
+                    ])
+                );
             }
-            {
-                assert_eq!(xx.insert(12, &eleme), WSQueueState::ElemIdIsSmall);
-                assert_eq!(xx.insert(13, &eleme), WSQueueState::ElemIdIsSmall);
-
-                assert_eq!(xx.insert(22, &eleme), WSQueueState::ElemIdIsBig);
-                assert_eq!(xx.insert(21, &eleme), WSQueueState::SuccessfulInsertion);
-                assert_eq!(xx.insert(2, &eleme), WSQueueState::ElemIdIsSmall);
-
-                //
-                assert_eq!(xx.last_ctr_get(), Some(13));
-                assert_eq!(xx.how_items_in_me(), 1);
-                assert_eq!(xx.free_space().unwrap(), xx.capacity() - 1);
-                assert_eq!(xx.get_largest_ctr(), Some(21));
-                //
-                assert_eq!(xx.insert(14, &eleme), WSQueueState::SuccessfulInsertion);
-                assert_eq!(test_api(&mut xx, *is_pre, &mut vv), vec![(14, 0.0)]);
-
-                assert_eq!(xx.insert(15, &eleme), WSQueueState::SuccessfulInsertion);
-                assert_eq!(xx.insert(16, &eleme), WSQueueState::SuccessfulInsertion);
-
-                assert_eq!(xx.insert(17, &eleme), WSQueueState::SuccessfulInsertion);
-                assert_eq!(xx.insert(18, &eleme), WSQueueState::SuccessfulInsertion);
-                assert_eq!(xx.insert(19, &eleme), WSQueueState::SuccessfulInsertion);
-                assert_eq!(xx.insert(20, &eleme), WSQueueState::SuccessfulInsertion);
-            }
-            assert_eq!(
-                test_api(&mut xx, *is_pre, &mut vv),
-                vec![
-                    (15, 0.0),
-                    (16, 0.0),
-                    (17, 0.0),
-                    (18, 0.0),
-                    (19, 0.0),
-                    (20, 0.0),
-                    (21, 0.0)
-                ]
-            );
-
-            let mut xx: WSUdpLike<f32> = WSUdpLike::new(7).unwrap();
-            assert!(!xx.gap_in_queue());
-            assert_eq!(xx.insert(0, &eleme), WSQueueState::SuccessfulInsertion); //1
-            assert!(!xx.gap_in_queue());
-            assert_eq!(xx.insert(1, &eleme), WSQueueState::SuccessfulInsertion); //2
-            assert_eq!(xx.insert(2, &eleme), WSQueueState::SuccessfulInsertion); //3
-            assert_eq!(xx.insert(3, &eleme), WSQueueState::SuccessfulInsertion); //4
-            assert!(!xx.gap_in_queue());
-            assert_eq!(xx.insert(4, &eleme), WSQueueState::SuccessfulInsertion); //5
-            assert_eq!(xx.insert(5, &eleme), WSQueueState::SuccessfulInsertion); //6
-            assert_eq!(xx.insert(6, &eleme), WSQueueState::SuccessfulInsertion); //7
-            assert_eq!(xx.in_queue, 7);
-            assert_eq!(
-                test_api(&mut xx, *is_pre, &mut vv),
-                (vec![
-                    (0, 0.0),
-                    (1, 0.0),
-                    (2, 0.0),
-                    (3, 0.0),
-                    (4, 0.0),
-                    (5, 0.0),
-                    (6, 0.0)
-                ])
-            );
-
-            let mut xx: WSUdpLike<f32> = WSUdpLike::new(7).unwrap();
-
-            assert_eq!(xx.insert(0, &eleme), WSQueueState::SuccessfulInsertion); //1
-            assert_eq!(xx.in_queue, 1);
-            assert_eq!(test_api(&mut xx, *is_pre, &mut vv), (vec![(0, 0.0)]));
-
-            assert_eq!(xx.insert(1, &eleme), WSQueueState::SuccessfulInsertion); //2
-            assert_eq!(xx.in_queue, 1);
-            assert_eq!(
-                test_api(&mut xx, *is_pre, &mut vv),
-                (vec![(1, 0.0)]),
-                "{:?}",
-                xx.data
-            );
-
-            assert_eq!(xx.insert(2, &eleme), WSQueueState::SuccessfulInsertion); //3
-
-            assert_eq!(xx.in_queue, 1);
-            assert_eq!(test_api(&mut xx, *is_pre, &mut vv), (vec![(2, 0.0)]));
-
-            assert_eq!(xx.insert(3, &eleme), WSQueueState::SuccessfulInsertion); //4
-            assert_eq!(xx.in_queue, 1);
-            assert_eq!(test_api(&mut xx, *is_pre, &mut vv), (vec![(3, 0.0)]));
-
-            assert_eq!(xx.insert(4, &eleme), WSQueueState::SuccessfulInsertion); //5
-            assert_eq!(xx.insert(5, &eleme), WSQueueState::SuccessfulInsertion); //6
-            assert_eq!(xx.insert(6, &eleme), WSQueueState::SuccessfulInsertion); //7
-            assert_eq!(xx.insert(7, &eleme), WSQueueState::SuccessfulInsertion); //5
-            assert_eq!(xx.insert(8, &eleme), WSQueueState::SuccessfulInsertion); //6
-            assert_eq!(xx.insert(9, &eleme), WSQueueState::SuccessfulInsertion); //7
-            assert_eq!(xx.insert(10, &eleme), WSQueueState::SuccessfulInsertion); //5
-            assert_eq!(xx.insert(11, &eleme), WSQueueState::ElemIdIsBig); //6
-            assert_eq!(xx.in_queue, 7);
-            assert_eq!(
-                test_api(&mut xx, *is_pre, &mut vv),
-                (vec![
-                    (4, 0.0),
-                    (5, 0.0),
-                    (6, 0.0),
-                    (7, 0.0),
-                    (8, 0.0),
-                    (9, 0.0),
-                    (10, 0.0)
-                ])
-            );
         }
     }
 
     #[test]
     fn test_gap() {
-        let mut vv = vec![];
-        for is_pre in [false, true, false, true, true, true, false, false, false].iter() {
-            let mut xx: WSUdpLike<f32> = WSUdpLike::new(20).unwrap();
-            assert!(xx.capacity() == 20);
-            let eleme = 0.0;
-            {
-                assert!(!xx.gap_in_queue());
-                xx.insert(0, &eleme);
-                assert!(!xx.gap_in_queue());
-                xx.insert(1, &eleme);
-                xx.insert(1, &eleme);
-                xx.insert(3, &eleme);
-                assert!(xx.gap_in_queue());
-                xx.insert(4, &eleme);
-                xx.insert(5, &eleme);
-                assert!(xx.gap_in_queue());
-                xx.insert(2, &eleme);
-                assert!(!xx.gap_in_queue());
-                xx.insert(7, &eleme);
-                assert!(xx.gap_in_queue());
-                xx.insert(6, &eleme);
-                assert!(!xx.gap_in_queue());
-                test_api(&mut xx, *is_pre, &mut vv);
-                assert!(!xx.gap_in_queue());
-                //
-                xx.insert(9, &eleme);
-                assert!(xx.gap_in_queue());
-                xx.insert(8, &eleme);
-                assert!(!xx.gap_in_queue());
-                test_api(&mut xx, *is_pre, &mut vv);
-                xx.insert(11, &eleme);
-                xx.insert(12, &eleme);
-                xx.insert(13, &eleme);
-                assert!(xx.gap_in_queue());
+        for api in [InsertApi::Insert, InsertApi::InsertWith] {
+            let mut vv = vec![];
+            for is_pre in [false, true, false, true, true, true, false, false, false].iter() {
+                let mut xx = InsertTestQueue::new(20, api);
+                assert!(xx.capacity() == 20);
+                let eleme = 0.0;
+                {
+                    assert!(!xx.gap_in_queue());
+                    xx.insert(0, &eleme);
+                    assert!(!xx.gap_in_queue());
+                    xx.insert(1, &eleme);
+                    xx.insert(1, &eleme);
+                    xx.insert(3, &eleme);
+                    assert!(xx.gap_in_queue());
+                    xx.insert(4, &eleme);
+                    xx.insert(5, &eleme);
+                    assert!(xx.gap_in_queue());
+                    xx.insert(2, &eleme);
+                    assert!(!xx.gap_in_queue());
+                    xx.insert(7, &eleme);
+                    assert!(xx.gap_in_queue());
+                    xx.insert(6, &eleme);
+                    assert!(!xx.gap_in_queue());
+                    test_api(&mut xx.inner, *is_pre, &mut vv);
+                    assert!(!xx.gap_in_queue());
+                    //
+                    xx.insert(9, &eleme);
+                    assert!(xx.gap_in_queue());
+                    xx.insert(8, &eleme);
+                    assert!(!xx.gap_in_queue());
+                    test_api(&mut xx.inner, *is_pre, &mut vv);
+                    xx.insert(11, &eleme);
+                    xx.insert(12, &eleme);
+                    xx.insert(13, &eleme);
+                    assert!(xx.gap_in_queue());
 
-                xx.insert(10, &eleme);
-                assert!(!xx.gap_in_queue());
-                //
-                xx.insert(15, &eleme);
-                xx.insert(16, &eleme);
-                xx.insert(17, &eleme);
-                assert!(xx.gap_in_queue());
-                test_api(&mut xx, *is_pre, &mut vv);
-                assert!(xx.gap_in_queue());
-                xx.insert(14, &eleme);
-                assert!(!xx.gap_in_queue());
+                    xx.insert(10, &eleme);
+                    assert!(!xx.gap_in_queue());
+                    //
+                    xx.insert(15, &eleme);
+                    xx.insert(16, &eleme);
+                    xx.insert(17, &eleme);
+                    assert!(xx.gap_in_queue());
+                    test_api(&mut xx.inner, *is_pre, &mut vv);
+                    assert!(xx.gap_in_queue());
+                    xx.insert(14, &eleme);
+                    assert!(!xx.gap_in_queue());
+                }
             }
         }
     }

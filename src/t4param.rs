@@ -46,7 +46,14 @@ pub struct NeedyParam {
     pub ttl_slice_len: Option<usize>,
 }
 
-/// (absolute_maximal_len_in_sheme,absolute_maximal_len_in_sheme_only_fback, counter_slice_len, ttl_len_slice)
+/// Build the scheme-derived limits used by [`WsConnectParam::new`].
+///
+/// `NeedyParam` contains:
+/// - `absolute_maximal_overhead` — maximum packet overhead across the packet kinds
+///   used by the scheme;
+/// - `absolute_maximal_fback_overhead` — maximum fback packet overhead;
+/// - `counter_slice_len` — size of the counter field;
+/// - `ttl_slice_len` — optional size of the TTL field.
 pub fn get_max_len_ctr_len_ttl_len_opt(scheme: PackScheme) -> Result<NeedyParam, String> {
     Ok(match scheme {
         PackScheme::GroupPack(x) => {
@@ -70,7 +77,8 @@ pub fn get_max_len_ctr_len_ttl_len_opt(scheme: PackScheme) -> Result<NeedyParam,
         },
         PackScheme::OnePack(x) => NeedyParam {
             absolute_maximal_overhead: x.overhead_len(),
-            absolute_maximal_fback_overhead: x.overhead_len(), //the zeroth and first values ​​of the tuple are the same, since the same topology is used for data and fback
+            // OnePack uses the same topology for data and fback, so both overheads match.
+            absolute_maximal_fback_overhead: x.overhead_len(),
             counter_slice_len: x
                 .counter_slice()
                 .ok_or(
@@ -85,9 +93,13 @@ pub fn get_max_len_ctr_len_ttl_len_opt(scheme: PackScheme) -> Result<NeedyParam,
 
 #[derive(Debug, PartialEq, Clone)]
 ///static algorithm settings that do not change—in other words, constants
+///
+/// All time values use caller-defined relative units. The same scale must be used for
+/// `current_time` and every timing parameter; the library does not assume milliseconds.
 pub struct WsConnectParam {
     scheme: PackScheme,
     mtu: usize,
+    // The historical `_ms_` suffix does not imply milliseconds; these are relative units.
     min_ms_latency: f32,
     max_ms_latency: f32,
     start_ms_latency: f32,
@@ -95,15 +107,16 @@ pub struct WsConnectParam {
     max_num_attempts_resend_package: usize,
     /// Fixed delay before a clean fback queue is serialized.
     ///
-    /// Units match `current_time` (currently milliseconds). The delay starts when the
-    /// first packet enters an empty fback queue; later packets do not move it.
+    /// Units match `current_time` and are caller-defined relative units, not necessarily
+    /// milliseconds. The delay starts when the first packet enters an empty fback queue;
+    /// later packets do not move it.
     sleep_time_fback: f32,
     /// Extra guard time added to the effective resend deadline.
     ///
     /// This value filters scheduling noise: it is not part of the raw RTO stored in
     /// `wait_queue.p_order`, and it is not added to the fback deadline. Units match
-    /// `current_time` (currently milliseconds). Must be finite, non-negative, and no
-    /// greater than half of `max_ms_latency`.
+    /// `current_time` and are caller-defined relative units. Must be finite,
+    /// non-negative, and no greater than half of `max_ms_latency`.
     rto_noise_filtering: f32,
     ttl: Option<Ttl>,
     maximum_length_udp_queue_packages: usize,
@@ -598,7 +611,7 @@ impl WsConnectParamBuilder {
     /// X = X+X*latency_increase_coefficient</br>  The value of X changes dynamically
     /// during the operation of the algorithm,</br>  and the values of max_ms_latency
     /// and min_ms_latency</br>  limit its limits so that the sender does not wait
-    /// forever or wait 0.0 ms.</br>
+    /// forever or wait for zero time. Values use caller-defined relative units.</br>
     pub fn max_ms_latency(mut self, value: f32) -> Self {
         self.max_ms_latency = value;
         self
@@ -610,13 +623,14 @@ impl WsConnectParamBuilder {
     /// X = X+X*latency_increase_coefficient</br>  The value of X changes dynamically
     /// during the operation of the algorithm,</br>  and the values of max_ms_latency
     /// and min_ms_latency</br>  limit its limits so that the sender does not wait
-    /// forever or wait 0.0 ms.</br>
+    /// forever or wait for zero time. Values use caller-defined relative units.</br>
     pub fn min_ms_latency(mut self, value: f32) -> Self {
         self.min_ms_latency = value;
         self
     }
     ///see description max_ms_latency ^^^ +</br></br>
     /// initial latency must be between max_ms_latency: f32 and min_ms_latency: f32,</br>
+    /// Values use caller-defined relative units.</br>
     pub fn start_ms_latency(mut self, value: f32) -> Self {
         self.start_ms_latency = value;
         self
@@ -634,7 +648,8 @@ impl WsConnectParamBuilder {
     /// Fixed delay before a non-empty fback queue is serialized.
     ///
     /// The delay starts when the first packet enters a clean fback queue; later packets
-    /// do not reset it. The value must be finite, non-negative, and no greater than
+    /// do not reset it. Values use the same caller-defined relative units as
+    /// `current_time`. The value must be finite, non-negative, and no greater than
     /// `max_ms_latency`.
     pub fn sleep_time_fback(mut self, value: f32) -> Self {
         self.sleep_time_fback = value;
@@ -643,9 +658,10 @@ impl WsConnectParamBuilder {
     /// Extra guard time added to the effective resend deadline.
     ///
     /// This filters scheduler/timer noise without changing the raw RTO stored in the
-    /// wait queue and without delaying fback serialization. The value must be finite,
+    /// wait queue and without delaying fback serialization. Values use the same
+    /// caller-defined relative units as `current_time`. The value must be finite,
     /// non-negative, and no greater than half of `max_ms_latency`. The default is
-    /// `0.0`; `1.0..=5.0` is a reasonable range for millisecond clocks.
+    /// `0.0`; small values should be chosen relative to the caller's clock scale.
     pub fn rto_noise_filtering(mut self, value: f32) -> Self {
         self.rto_noise_filtering = value;
         self
@@ -868,7 +884,13 @@ use crate::t0pology::PackTopology;
 #[cfg(test)]
 ///for test
 pub fn base_builder_pub(topo: PackTopology) -> WsConnectParamBuilder {
-    WsConnectParamBuilder::new(PackScheme::OnePack(topo.clone()))
+    base_builder_pub_with_scheme(PackScheme::OnePack(topo))
+}
+
+#[cfg(test)]
+///for test
+pub fn base_builder_pub_with_scheme(scheme: PackScheme) -> WsConnectParamBuilder {
+    WsConnectParamBuilder::new(scheme)
         .max_ms_latency(100.0)
         .min_ms_latency(10.0)
         .start_ms_latency(50.0)

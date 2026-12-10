@@ -17,6 +17,13 @@ use crate::tests::harness_test::{
     test_connection_with_fresh_handshake_and_timing_instant_feedback,
 };
 
+#[derive(Clone, Copy, Debug)]
+enum DrainFailure {
+    InvalidHeader,
+    DeclaredTooLarge,
+    HandshakeRecv,
+}
+
 #[test]
 fn data_key_boundary_success_matrix() {
     for side in [KeySide::Below, KeySide::At, KeySide::Above] {
@@ -297,27 +304,35 @@ fn close_flags_are_applied_only_after_authentication() {
         .recv_data(parsed_from(&mut data, &topology, info))
         .unwrap();
     assert!(!data_conn.get_files().is_empty());
-    assert!(data_conn.peer_kill_received);
+    assert!(data_conn.peer_kill_received());
     assert!(data_conn.was_killed);
-    assert_eq!(data_conn.close_request_counter, Some(0));
+    assert_eq!(data_conn.close_request_counter(), Some(0));
 
     let mut fback_conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
     install_new_key(&mut fback_conn, &NEW_KEY, None);
-    let mut fback = build_packet(1, PackType::Fback, true, false, true, false, &NEW_KEY, &[]);
+    fback_conn.close.request_local();
+    fback_conn
+        .close
+        .mark_local_request_sent(0, fback_conn.ctrs.frend_fback);
+    let mut fback = build_packet(3, PackType::Fback, true, false, true, false, &NEW_KEY, &[]);
     let info = parse_info(&mut fback, &topology);
     fback_conn
         .recv_data(parsed_from(&mut fback, &topology, info))
         .unwrap();
-    assert!(fback_conn.close_request_acknowledged);
+    assert!(fback_conn.close_request_acknowledged());
 
     let mut final_conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
     install_new_key(&mut final_conn, &NEW_KEY, None);
-    let mut final_packet = build_packet(1, PackType::Fback, true, false, true, true, &NEW_KEY, &[]);
+    final_conn.close.request_local();
+    final_conn
+        .close
+        .mark_local_request_sent(0, final_conn.ctrs.frend_fback);
+    let mut final_packet = build_packet(3, PackType::Fback, true, false, true, true, &NEW_KEY, &[]);
     let info = parse_info(&mut final_packet, &topology);
     final_conn
         .recv_data(parsed_from(&mut final_packet, &topology, info))
         .unwrap();
-    assert!(final_conn.final_close_received);
+    assert!(final_conn.final_close_received());
     assert!(final_conn.was_killed);
 }
 
@@ -431,6 +446,68 @@ fn reordered_data_waits_for_gap_and_then_drains() {
     conn.recv_data(parsed_from(&mut first, &topology, info))
         .unwrap();
     assert_eq!(conn.udp_queue.how_items_in_me(), 0);
+}
+
+#[test]
+fn drain_failure_after_get_queue_is_terminal_matrix() {
+    for failure in [
+        DrainFailure::InvalidHeader,
+        DrainFailure::DeclaredTooLarge,
+        DrainFailure::HandshakeRecv,
+    ] {
+        let (role, key, install_key, payload, max_len) = match failure {
+            DrainFailure::InvalidHeader => {
+                (MyRole::Initiator, NEW_KEY.as_slice(), true, vec![9u8], None)
+            },
+            DrainFailure::DeclaredTooLarge => (
+                MyRole::Initiator,
+                NEW_KEY.as_slice(),
+                true,
+                file_stream(b"xx"),
+                Some(1usize),
+            ),
+            DrainFailure::HandshakeRecv => (
+                MyRole::Passive,
+                OLD_KEY.as_slice(),
+                false,
+                file_stream(b"x"),
+                None,
+            ),
+        };
+        let mut conn = test_connection_with_fresh_handshake(role, 1000);
+        if install_key {
+            install_new_key(&mut conn, key, None);
+        }
+        if let Some(max_len) = max_len {
+            conn.file_splitter.max_len_of_file = Some(max_len);
+        }
+
+        let topology = one_topology();
+        let mut bytes = build_packet(0, PackType::Data, false, false, false, false, key, &payload);
+        let info = parse_info(&mut bytes, &topology);
+        let error = conn
+            .recv_data(parsed_from(&mut bytes, &topology, info))
+            .unwrap_err();
+        let context = format!("failure={failure:?}");
+
+        assert!(
+            error.err_to_str().contains(
+                "connection aborted because the received packet batch was already removed from \
+                 udp_queue"
+            ),
+            "{context}: {error:?}"
+        );
+        assert!(conn.was_killed, "{context}");
+        assert!(conn.is_closed(), "{context}");
+        assert_eq!(conn.udp_queue.how_items_in_me(), 0, "{context}");
+        assert!(conn.incoming_data_seen, "{context}");
+        assert_eq!(
+            conn.fback_queue.try_borrow().unwrap().elems_in_me(),
+            1,
+            "{context}"
+        );
+        assert!(conn.completed_files.is_empty(), "{context}");
+    }
 }
 
 #[test]
@@ -605,24 +682,25 @@ fn late_old_key_fback_is_dropped_without_wait_queue_changes() {
 fn final_close_waits_for_all_data_through_the_close_request() {
     let mut conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
     install_new_key(&mut conn, &NEW_KEY, None);
-    conn.peer_kill_received = true;
+    conn.close.request_local();
+    conn.close.mark_local_request_sent(0, conn.ctrs.frend_fback);
+    conn.close.note_peer_kill(4);
     conn.was_killed = true;
-    conn.close_request_counter = Some(4);
     conn.ctrs.frend_data = 0;
     let topology = one_topology();
 
-    let mut early = build_packet(1, PackType::Fback, true, false, true, true, &NEW_KEY, &[]);
+    let mut early = build_packet(3, PackType::Fback, true, false, true, true, &NEW_KEY, &[]);
     let info = parse_info(&mut early, &topology);
     conn.recv_data(parsed_from(&mut early, &topology, info))
         .unwrap();
-    assert!(!conn.final_close_received);
+    assert!(!conn.final_close_received());
 
     conn.ctrs.frend_data = 4;
-    let mut late = build_packet(3, PackType::Fback, true, false, true, true, &NEW_KEY, &[]);
+    let mut late = build_packet(5, PackType::Fback, true, false, true, true, &NEW_KEY, &[]);
     let info = parse_info(&mut late, &topology);
     conn.recv_data(parsed_from(&mut late, &topology, info))
         .unwrap();
-    assert!(conn.final_close_received);
+    assert!(conn.final_close_received());
 }
 
 #[test]

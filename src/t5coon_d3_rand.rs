@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 use crate::t4param::WsConnectParam;
+use crate::t5packets::free_payload_zone;
 
 use crate::w1utils::{check_probability, fuck_coeff_of_rand_pack_trim};
 
@@ -81,10 +82,8 @@ pub fn get_pack_len_and_is_fake(
         return Ok((0, true, false));
     }
 
-    let free_len_zone = cp
-        .mtu()
-        .checked_sub(*overhead_len)
-        .ok_or("mtu - overhead_len unreal state")?;
+    let free_len_zone =
+        free_payload_zone(cp.mtu(), *overhead_len).map_err(|error| error.err_to_str())?;
 
     if let Some(exact_len) = force_payload_len {
         if exact_len > free_len_zone {

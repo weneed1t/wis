@@ -43,6 +43,14 @@ enum CallbackMode {
     FailLast,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PostTransportQueueFailure {
+    RemoveError,
+    MissingEntry,
+    AttemptOverflow,
+    PushRejected,
+}
+
 fn new_conn() -> TestConn {
     test_connection(MyRole::Initiator, 3001)
 }
@@ -686,6 +694,87 @@ fn attempt_limit_is_reached_before_the_next_build() {
     assert_eq!(conn.network_latency(), latency_after);
     assert!(conn.was_killed);
     assert_eq!(queue_entry(&mut conn, 0).unwrap().1.attempts, limit);
+}
+
+#[test]
+fn post_transport_queue_failure_matrix_is_terminal() {
+    for failure in [
+        PostTransportQueueFailure::RemoveError,
+        PostTransportQueueFailure::MissingEntry,
+        PostTransportQueueFailure::AttemptOverflow,
+        PostTransportQueueFailure::PushRejected,
+    ] {
+        let mut conn = new_conn();
+        let mut backed_off = false;
+        let mut callbacks = 0usize;
+        let outcome = expected_outcome(0, true, NOW)
+            .into_outcome()
+            .expect("resending result has an outcome");
+        let error = match failure {
+            PostTransportQueueFailure::RemoveError => {
+                push_packet(&mut conn, 0, NOW - 1.0, 0, 0, true);
+                let (max_id, p_order) = conn.wait_queue.of_max_p.unwrap();
+                conn.wait_queue.of_max_p = Some((max_id + 2, p_order));
+                conn.send_resending(
+                    |_bytes| {
+                        callbacks += 1;
+                        Ok(())
+                    },
+                    NOW,
+                )
+                .unwrap_err()
+            },
+            PostTransportQueueFailure::PushRejected => {
+                push_packet(&mut conn, 0, NOW - 1.0, 0, 0, true);
+                conn.wait_queue.max_capacity_elems = 0;
+                conn.send_resending(
+                    |_bytes| {
+                        callbacks += 1;
+                        Ok(())
+                    },
+                    NOW,
+                )
+                .unwrap_err()
+            },
+            PostTransportQueueFailure::MissingEntry => conn
+                .f_finish_resend_after_transport(0, outcome, NOW, &mut backed_off)
+                .unwrap_err(),
+            PostTransportQueueFailure::AttemptOverflow => {
+                push_packet(&mut conn, 0, NOW - 1.0, usize::MAX, 0, true);
+                conn.f_finish_resend_after_transport(0, outcome, NOW, &mut backed_off)
+                    .unwrap_err()
+            },
+        };
+        let context = format!("failure={failure:?}");
+
+        assert!(
+            error.err_to_str().contains(
+                "connection aborted because the packet was already accepted by transport"
+            ),
+            "{context}: {error:?}"
+        );
+        assert!(conn.was_killed, "{context}");
+        assert!(conn.is_closed(), "{context}");
+        match failure {
+            PostTransportQueueFailure::RemoveError => {
+                assert_eq!(callbacks, 1, "{context}");
+                assert_eq!(conn.wait_queue.elems_in_me(), 1, "{context}");
+                assert!(
+                    conn.wait_queue.data_map.contains_key(&0),
+                    "{context}: a failed remove must leave the entry in place"
+                );
+            },
+            PostTransportQueueFailure::PushRejected => {
+                assert_eq!(callbacks, 1, "{context}");
+                assert!(conn.wait_queue.is_empty(), "{context}");
+            },
+            PostTransportQueueFailure::MissingEntry
+            | PostTransportQueueFailure::AttemptOverflow => {
+                assert_eq!(callbacks, 0, "{context}");
+                assert!(conn.wait_queue.is_empty(), "{context}");
+            },
+        }
+    }
 }
 
 #[test]

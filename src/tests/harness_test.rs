@@ -124,14 +124,36 @@ pub struct ConnectionSnapshot {
     pub handshake_finished: bool,
     /// Whether the local side has been killed/closed.
     pub was_killed: bool,
+    /// Whether the local caller requested a close.
+    pub local_close_requested: bool,
+    /// Data counter of our close-request packet, once sent.
+    pub close_request_sent_ctr: Option<u64>,
     /// Whether an authenticated peer close request was received.
     pub peer_kill_received: bool,
     /// Peer close-request data counter, when observed.
     pub close_request_counter: Option<u64>,
+    /// Whether a KILL fback response is still pending.
+    pub close_ack_pending: bool,
     /// Whether an fback acknowledged our close request.
     pub close_request_acknowledged: bool,
+    /// `frend_fback` snapshot taken when our close request was sent.
+    pub kill_sent_frend_fback: Option<u64>,
+    /// `frend_fback` snapshot reported by the KILL acknowledgment fback.
+    pub kill_ack_frend_fback: Option<u64>,
+    /// `frend_fback` snapshot reported by the LAST fback.
+    pub last_frend_fback: Option<u64>,
+    /// Whether one fback carried both KILL and LAST.
+    pub kill_ack_and_last_same_fback: bool,
+    /// Whether the final fback/fake fback with LAST is pending.
+    pub final_close_pending: bool,
+    /// Whether the final fback/fake fback was accepted by the transport.
+    pub final_close_sent: bool,
     /// Whether the authenticated final close packet was received.
     pub final_close_received: bool,
+    /// Whether the bounded close wait is armed.
+    pub linger_until: Option<f32>,
+    /// Whether the connection is closed.
+    pub closed: bool,
     /// Number of completed files waiting for the next receive outcome.
     pub completed_files_len: usize,
     /// Whether the intermediate packet queue is active.
@@ -259,6 +281,20 @@ pub fn test_connection_with_trim(
     length_trimming_range: Option<usize>,
 ) -> TestConn {
     test_connection_with_random(role, metal_id, None, length_trimming_range)
+}
+
+/// Build one deterministic endpoint with an explicit packet scheme and MTU.
+pub fn test_connection_with_scheme(
+    scheme: PackScheme,
+    mtu: usize,
+    role: MyRole,
+    metal_id: u64,
+) -> TestConn {
+    let param = t4param::base_builder_pub_with_scheme(scheme)
+        .mtu(mtu)
+        .build()
+        .expect("test connection parameters must build");
+    test_connection_with_param(&param, role, metal_id)
 }
 
 fn test_connection_with_param(
@@ -413,10 +449,21 @@ pub fn snapshot(connection: &TestConn) -> ConnectionSnapshot {
             .capacity(),
         handshake_finished: connection.handshake_is_end(),
         was_killed: connection.was_killed,
-        peer_kill_received: connection.peer_kill_received,
-        close_request_counter: connection.close_request_counter,
-        close_request_acknowledged: connection.close_request_acknowledged,
-        final_close_received: connection.final_close_received,
+        local_close_requested: connection.local_close_requested(),
+        close_request_sent_ctr: connection.close_request_sent_counter(),
+        peer_kill_received: connection.peer_kill_received(),
+        close_request_counter: connection.close_request_counter(),
+        close_ack_pending: connection.close_ack_pending(),
+        close_request_acknowledged: connection.close_request_acknowledged(),
+        kill_sent_frend_fback: connection.close.kill_sent_frend_fback(),
+        kill_ack_frend_fback: connection.close.kill_ack_frend_fback(),
+        last_frend_fback: connection.close.last_frend_fback(),
+        kill_ack_and_last_same_fback: connection.close.kill_ack_and_last_same_fback(),
+        final_close_pending: connection.final_close_pending(),
+        final_close_sent: connection.final_close_sent(),
+        final_close_received: connection.final_close_received(),
+        linger_until: connection.close.linger_until(),
+        closed: connection.is_closed(),
         completed_files_len: connection.completed_files.len(),
         intermediate_queue_active: connection
             .intermediate_questionable_packages_queue

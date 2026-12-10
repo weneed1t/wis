@@ -558,19 +558,10 @@ impl WSFileSplitter {
         let mut files = Vec::new();
 
         self.slices_to_files_as_iter(slice, |file| {
-            let mut boxed = Vec::new();
-            boxed.try_reserve_exact(file.len()).map_err(|e| {
-                format!(
-                    "failed to allocate completed file of {} bytes: {e}",
-                    file.len()
-                )
-            })?;
-            boxed.extend_from_slice(file);
-
             files.try_reserve(1).map_err(|e| {
                 format!("failed to reserve memory for the completed file list: {e}")
             })?;
-            files.push(boxed.into_boxed_slice());
+            files.push(std::mem::take(file).into_boxed_slice());
             Ok(())
         })?;
         self.commit_recv()?;

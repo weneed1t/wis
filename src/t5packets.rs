@@ -31,7 +31,6 @@ use crate::t5pack_flds::init_all_pack_to_send;
 use crate::w1utils::pad_maker;
 //#[cfg(test)]
 use crate::w1types::{HeadByteStruct, PackType, PackTypeGroup, Ttl, WTypeErr};
-use std::cell::RefCell;
 
 /// Error returned by the payload filler used by send paths.
 ///
@@ -334,29 +333,10 @@ impl SendResult {
     }
 }
 
-#[cfg(debug_assertions)]
-#[derive(Clone, Debug)]
-struct DebugPackSnapshot {
-    pack: Vec<u8>,
-    topology: PackTopology,
-    head_byte: HeadByteStruct,
-    ctr: u64,
-    pack_type: PackType,
-    all_id: Identified,
-    tricky_byte: Option<u8>,
-    ttl: Option<(Ttl, bool)>,
-    mtu: usize,
-    sp: SendPlan,
-}
-
-#[cfg(debug_assertions)]
-thread_local! {
-    ///DEBUG_PACK_HISTORY
-    pub static DEBUG_PACK_HISTORY: RefCell<Option<DebugPackSnapshot>> = const { RefCell::new(None) };
-}
-
 #[allow(clippy::too_many_arguments)]
-///only test!
+/// Serialize an initialized packet into `pack` using the supplied topology.
+///
+/// This is the production serialization path for every outbound packet.
 fn init_all_pack_to_send_wrapper<
     Tenc: EncWis<EndCpt>,
     Tnoncer: Noncer,
@@ -376,29 +356,7 @@ fn init_all_pack_to_send_wrapper<
     mtu: &usize,
     encrypt: &Tenc,
     fuck_mut: &mut MutCockSuck<Tnoncer, Tcrc, Trshr, FuserLogicBuf, EndCpt>,
-    sp: &SendPlan,
 ) -> Result<(), WTypeErr> {
-    // This block will execute ONLY in a debug build (cargo run / cargo test)
-    if cfg!(debug_assertions) {
-        #[cfg(debug_assertions)]
-        DEBUG_PACK_HISTORY.with(|history| {
-            let snapshot = DebugPackSnapshot {
-                pack: pack.to_vec(), // Копируем срез байт в вектор
-                topology: topology.clone(),
-                head_byte,
-                ctr: *ctr,
-                pack_type,
-                all_id: *all_id,
-                tricky_byte,
-                ttl,
-                mtu: *mtu,
-                sp: *sp,
-            };
-            *history.borrow_mut() = Some(snapshot);
-        });
-    }
-
-    // Call the original heavy logic (works in both debug and release)
     init_all_pack_to_send(
         pack,
         topology,
@@ -467,7 +425,7 @@ impl WhatSend {
 }
 
 /// Return the payload space left after packet overhead.
-fn free_payload_zone(mtu: usize, overhead: usize) -> Result<usize, WTypeErr> {
+pub(crate) fn free_payload_zone(mtu: usize, overhead: usize) -> Result<usize, WTypeErr> {
     mtu.checked_sub(overhead).ok_or_else(|| {
         WTypeErr::WorkTimeErr(format!(
             "mtu {mtu} is smaller than packet overhead {overhead}"
@@ -561,6 +519,12 @@ where
 }
 impl_ws_connection! {
 
+    /// Return the payload bytes available in one real data packet.
+    pub(crate) fn data_free_payload_zone(&self) -> Result<usize, WTypeErr> {
+        let cp = self.connect_param();
+        free_payload_zone(cp.mtu(), cp.sheme().data_max_minimal_len())
+    }
+
     /// Build one outbound packet into `non_alloc_buf[..sent_len]`.
     ///
     /// `fake_mode`: `Random` keeps the random fake decision, `Real` forces a real
@@ -579,8 +543,46 @@ impl_ws_connection! {
     where
         F: FnMut(&mut [u8]) -> Result<(), PayloadErr>,
     {
+        let is_kill = self.outbound_kill_flag(what_should_send, pack_ctr);
+        let is_last_before_close = self.outbound_last_flag(what_should_send);
+        self.send_any_pack_with_flags(
+            what_should_send,
+            fake_mode,
+            force_payload_len,
+            real_payload_len,
+            pack_ctr,
+            is_kill,
+            is_last_before_close,
+            get_payload,
+        )
+    }
+
+    /// Build one outbound packet with explicit close flags.
+    ///
+    /// Connection-level send paths decide whether this particular packet is the close
+    /// request or the final close packet. The public wrapper above derives the flags
+    /// from connection state for low-level callers and tests.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_any_pack_with_flags<F>(
+        &mut self,
+        what_should_send: WhatSend,
+        fake_mode: FakeMode,
+        force_payload_len: Option<usize>,
+        real_payload_len: usize,
+        pack_ctr: u64,
+        is_kill: bool,
+        is_last_before_close: bool,
+        get_payload: F,
+    ) -> Result<SendOutcome, WTypeErr>
+    where
+        F: FnMut(&mut [u8]) -> Result<(), PayloadErr>,
+    {
         let cp = self.connect_param();
         let mut sp = self.get_send_plan(&cp, pack_ctr, what_should_send);
+        // `sp.tb` is absent when no tricky byte is configured. For `OnePack`,
+        // `PackScheme::get_topol` ignores the selector and returns the scheme's sole
+        // topology, so `0` is only a placeholder here. `GroupPack` carries a real
+        // tricky-byte selector.
         let topol = cp.sheme().get_topol(sp.tb.unwrap_or(0), sp.ptype);
 
         let topol = topol.ok_or_else(|| {
@@ -625,8 +627,17 @@ impl_ws_connection! {
 
         debug_assert_ne!(sp.payload_len_final, usize::MAX);
         debug_assert_ne!(sp.owerhead, usize::MAX);
+        //
+        debug_assert_eq!(sp.is_fake , is_fake);
+        debug_assert_eq!(sp.needs_trim, needs_trim);
 
-        let sent_len = self.paste_and_send(&sp, topol, get_payload)?;
+        let sent_len = self.serialize_packet_into_local_buf(
+            &sp,
+            topol,
+            is_kill,
+            is_last_before_close,
+            get_payload,
+        )?;
 
         Ok(SendOutcome {
             sent_len,
@@ -636,10 +647,26 @@ impl_ws_connection! {
         })
     }
 
-    fn paste_and_send<F>(
+    /// Serialize one complete outbound packet into the connection-owned `non_alloc_buf`.
+    ///
+    /// The payload/padding, header, and authentication fields are written to
+    /// `non_alloc_buf[..all_pack_len]`; the returned length excludes unused tail bytes.
+    /// The buffer stays owned by the connection and is valid only until the next
+    /// packet-building call, so the transport callback must copy or consume it
+    /// synchronously. This function does not send the packet and does not update queues
+    /// or counters.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LenSizeErr` when the total length overflows, exceeds the MTU, or does not
+    /// fit in `non_alloc_buf`. Payload, key-selection, and field-serialization errors are
+    /// returned to the caller.
+    fn serialize_packet_into_local_buf<F>(
         &mut self,
         sp: &SendPlan,
         tp: &PackTopology,
+        is_kill: bool,
+        is_last_before_close: bool,
         mut get_payload: F,
     ) -> Result<usize, WTypeErr>
     where
@@ -668,8 +695,8 @@ impl_ws_connection! {
                 self.encrypt.outgoing_data_key(sp.pack_ctr)?
             },
         };
+        let hb = build_head_byte(sp.is_fake, sp.needs_trim, is_kill, is_last_before_close);
         let mut_fms = self.fuck_mut_struct.get_mut();
-        let hb = build_head_byte(sp.is_fake, sp.needs_trim, self.was_killed, false);
 
         let buffer_operating_range =
             self.non_alloc_buf
@@ -699,7 +726,6 @@ impl_ws_connection! {
             &sp.mtu,
             enc,
             mut_fms,
-            sp,
         )?;
         Ok(all_pack_len)
     }

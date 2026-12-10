@@ -606,52 +606,86 @@ impl<T: Clone> WSUdpLike<T> {
     /// insert(&mut self,item_ctr: u64, item: T)
     ///The element is u64, must always be increasing except when there are gaps
     ///  in the sequence, and must be unique. T is its data.
+    ///
+    /// This is a convenience wrapper around [`Self::insert_with`]. It clones `item`
+    /// only when the insertion succeeds.
     pub fn insert(&mut self, item_ctr: u64, item: &T) -> WSQueueState {
+        self.insert_with(item_ctr, || item.clone())
+    }
+
+    /// Insert an item whose value is created lazily after all checks pass.
+    ///
+    /// `make_item` is called at most once and only when the insertion will return
+    /// [`WSQueueState::SuccessfulInsertion`]. It is not called for
+    /// [`WSQueueState::ElemIdIsBig`], [`WSQueueState::ElemIdIsSmall`], or
+    /// [`WSQueueState::ElemIsAlreadyIn`]. Queue state is committed only after the
+    /// closure returns, so a failed closure cannot leave a partially inserted item.
+    pub(crate) fn insert_with<F>(&mut self, item_ctr: u64, make_item: F) -> WSQueueState
+    where
+        F: FnOnce() -> T,
+    {
+        match self.prepare_insert(item_ctr) {
+            Ok((idx, new_in_queue)) => {
+                let item = make_item();
+                self.commit_insert(item_ctr, idx, new_in_queue, item)
+            },
+            Err(state) => state,
+        }
+    }
+
+    /// Validate an insertion and resolve its storage slot without mutating the queue.
+    fn prepare_insert(&self, item_ctr: u64) -> Result<(usize, usize), WSQueueState> {
         if item_ctr == u64::MAX {
-            return WSQueueState::ElemIdIsBig;
+            return Err(WSQueueState::ElemIdIsBig);
         }
 
         let minimal_ctr = match self.last_give_ctr {
-            Some(x) => match x.checked_add(1) {
-                Some(v) => v,
-                None => return WSQueueState::ElemIdIsBig,
-            },
+            Some(x) => x.checked_add(1).ok_or(WSQueueState::ElemIdIsBig)?,
             None => 0,
         };
 
         let pos = match item_ctr.checked_sub(minimal_ctr) {
-            Some(diff) => match checked_cast!(diff => usize, err "diff conversion to usize failed")
-            {
-                Ok(v) => v,
-                Err(_) => return WSQueueState::ElemIdIsBig,
-            },
-            None => return WSQueueState::ElemIdIsSmall,
+            Some(diff) => checked_cast!(diff => usize, err "diff conversion to usize failed")
+                .map_err(|_| WSQueueState::ElemIdIsBig)?,
+            None => return Err(WSQueueState::ElemIdIsSmall),
         };
 
         if pos >= self.data.len() {
+            return Err(WSQueueState::ElemIdIsBig);
+        }
+
+        let idx = pos
+            .checked_add(self.k_mod)
+            .and_then(|sum| sum.checked_rem(self.data.len()))
+            .ok_or(WSQueueState::ElemIdIsBig)?;
+
+        if self
+            .data
+            .get(idx)
+            .ok_or(WSQueueState::ElemIdIsBig)?
+            .is_some()
+        {
+            return Err(WSQueueState::ElemIsAlreadyIn);
+        }
+
+        let new_in_queue = self
+            .in_queue
+            .checked_add(1)
+            .ok_or(WSQueueState::ElemIdIsBig)?;
+
+        Ok((idx, new_in_queue))
+    }
+
+    /// Commit a previously validated insertion.
+    fn commit_insert(
+        &mut self,
+        item_ctr: u64,
+        idx: usize,
+        new_in_queue: usize,
+        item: T,
+    ) -> WSQueueState {
+        let Some(elem_url) = self.data.get_mut(idx) else {
             return WSQueueState::ElemIdIsBig;
-        }
-
-        let idx = match pos.checked_add(self.k_mod) {
-            Some(sum) => match sum.checked_rem(self.data.len()) {
-                Some(v) => v,
-                None => return WSQueueState::ElemIdIsBig,
-            },
-            None => return WSQueueState::ElemIdIsBig,
-        };
-
-        let elem_url = match self.data.get_mut(idx) {
-            Some(v) => v,
-            None => return WSQueueState::ElemIdIsBig,
-        };
-
-        if elem_url.is_some() {
-            return WSQueueState::ElemIsAlreadyIn;
-        }
-
-        let new_in_queue = match self.in_queue.checked_add(1) {
-            Some(v) => v,
-            None => return WSQueueState::ElemIdIsBig,
         };
 
         if let Some(ref mut lar) = self.largest_ctr {
@@ -662,8 +696,7 @@ impl<T: Clone> WSUdpLike<T> {
             self.largest_ctr = Some(item_ctr);
         }
 
-        *elem_url = Some((item_ctr, item.clone()));
-
+        *elem_url = Some((item_ctr, item));
         self.in_queue = new_in_queue;
 
         WSQueueState::SuccessfulInsertion

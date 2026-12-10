@@ -212,21 +212,31 @@ fn wake_deadline_and_state_are_the_single_scheduling_contract() {
         WakeState {
             fback: WakeDeadline::None,
             resend: WakeDeadline::None,
+            close: WakeDeadline::None,
             send: false,
         },
         WakeState {
             fback: WakeDeadline::Overdue,
             resend: WakeDeadline::None,
+            close: WakeDeadline::None,
             send: false,
         },
         WakeState {
             fback: WakeDeadline::None,
             resend: WakeDeadline::Some(0.0),
+            close: WakeDeadline::None,
             send: false,
         },
         WakeState {
             fback: WakeDeadline::None,
             resend: WakeDeadline::None,
+            close: WakeDeadline::Some(0.0),
+            send: false,
+        },
+        WakeState {
+            fback: WakeDeadline::None,
+            resend: WakeDeadline::None,
+            close: WakeDeadline::None,
             send: true,
         },
     ];
@@ -234,6 +244,7 @@ fn wake_deadline_and_state_are_the_single_scheduling_contract() {
     assert!(states[1].has_work());
     assert!(states[2].has_work());
     assert!(states[3].has_work());
+    assert!(states[4].has_work());
 
     for fback in [
         WakeDeadline::None,
@@ -245,14 +256,22 @@ fn wake_deadline_and_state_are_the_single_scheduling_contract() {
             WakeDeadline::Some(2.0),
             WakeDeadline::Overdue,
         ] {
-            for send in [false, true] {
-                let state = WakeState {
-                    fback,
-                    resend,
-                    send,
-                };
-                let expected = send || !fback.is_none() || !resend.is_none();
-                assert_eq!(state.has_work(), expected);
+            for close in [
+                WakeDeadline::None,
+                WakeDeadline::Some(4.0),
+                WakeDeadline::Overdue,
+            ] {
+                for send in [false, true] {
+                    let state = WakeState {
+                        fback,
+                        resend,
+                        close,
+                        send,
+                    };
+                    let expected =
+                        send || !fback.is_none() || !resend.is_none() || !close.is_none();
+                    assert_eq!(state.has_work(), expected);
+                }
             }
         }
     }

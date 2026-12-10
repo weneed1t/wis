@@ -13,6 +13,7 @@ use crate::impl_ws_connection;
 use crate::t1queues::{WSFbackQueue, WSUdpLike, WSWaitQueue};
 use crate::t3files_m::WSFileSplitter;
 use crate::t4param::WsConnectParam;
+use crate::t5close_state::CloseState;
 use crate::t5pack_flds::MutCockSuck;
 use crate::t5recv::ParsedPacket;
 use crate::w1types::{
@@ -64,12 +65,19 @@ pub(crate) struct NeedyParam {
 }
 
 #[derive(Debug, PartialEq, Clone)]
+///init state for cips in Wsconnect
 pub struct Seeds {
+    /// Seed for the nonce generator. Required when the packet topology has a nonce field.
     pub nonce: Option<Box<[u8]>>,
+    /// Seed for the random padding generator. Required when random initialization is enabled.
     pub random: Option<Box<[u8]>>,
+    /// Seed for the user-field/trash-content generator. Required when that field is present.
     pub user_field: Option<Box<[u8]>>,
+    /// Seed for the header CRC generator. Required when the topology has a head CRC field.
     pub crc: Option<Box<[u8]>>,
+    /// Seed material used to build the handshake maker.
     pub handmaker: Box<[u8]>,
+    /// Seed for the tricky-byte generator. Required when the topology needs tricky bytes.
     pub tricky: Option<Box<[u8]>>,
 }
 
@@ -217,14 +225,10 @@ pub struct WsConnection<
     pub(crate) my_role: MyRole,
     pub(crate) identified: Identified,
     pub(crate) was_killed: bool,
-    /// Whether an authenticated data/fake-data packet carried a peer close request.
-    pub(crate) peer_kill_received: bool,
-    /// Authenticated data counter of the peer close request, if one was received.
-    pub(crate) close_request_counter: Option<u64>,
-    /// Whether an authenticated fback acknowledged our close request.
-    pub(crate) close_request_acknowledged: bool,
-    /// Whether the peer sent the authenticated final close packet.
-    pub(crate) final_close_received: bool,
+    /// Close-protocol state: local request, peer KILL, final LAST, and bounded wait.
+    ///
+    /// All mutations go through `CloseState` transition methods.
+    pub(crate) close: CloseState,
     pub(crate) fuck_mut_struct:
         RefCell<MutCockSuck<Tnoncer, Tcrcser, Tthrasher, FuserLogicBuf, EndCpt>>,
     pub(crate) encrypt: SymmetricKeys<Tenc>,
@@ -438,10 +442,7 @@ impl_ws_connection! {
             identified: *identified,
             non_alloc_buf: vec![0; connect_param.mtu()].into_boxed_slice(),
             was_killed: false,
-            peer_kill_received: false,
-            close_request_counter: None,
-            close_request_acknowledged: false,
-            final_close_received: false,
+            close: CloseState::default(),
             fuck_mut_struct: RefCell::new(fuck_mut_struct),
             _end_cpt: PhantomData,
         };
@@ -483,7 +484,6 @@ impl_ws_connection! {
         self.jitter
     }
     ///get the corresponding value
-
     pub fn network_unstability(&self) -> f32 {
         self.network_unstability
     }
@@ -498,22 +498,18 @@ impl_ws_connection! {
         self.srtt
     }
     ///get the corresponding value
-
     pub fn my_ctr_data(&self) -> u64 {
         self.ctrs.my_data
     }
     ///get the corresponding value
-
     pub fn my_ctr_fback(&self) -> u64 {
         self.ctrs.my_fback
     }
     ///get the corresponding value
-
     pub fn frend_ctr_data(&self) -> u64 {
         self.ctrs.frend_data
     }
     ///get the corresponding value
-
     pub fn frend_ctr_fback(&self) -> u64 {
         self.ctrs.frend_fback
     }
@@ -523,28 +519,57 @@ impl_ws_connection! {
         self.connect_param.clone()
     }
     ///get the corresponding value
-
     pub fn identified(&self) -> &Identified {
         &self.identified
     }
 
     /// Authenticated data counter of the peer close request, if one was received.
     pub fn close_request_counter(&self) -> Option<u64> {
-        self.close_request_counter
+        self.close.close_request_counter()
+    }
+
+    /// Whether the local caller requested a close.
+    pub fn local_close_requested(&self) -> bool {
+        self.close.local_close_requested()
+    }
+
+    /// Data counter of the reliable close-request packet, once it was sent.
+    pub fn close_request_sent_counter(&self) -> Option<u64> {
+        self.close.close_request_sent_ctr()
     }
 
     /// Whether an authenticated data/fake-data close request was received.
     pub fn peer_kill_received(&self) -> bool {
-        self.peer_kill_received
+        self.close.peer_kill_received()
+    }
+
+    /// Whether a KILL fback response is still pending.
+    pub fn close_ack_pending(&self) -> bool {
+        self.close.close_ack_pending()
     }
 
     /// Whether an authenticated fback acknowledged our close request.
     pub fn close_request_acknowledged(&self) -> bool {
-        self.close_request_acknowledged
+        self.close.close_request_acknowledged()
+    }
+
+    /// Whether the final fback/fake fback with LAST must be sent.
+    pub fn final_close_pending(&self) -> bool {
+        self.close.final_close_pending()
+    }
+
+    /// Whether the final fback/fake fback with LAST was accepted by the transport.
+    pub fn final_close_sent(&self) -> bool {
+        self.close.final_close_sent()
     }
 
     /// Whether the authenticated final close packet was received.
     pub fn final_close_received(&self) -> bool {
-        self.final_close_received
+        self.close.final_close_received()
+    }
+
+    /// Whether the connection is closed.
+    pub fn is_closed(&self) -> bool {
+        self.close.is_closed()
     }
 }

@@ -149,6 +149,17 @@ fn map_wis_err(context: &str, error: WisErr<String, String>) -> WTypeErr {
     }
 }
 
+/// Convert a protocol data counter into a consecutive reorder-queue slot.
+///
+/// Data counters advance by two because the low bit is carried inside the compact
+/// counter field. The reorder queue advances by one slot per packet, so the protocol bit
+/// must be removed before insertion.
+fn data_counter_to_reorder_slot(counter: u64) -> Result<u64, WTypeErr> {
+    counter
+        .checked_shr(1)
+        .ok_or_else(|| WTypeErr::WorkTimeErr("data counter shift by one failed".to_string()))
+}
+
 impl_ws_connection! {
     /// Process one inbound packet.
     ///
@@ -170,6 +181,15 @@ impl_ws_connection! {
     ///
     /// The returned `RecvOutcome` reports only what this call did. Use `next_wake_in()`
     /// for the next scheduling decision.
+    ///
+    /// # Post-authentication drain failures
+    ///
+    /// Once a data packet is authenticated and inserted into the reorder queue, draining
+    /// that queue first removes the contiguous batch from `udp_queue` and then feeds it
+    /// to the file splitter and handshake. An error in that second phase cannot restore
+    /// the already removed packets, the advanced `last_give_ctr`, or a partially
+    /// consumed file stream. Such an error is terminal: this method sets `was_killed`,
+    /// aborts the close state, and returns `Err`. The caller must drop the connection.
     pub fn recv_data(
         &mut self,
         mut parsed: ParsedPacket<'_, '_>,
@@ -190,8 +210,9 @@ impl_ws_connection! {
                 self.ctrs.frend_data,
             )?;
 
-            // Copy before decryption: a backend may mutate the buffer before reporting
-            // a tag failure and `crypt` may restore fields after a failed call.
+            // `crypt` is destructive by contract: after a failed authentication the
+            // original wire bytes are gone. Preserve the complete packet before calling
+            // it only while a deferred retry is still possible.
             let can_defer = !self.handshake_is_end()
                 && self
                     .intermediate_questionable_packages_queue
@@ -208,18 +229,18 @@ impl_ws_connection! {
             {
                 let deferred = parsed.into_owned_with_bytes(bytes);
                 if let Some(queue) = self.intermediate_questionable_packages_queue.as_mut() {
-                    /*This is a deliberate design choice: this queue is intended for packets that
-                    could not be decrypted—likely because they arrived before the packets responsible
-                    for establishing the encryption key. If this queue fills up and a packet cannot
-                    be added, it is highly probable that the packet in question is actually malformed,
-                    as the number of unacknowledged (and thus undecryptable) packets cannot exceed
-                    the capacity of this queue. In any case, if the sender loses some packets,
-                    they will simply retransmit them, ensuring that no data is lost.*/
+                    // Deliberate best-effort retention: such packets usually arrived
+                    // before the key that can decrypt them. If the queue is full, the
+                    // packet is probably malformed; otherwise the sender will retransmit
+                    // it, so dropping it loses no data.
                     let _ = queue.push(deferred);
                 }
             }
             return Err(error);
         }
+
+        // The packet is authentic; the pre-decryption copy is no longer needed.
+        drop(deferred_bytes);
 
         // From here the packet is authentic. Flags may be validated and then applied.
         let pack = parsed.pack.as_mut_slice();
@@ -229,7 +250,14 @@ impl_ws_connection! {
 
         let mut outcome = RecvOutcome::default();
         if pack_type.is_fback() {
-            self.recv_fback_packet(pack, topology, head, parsed.current_time, &mut outcome)?;
+            self.recv_fback_packet(
+                pack,
+                topology,
+                head,
+                counter,
+                parsed.current_time,
+                &mut outcome,
+            )?;
             if counter > self.ctrs.frend_fback {
                 self.ctrs.frend_fback = counter;
             }
@@ -259,6 +287,7 @@ impl_ws_connection! {
             false
         };
 
+        self.refresh_close_state(parsed.current_time);
         Ok(outcome)
     }
 
@@ -290,6 +319,11 @@ impl_ws_connection! {
     /// `pack_type` and `counter` are still public candidates until `crypt` succeeds.
     /// This helper only chooses a key and authenticates the packet in place; it must not
     /// mutate any connection state.
+    ///
+    /// Decryption is destructive and in-place by contract. On both success and error,
+    /// `pack` no longer contains the original wire packet: success leaves plaintext,
+    /// while failure leaves unspecified bytes. A caller that needs the original packet
+    /// must copy it before calling this helper.
     fn decrypt_incoming(
         &self,
         pack: &mut [u8],
@@ -359,23 +393,22 @@ impl_ws_connection! {
             payload
         };
 
-        let queued_payload: Rc<[u8]> = if head.is_fake() {
-            Rc::from(Vec::<u8>::new().into_boxed_slice())
-        } else {
-            Rc::from(useful.to_vec().into_boxed_slice())
-        };
-
-        // Data counters advance by two (the low protocol bit is carried inside the
-        // compact counter field). The reorder queue works on consecutive delivery
-        // slots, so map the real data counter to its exact half with a shift.
-        let reorder_counter = counter.checked_shr(1).ok_or_else(|| {
-            WTypeErr::WorkTimeErr("data counter shift by one failed".to_string())
-        })?;
+        let reorder_counter = data_counter_to_reorder_slot(counter)?;
 
         // A packet outside the reorder window cannot be acknowledged yet. It is
         // authentic, but it is not committed, so the peer can retransmit it. Do not
         // touch the fback queue or any counter in this case.
-        let queue_state = self.udp_queue.insert(reorder_counter, &queued_payload);
+        //
+        // Build the queued payload lazily: `insert_with` calls the closure only when
+        // the packet will actually be inserted. Duplicate and out-of-window packets
+        // therefore do not allocate an `Rc<[u8]>` that is immediately discarded.
+        let queue_state = self.udp_queue.insert_with(reorder_counter, || {
+            if head.is_fake() {
+                Rc::from(Vec::<u8>::new().into_boxed_slice())
+            } else {
+                Rc::from(useful.to_vec().into_boxed_slice())
+            }
+        });
         if queue_state == WSQueueState::ElemIdIsBig {
             return Ok(false);
         }
@@ -395,30 +428,66 @@ impl_ws_connection! {
             .map_err(|error| map_wis_err("fback_queue.push", error))?;
 
         if head.is_kill() {
-            self.peer_kill_received = true;
+            self.close.note_peer_kill(counter);
             self.was_killed = true;
-            if self.close_request_counter.is_none() {
-                self.close_request_counter = Some(counter);
-            }
         }
 
         Ok(true)
     }
 
     /// Apply an authenticated fback or fake-fback packet.
+    ///
+    /// Close flags are validated before the wait queue or timing state is mutated; an
+    /// illegal close fback aborts the connection without acknowledging data. A real
+    /// fback removes the acknowledged counters from `wait_queue` and updates
+    /// RTT/jitter/RTO from the oldest removed deadline. A fake fback only applies close
+    /// flags. The final close transitions run after payload processing and may set
+    /// `was_killed`.
+    ///
+    /// Sets `outcome.fback_processed` as soon as the packet enters this path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the fback payload or counter field is invalid, when queue
+    /// removal fails, or when close validation aborts the connection.
     fn recv_fback_packet(
         &mut self,
         pack: &[u8],
         topology: &PackTopology,
         head: HeadByteStruct,
+        counter: u64,
         current_time: f32,
         outcome: &mut RecvOutcome,
     ) -> Result<(), WTypeErr> {
         outcome.fback_processed = true;
 
+        // Validate close flags before mutating the wait queue or timing state. An
+        // illegal close fback aborts the connection without acknowledging anything.
+        let current_frend_fback = self.ctrs.frend_fback;
+        let kill = head.is_kill();
+        let last = head.is_last_packet_before_close();
+        if kill && last {
+            if let Err(reason) = self
+                .close
+                .check_fback_last(counter, current_frend_fback, true)
+            {
+                return Err(self.abort_close_protocol(reason));
+            }
+        } else if last {
+            if let Err(reason) = self
+                .close
+                .check_fback_last(counter, current_frend_fback, false)
+            {
+                return Err(self.abort_close_protocol(reason));
+            }
+        } else if kill
+            && let Err(reason) = self.close.check_fback_kill(counter, current_frend_fback)
+        {
+            return Err(self.abort_close_protocol(reason));
+        }
+
         if !head.is_fake() {
-            let mut payload = Vec::new();
-            t1fields::get_payload(pack, &mut payload, topology)?;
+            let payload = t1fields::payload_sls(pack, topology)?;
             let counter_len = topology
                 .counter_slice()
                 .ok_or_else(|| {
@@ -429,7 +498,7 @@ impl_ws_connection! {
                 .2;
             let (removed, min_removed, _max_removed, p_my) =
                 WSFbackQueue::<f32>::delete_ctrs_in_byte_pack_from_ws_wait_queue(
-                    &payload,
+                    payload,
                     counter_len,
                     &mut self.wait_queue,
                 )
@@ -440,16 +509,55 @@ impl_ws_connection! {
             }
         }
 
-        if head.is_kill() {
-            self.close_request_acknowledged = true;
-        }
-
-        if head.is_last_packet_before_close() && self.data_through_close_received() {
-            self.final_close_received = true;
-            self.was_killed = true;
+        if kill && last {
+            if self.data_through_close_received() {
+                if let Err(reason) = self
+                    .close
+                    .note_fback_kill_and_last(counter, current_frend_fback)
+                {
+                    return Err(self.abort_close_protocol(reason));
+                }
+                self.was_killed = true;
+            } else {
+                if let Err(reason) =
+                    self.close
+                        .check_fback_last(counter, current_frend_fback, true)
+                {
+                    return Err(self.abort_close_protocol(reason));
+                }
+                if let Err(reason) = self.close.note_fback_kill(counter, current_frend_fback) {
+                    return Err(self.abort_close_protocol(reason));
+                }
+            }
+        } else if last {
+            if let Err(reason) = self
+                .close
+                .check_fback_last(counter, current_frend_fback, false)
+            {
+                return Err(self.abort_close_protocol(reason));
+            }
+            if self.data_through_close_received()
+                && let Err(reason) = self.close.note_fback_last(counter, current_frend_fback)
+            {
+                return Err(self.abort_close_protocol(reason));
+            }
+            if self.close.final_close_received() {
+                self.was_killed = true;
+            }
+        } else if kill
+            && let Err(reason) = self.close.note_fback_kill(counter, current_frend_fback)
+        {
+            return Err(self.abort_close_protocol(reason));
         }
 
         Ok(())
+    }
+
+    /// Abort the connection after an illegal close fback and return the protocol error.
+    fn abort_close_protocol(&mut self, reason: &'static str) -> WTypeErr {
+        self.close.abort();
+        self.was_killed = true;
+        WTypeErr::CompileFieldsErr(format!("illegal close fback: {reason}"))
     }
 
     /// Update RTT/jitter/RTO from one authenticated fback confirmation.
@@ -519,8 +627,8 @@ impl_ws_connection! {
     }
 
     /// Whether every data counter through an observed close request has arrived in order.
-    fn data_through_close_received(&self) -> bool {
-        let Some(close_counter) = self.close_request_counter else {
+    pub(crate) fn data_through_close_received(&self) -> bool {
+        let Some(close_counter) = self.close.close_request_counter() else {
             return true;
         };
         self.ctrs.frend_data >= close_counter && !self.udp_queue.gap_in_queue()
@@ -537,6 +645,12 @@ impl_ws_connection! {
     }
 
     /// Inner drain split out so the reusable buffer is always restored.
+    ///
+    /// `get_queue` is the commit point: on success it has already removed the packet
+    /// batch from `udp_queue` and advanced `last_give_ctr`. Everything after that is
+    /// routed through one terminal boundary. Any file-splitter, commit, completed-file,
+    /// or handshake error means the stream can no longer be replayed from the queue, so
+    /// the connection must not be used again.
     fn drain_udp_queue_inner(
         &mut self,
         drained: &mut Vec<(u64, Rc<[u8]>)>,
@@ -546,13 +660,30 @@ impl_ws_connection! {
             .get_queue(Some(drained))
             .map_err(|error| map_wis_err("udp_queue.get_queue", error))?;
 
+        self.process_drained_udp_queue(drained, outcome)
+            .map_err(|error| self.abort_after_recv_commit(error))
+    }
+
+    /// Process a batch that `udp_queue.get_queue` already removed.
+    ///
+    /// Errors here are internal/invalid-stream failures after the receive commit. The
+    /// caller maps every one of them to a terminal connection state, so this function
+    /// must not try to compensate by reinserting counters or rolling splitter state
+    /// back.
+    fn process_drained_udp_queue(
+        &mut self,
+        drained: &mut [(u64, Rc<[u8]>)],
+        outcome: &mut RecvOutcome,
+    ) -> Result<(), WTypeErr> {
+        let mut files: Vec<Vec<u8>> = Vec::new();
+
         for (_counter, payload) in drained.iter() {
             // Fake data is authenticated and acknowledged, but contributes no bytes.
             if payload.is_empty() {
                 continue;
             }
 
-            let mut files: Vec<Vec<u8>> = Vec::new();
+            files.clear();
             self.file_splitter
                 .slices_to_files_as_iter(payload.as_ref(), |file| {
                     files.push(std::mem::take(file));
@@ -563,12 +694,27 @@ impl_ws_connection! {
                 .commit_recv()
                 .map_err(|error| WTypeErr::WorkTimeErr(format!("file splitter: {error}")))?;
 
-            for file in files {
+            for file in files.drain(..) {
                 self.handle_completed_file(file, outcome)?;
             }
         }
 
         Ok(())
+    }
+
+    /// Convert a post-`get_queue` receive failure into a terminal error.
+    ///
+    /// The packets are already gone from `udp_queue` and `last_give_ctr` has advanced,
+    /// so reinsertion is rejected and the splitter may be partially consumed. This is
+    /// the single place that poisons the connection for all drain processing errors.
+    fn abort_after_recv_commit(&mut self, error: WTypeErr) -> WTypeErr {
+        self.was_killed = true;
+        self.close.abort();
+        WTypeErr::WorkTimeErr(format!(
+            "{}; connection aborted because the received packet batch was already removed from \
+             udp_queue",
+            error.err_to_str()
+        ))
     }
 
     /// Route a completed file into the handshake or into the public outcome queue.
@@ -604,17 +750,11 @@ impl_ws_connection! {
         };
 
         for deferred in queue.take_all() {
-            /*
-            If there were any errors as a result of processing this queue, there are two options:
-            1. The error is critical, then it will also appear with other calls to self.recv_data,
-            and the user will close the connection.
-            2. The error is not critical and is related to an invalid packet, meaning the packet was broken,
-            the error in its processing has zero value, and the processing cycle must continue.
-            */
-            // Replay is best-effort; completed files are queued directly by
-            // `handle_completed_file` and wait for the next `get_files` call.
-            // The full counter and packet kind are reconstructed again from the current
-            // committed counters, not from values stored when the packet was deferred.
+            // Replay is best-effort. A critical error will also surface on later
+            // `recv_data` calls; a damaged-packet error is local to this deferred packet
+            // and must not stop the loop. The counter and packet kind are reconstructed
+            // from the current committed counters, not from values stored at deferral
+            // time. Completed files are queued by `handle_completed_file`.
             let _ = self.recv_data(deferred);
         }
     }

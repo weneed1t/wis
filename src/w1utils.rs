@@ -532,14 +532,19 @@ pub struct Ema {
 }
 
 impl Ema {
+    /// Returns whether the filter has received its first value. Test-only helper.
     #[cfg(test)]
     pub fn f_is_initialized(&self) -> bool {
         self.is_initialized
     }
+
+    /// Returns the current average without updating it. Test-only helper.
     #[cfg(test)]
     pub fn f_current_avg(&self) -> f32 {
         self.current_avg
     }
+
+    /// Returns the smoothing coefficient. Test-only helper.
     #[cfg(test)]
     pub fn f_alpha(&self) -> f32 {
         self.alpha

@@ -12,6 +12,8 @@
 
 use std::rc::Rc;
 
+use crate::t0grouper::GroupTopology;
+use crate::t0pology::{PackFields, PackTopology};
 use crate::t1dumb_srct::{DumpEnc, DumpEndCrypt};
 use crate::t3files_m::WSFileSplitter;
 use crate::t5conn_new::{UnconfirmedPacket, add_two};
@@ -19,9 +21,11 @@ use crate::t5connecta::{SendKind, SendResult};
 use crate::t5coon_d3_rand::FakeMode;
 use crate::tests::harness_test::{
     TestConn, dummy_deferred_packet, test_connection, test_connection_with_fresh_handshake,
+    test_connection_with_scheme,
 };
 use crate::w1types::{
-    AtomHandFile, EncWis, HandMaker, IntermediatePackets, MyRole, PackTypeGroup, Rcc, WTypeErr,
+    AtomHandFile, EncWis, HandMaker, IntermediatePackets, MyRole, PackScheme, PackTypeGroup, Rcc,
+    WTypeErr,
 };
 
 const NOW: f32 = 10.0;
@@ -289,6 +293,8 @@ fn send_data_transport_error_restores_file_and_state() {
     assert!(conn.wait_queue.is_empty());
     assert_eq!(conn.f_resend_share_share(), ema_before);
     assert_eq!(conn.handshake_is_end(), handshake_before);
+    assert!(!conn.was_killed);
+    assert!(!conn.is_closed());
 
     let mut sent = Vec::new();
     let outcome = conn
@@ -824,6 +830,123 @@ fn check_matrix_case(
     assert_eq!(conn.wait_queue.elems_in_me(), queue, "{context}");
     assert_eq!(conn.handshake_is_end(), handshake, "{context}");
     assert_eq!(conn.file_splitter.i_have_some_send(), file, "{context}");
+    assert!(!conn.was_killed, "{context}");
+    assert!(!conn.is_closed(), "{context}");
+}
+
+#[test]
+fn send_data_post_transport_handshake_failure_is_terminal_matrix() {
+    for role in [MyRole::Initiator, MyRole::Passive] {
+        let mut conn = test_connection_with_fresh_handshake(role, 1003);
+        if role.is_passive() {
+            // Consume the initiator-owned first step so the next step is local.
+            process_handshake_step(&mut conn);
+        }
+        write_body(&mut conn, 1);
+        // The data file already fits. The handshake file declared by the next step
+        // does not, so `advance_handshake_after_empty_file` fails after the data
+        // packet has been accepted by the transport.
+        conn.file_splitter.max_len_of_file = Some(1);
+
+        let mut transport_calls = 0;
+        let error = conn
+            .send_data(
+                FakeMode::Real,
+                |_bytes| {
+                    transport_calls += 1;
+                    Ok(())
+                },
+                NOW,
+            )
+            .unwrap_err();
+        let context = format!("role={role:?}");
+
+        assert_eq!(transport_calls, 1, "{context}");
+        assert!(conn.was_killed, "{context}");
+        assert!(conn.is_closed(), "{context}");
+        assert!(
+            error.err_to_str().contains(
+                "connection aborted because the packet was already accepted by transport"
+            ),
+            "{context}: {error:?}"
+        );
+        assert_eq!(conn.my_ctr_data(), 2, "{context}");
+        assert_eq!(conn.wait_queue.elems_in_me(), 1, "{context}");
+        assert!(!conn.file_splitter.i_have_some_send(), "{context}");
+        assert!(!conn.handshake_is_end(), "{context}");
+    }
+}
+
+fn free_zone_fields(user_len: usize) -> Box<[PackFields]> {
+    vec![
+        PackFields::TrickyByte,
+        PackFields::Counter(1),
+        PackFields::IdConnect(1),
+        PackFields::UserField(user_len),
+    ]
+    .into_boxed_slice()
+}
+
+fn group_free_zone_scheme(
+    data_user_len: usize,
+    fback_user_len: usize,
+) -> (PackScheme, usize, usize) {
+    let mut input: Vec<(Box<[PackFields]>, PackTypeGroup, u8)> = Vec::new();
+    for (index, user_len) in [data_user_len, data_user_len + 4].into_iter().enumerate() {
+        input.push((
+            free_zone_fields(user_len),
+            PackTypeGroup::Data,
+            index as u8 + 1,
+        ));
+    }
+    input.push((free_zone_fields(fback_user_len), PackTypeGroup::Fback, 3));
+
+    let group = GroupTopology::new(&input, 4, true, false).unwrap();
+    let data_overhead = group.data_max_minimal_len();
+    let fback_overhead = group.fback_max_minimal_len();
+    (PackScheme::GroupPack(group), data_overhead, fback_overhead)
+}
+
+#[test]
+fn data_free_payload_zone_uses_the_selected_scheme_overhead_matrix() {
+    for user_len in [1usize, 9, 21] {
+        let topology = PackTopology::new(4, &free_zone_fields(user_len), true, false).unwrap();
+        let overhead = topology.overhead_len();
+        let scheme = PackScheme::OnePack(topology);
+
+        for slack in [64usize, 128, 512] {
+            let mtu = overhead + slack;
+            let conn = test_connection_with_scheme(scheme.clone(), mtu, MyRole::Initiator, 1);
+            assert_eq!(
+                conn.data_free_payload_zone().unwrap(),
+                mtu - overhead,
+                "one-pack: mtu={mtu}, overhead={overhead}"
+            );
+        }
+    }
+
+    for data_user_len in [1usize, 9, 21] {
+        for fback_user_len in [2usize, 7, 17] {
+            let (scheme, data_overhead, fback_overhead) =
+                group_free_zone_scheme(data_user_len, fback_user_len);
+            let max_overhead = data_overhead.max(fback_overhead);
+            assert!(
+                scheme.get_topol(0, PackTypeGroup::Data).is_none(),
+                "regression case: slot zero must not be a data topology"
+            );
+
+            for slack in [64usize, 128, 512] {
+                let mtu = max_overhead + slack;
+                let conn = test_connection_with_scheme(scheme.clone(), mtu, MyRole::Initiator, 1);
+                assert_eq!(
+                    conn.data_free_payload_zone().unwrap(),
+                    mtu - data_overhead,
+                    "group: data_len={data_user_len}, fback_len={fback_user_len}, mtu={mtu}, \
+                     data_overhead={data_overhead}, fback_overhead={fback_overhead}"
+                );
+            }
+        }
+    }
 }
 
 fn expected_matrix(

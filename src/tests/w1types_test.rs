@@ -684,6 +684,96 @@ mod test_pack_sheme {
     }
 }
 
+mod test_pack_sheme_max_minimal_len_matrix {
+    #![allow(clippy::as_conversions)]
+    #![allow(clippy::arithmetic_side_effects)]
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::t0pology::{PackFields, PackTopology};
+    use crate::w1types::PackTypeGroup as PF;
+
+    fn topology(user_len: usize) -> PackTopology {
+        let fields = [
+            PackFields::TrickyByte,
+            PackFields::Counter(1),
+            PackFields::UserField(user_len),
+        ];
+        PackTopology::new(4, &fields, true, false).unwrap()
+    }
+
+    fn fields(user_len: usize) -> Box<[PackFields]> {
+        vec![
+            PackFields::TrickyByte,
+            PackFields::Counter(1),
+            PackFields::UserField(user_len),
+        ]
+        .into_boxed_slice()
+    }
+
+    #[test]
+    fn one_pack_uses_its_own_overhead_for_both_packet_groups() {
+        for user_len in [1usize, 5, 13] {
+            let topol = topology(user_len);
+            let expected = topol.overhead_len();
+            let scheme = PackScheme::OnePack(topol);
+
+            assert_eq!(scheme.data_max_minimal_len(), expected);
+            assert_eq!(scheme.fback_max_minimal_len(), expected);
+        }
+    }
+
+    #[test]
+    fn group_pack_uses_max_overhead_per_packet_group() {
+        for data_user_len in [1usize, 5, 13] {
+            for fback_user_len in [2usize, 8, 17] {
+                for data_count in 1..=2 {
+                    for fback_count in 1..=2 {
+                        let mut input: Vec<(Box<[PackFields]>, PF, u8)> = Vec::new();
+                        let mut expected_data = 0usize;
+                        let mut expected_fback = 0usize;
+
+                        for index in 0..data_count {
+                            let user_len = data_user_len + index * 3;
+                            expected_data = expected_data.max(topology(user_len).overhead_len());
+                            input.push((fields(user_len), PF::Data, index as u8 + 1));
+                        }
+
+                        for index in 0..fback_count {
+                            let user_len = fback_user_len + index * 4;
+                            expected_fback = expected_fback.max(topology(user_len).overhead_len());
+                            input.push((
+                                fields(user_len),
+                                PF::Fback,
+                                data_count as u8 + index as u8 + 1,
+                            ));
+                        }
+
+                        let group = GroupTopology::new(&input, 4, true, false).unwrap();
+                        let scheme = PackScheme::GroupPack(group);
+
+                        assert_eq!(scheme.data_max_minimal_len(), expected_data);
+                        assert_eq!(scheme.fback_max_minimal_len(), expected_fback);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn group_pack_any_topology_counts_for_both_packet_groups() {
+        for user_len in [1usize, 7, 19] {
+            let topol = topology(user_len);
+            let expected = topol.overhead_len();
+            let input = vec![(fields(user_len), PF::Any, 1)];
+            let scheme = PackScheme::GroupPack(GroupTopology::new(&input, 4, true, false).unwrap());
+
+            assert_eq!(scheme.data_max_minimal_len(), expected);
+            assert_eq!(scheme.fback_max_minimal_len(), expected);
+        }
+    }
+}
+
 mod tests_intermediate_packets {
     #![allow(clippy::unwrap_used)]
     use super::*;

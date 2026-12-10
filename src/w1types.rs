@@ -142,6 +142,28 @@ impl PackScheme {
     pub fn is_one(&self) -> bool {
         matches!(self, Self::OnePack(_))
     }
+    /// Maximum minimal packet length for data packets in this scheme.
+    ///
+    /// For [`PackScheme::OnePack`] the single topology is used for every packet, so
+    /// this is its overhead. For [`PackScheme::GroupPack`] this is the maximum data
+    /// overhead across the group.
+    pub fn data_max_minimal_len(&self) -> usize {
+        match self {
+            Self::OnePack(x) => x.overhead_len(),
+            Self::GroupPack(x) => x.data_max_minimal_len(),
+        }
+    }
+    /// Maximum minimal packet length for fback packets in this scheme.
+    ///
+    /// For [`PackScheme::OnePack`] the single topology is used for every packet, so
+    /// this is its overhead. For [`PackScheme::GroupPack`] this is the maximum fback
+    /// overhead across the group.
+    pub fn fback_max_minimal_len(&self) -> usize {
+        match self {
+            Self::OnePack(x) => x.overhead_len(),
+            Self::GroupPack(x) => x.fback_max_minimal_len(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Copy)]
