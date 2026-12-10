@@ -572,6 +572,7 @@ impl_ws_connection! {
     }
 
     /// Whether an outbound data/fback packet must carry `KILL=1`.
+    #[cfg(test)]
     pub(crate) fn outbound_kill_flag(&self, what: WhatSend, pack_ctr: u64) -> bool {
         match what {
             WhatSend::Data | WhatSend::DataResending => self.close.outbound_data_kill(pack_ctr),
@@ -580,6 +581,7 @@ impl_ws_connection! {
     }
 
     /// Whether an outbound fback must carry `LAST_PACKET_BEFORE_CLOSE=1`.
+    #[cfg(test)]
     pub(crate) fn outbound_last_flag(&self, what: WhatSend) -> bool {
         matches!(what, WhatSend::Fback) && self.close.outbound_last()
     }

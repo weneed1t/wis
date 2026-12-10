@@ -517,6 +517,7 @@ where
     }
     Ok(())
 }
+
 impl_ws_connection! {
 
     /// Return the payload bytes available in one real data packet.
@@ -525,43 +526,11 @@ impl_ws_connection! {
         free_payload_zone(cp.mtu(), cp.sheme().data_max_minimal_len())
     }
 
-    /// Build one outbound packet into `non_alloc_buf[..sent_len]`.
-    ///
-    /// `fake_mode`: `Random` keeps the random fake decision, `Real` forces a real
-    /// packet, and `Fake` forces a fake packet. Fake packets get zero useful payload
-    /// and never call the payload callback.
-    /// `force_payload_len` bypasses random length trimming for resends and fback.
-    pub(crate) fn send_any_pack<F>(
-        &mut self,
-        what_should_send: WhatSend,
-        fake_mode: FakeMode,
-        force_payload_len: Option<usize>,
-        real_payload_len: usize,
-        pack_ctr: u64,
-        get_payload: F,
-    ) -> Result<SendOutcome, WTypeErr>
-    where
-        F: FnMut(&mut [u8]) -> Result<(), PayloadErr>,
-    {
-        let is_kill = self.outbound_kill_flag(what_should_send, pack_ctr);
-        let is_last_before_close = self.outbound_last_flag(what_should_send);
-        self.send_any_pack_with_flags(
-            what_should_send,
-            fake_mode,
-            force_payload_len,
-            real_payload_len,
-            pack_ctr,
-            is_kill,
-            is_last_before_close,
-            get_payload,
-        )
-    }
-
     /// Build one outbound packet with explicit close flags.
     ///
     /// Connection-level send paths decide whether this particular packet is the close
-    /// request or the final close packet. The public wrapper above derives the flags
-    /// from connection state for low-level callers and tests.
+    /// request or the final close packet. Test-only helpers may derive the flags from
+    /// connection state; production callers pass them explicitly.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_any_pack_with_flags<F>(
         &mut self,

@@ -167,24 +167,17 @@ impl CloseState {
         !self.is_closed() && matches!(self.local, LocalClose::Requested)
     }
 
-    /// `frend_fback` snapshot taken when the local close request was sent.
-    pub(crate) fn kill_sent_frend_fback(&self) -> Option<u64> {
-        self.kill_sent_frend_fback
-    }
-
-    /// `frend_fback` snapshot taken from the fresh KILL acknowledgment fback.
-    pub(crate) fn kill_ack_frend_fback(&self) -> Option<u64> {
-        self.kill_ack_frend_fback
-    }
-
-    /// `frend_fback` snapshot taken from the fresh LAST fback.
-    pub(crate) fn last_frend_fback(&self) -> Option<u64> {
-        self.last_frend_fback
-    }
-
-    /// Whether one fback supplied both KILL and LAST snapshots.
-    pub(crate) fn kill_ack_and_last_same_fback(&self) -> bool {
-        self.kill_ack_and_last_same_fback
+    /// Test-only snapshot of close-handshake confirmation counters.
+    ///
+    /// Returns `(kill_sent, kill_ack, last, kill_ack_and_last_same_fback)`.
+    #[cfg(test)]
+    pub(crate) fn test_snapshot(&self) -> (Option<u64>, Option<u64>, Option<u64>, bool) {
+        (
+            self.kill_sent_frend_fback,
+            self.kill_ack_frend_fback,
+            self.last_frend_fback,
+            self.kill_ack_and_last_same_fback,
+        )
     }
 
     /// Whether an authenticated peer close request was received.
@@ -233,6 +226,7 @@ impl CloseState {
     }
 
     /// Whether an outbound data packet at `pack_ctr` must carry KILL.
+    #[cfg(test)]
     pub(crate) fn outbound_data_kill(&self, pack_ctr: u64) -> bool {
         match self.local {
             LocalClose::Open => false,
@@ -242,11 +236,13 @@ impl CloseState {
     }
 
     /// Whether an outbound fback must carry KILL.
+    #[cfg(test)]
     pub(crate) fn outbound_fback_kill(&self) -> bool {
         self.close_ack_pending() || self.final_close_pending()
     }
 
     /// Whether an outbound fback must carry `LAST_PACKET_BEFORE_CLOSE`.
+    #[cfg(test)]
     pub(crate) fn outbound_last(&self) -> bool {
         self.final_close_pending()
     }

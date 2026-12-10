@@ -9,8 +9,7 @@
 #![allow(clippy::unreachable)]
 #![allow(clippy::todo)]
 
-use std::cell::Cell;
-
+use crate::impl_ws_connection;
 use crate::t0pology::{PackFields, PackTopology};
 use crate::t1dumb_srct::{DumpEnc, DumpEndCrypt, DumpNonser};
 use crate::t1fields::{crypt, get_counter, get_headbyte};
@@ -21,6 +20,49 @@ use crate::tests::harness_test::{TestConn, test_seeds};
 use crate::w1types::{
     Cryptlag, HeadByteStruct, Identified, MyRole, PackType, PackTypeGroup, Randomer, Ttl, WTypeErr,
 };
+use std::cell::Cell;
+
+pub use crate::t5packets::SendOutcome;
+#[allow(unused_imports)]
+pub(crate) use crate::t5packets::build_head_byte;
+
+use crate::t5conn_new::*;
+
+use crate::w1types::{Crcser, EncWis, EndCryptStuctor, HandMaker, Noncer, Thrasher, TrickyBMaker};
+
+#[cfg(test)]
+impl_ws_connection! {
+/// Build one outbound packet into `non_alloc_buf[..sent_len]`.
+///
+/// `fake_mode`: `Random` keeps the random fake decision, `Real` forces a real
+/// packet, and `Fake` forces a fake packet. Fake packets get zero useful payload
+/// and never call the payload callback.
+/// `force_payload_len` bypasses random length trimming for resends and fback.
+pub(crate) fn send_any_pack<F>(
+    &mut self,
+    what_should_send: WhatSend,
+    fake_mode: FakeMode,
+    force_payload_len: Option<usize>,
+    real_payload_len: usize,
+    pack_ctr: u64,
+    get_payload: F,
+) -> Result<SendOutcome, WTypeErr>
+where
+    F: FnMut(&mut [u8]) -> Result<(), PayloadErr>,
+{
+    let is_kill = self.outbound_kill_flag(what_should_send, pack_ctr);
+    let is_last_before_close = self.outbound_last_flag(what_should_send);
+    self.send_any_pack_with_flags(
+        what_should_send,
+        fake_mode,
+        force_payload_len,
+        real_payload_len,
+        pack_ctr,
+        is_kill,
+        is_last_before_close,
+        get_payload,
+    )
+}}
 
 fn test_param(
     mtu: usize,

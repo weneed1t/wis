@@ -286,22 +286,22 @@ fn close_state_validation_matrix() {
                             "local sent ctr: {context}"
                         );
                         assert_eq!(
-                            state.kill_sent_frend_fback(),
+                            state.test_snapshot().0,
                             snapshots.init,
                             "init snapshot: {context}"
                         );
                         assert_eq!(
-                            state.kill_ack_frend_fback(),
+                            state.test_snapshot().1,
                             snapshots.ack,
                             "ack snapshot: {context}"
                         );
                         assert_eq!(
-                            state.last_frend_fback(),
+                            state.test_snapshot().2,
                             snapshots.last,
                             "last snapshot: {context}"
                         );
                         assert_eq!(
-                            state.kill_ack_and_last_same_fback(),
+                            state.test_snapshot().3,
                             snapshots.same,
                             "same-packet flag: {context}"
                         );
@@ -363,14 +363,14 @@ fn local_request_lifecycle_is_idempotent() {
     state.request_local();
     assert!(state.local_close_requested());
     assert_eq!(state.close_request_sent_ctr(), None);
-    assert_eq!(state.kill_sent_frend_fback(), None);
+    assert_eq!(state.test_snapshot().0, None);
     assert!(state.close_request_needed());
     assert!(state.validate().is_ok());
 
     state.mark_local_request_sent(4, INIT);
     state.mark_local_request_sent(6, INIT + 5);
     assert_eq!(state.close_request_sent_ctr(), Some(4));
-    assert_eq!(state.kill_sent_frend_fback(), Some(INIT));
+    assert_eq!(state.test_snapshot().0, Some(INIT));
     assert!(!state.close_request_needed());
     assert!(state.validate().is_ok());
 }
@@ -452,7 +452,7 @@ fn kill_ack_boundary_and_ordering_matrix() {
                 "kill ack ctr={ctr} current={current} result={result:?}"
             );
             assert_eq!(
-                state.kill_ack_frend_fback(),
+                state.test_snapshot().1,
                 expected.then_some(ctr),
                 "kill ack snapshot ctr={ctr} current={current}"
             );
@@ -525,8 +525,8 @@ fn last_fback_requires_kill_ack_unless_same_packet() {
     );
     assert!(with_ack.note_fback_last(LAST, ACK).is_ok());
     assert!(with_ack.final_close_received());
-    assert_eq!(with_ack.last_frend_fback(), Some(LAST));
-    assert!(!with_ack.kill_ack_and_last_same_fback());
+    assert_eq!(with_ack.test_snapshot().2, Some(LAST));
+    assert!(!with_ack.test_snapshot().3);
     assert!(with_ack.validate().is_ok());
 }
 
@@ -544,9 +544,9 @@ fn combined_kill_and_last_sets_equal_snapshots() {
     );
     assert!(state.note_fback_kill_and_last(LAST, INIT).is_ok());
     assert!(state.final_close_received());
-    assert_eq!(state.kill_ack_frend_fback(), Some(LAST));
-    assert_eq!(state.last_frend_fback(), Some(LAST));
-    assert!(state.kill_ack_and_last_same_fback());
+    assert_eq!(state.test_snapshot().1, Some(LAST));
+    assert_eq!(state.test_snapshot().2, Some(LAST));
+    assert!(state.test_snapshot().3);
     assert!(state.validate().is_ok());
 }
 
@@ -563,9 +563,9 @@ fn combined_kill_and_last_after_ack_keeps_strict_order() {
         None,
     );
     assert!(state.note_fback_kill_and_last(LAST, ACK).is_ok());
-    assert_eq!(state.kill_ack_frend_fback(), Some(ACK));
-    assert_eq!(state.last_frend_fback(), Some(LAST));
-    assert!(!state.kill_ack_and_last_same_fback());
+    assert_eq!(state.test_snapshot().1, Some(ACK));
+    assert_eq!(state.test_snapshot().2, Some(LAST));
+    assert!(!state.test_snapshot().3);
     assert!(state.validate().is_ok());
 }
 
@@ -591,7 +591,7 @@ fn last_counter_boundary_and_ordering_matrix() {
                 "last ctr={ctr} current={current} result={result:?}"
             );
             assert_eq!(
-                state.last_frend_fback(),
+                state.test_snapshot().2,
                 expected.then_some(ctr),
                 "last snapshot ctr={ctr} current={current}"
             );
@@ -676,7 +676,7 @@ fn final_received_matrix_closes_and_clears_pending_work() {
             assert!(!state.close_ack_pending(), "ack: {context}");
             assert_eq!(state.linger_until(), None, "linger: {context}");
             assert!(state.is_closed(), "closed: {context}");
-            assert_eq!(state.last_frend_fback(), Some(LAST));
+            assert_eq!(state.test_snapshot().2, Some(LAST));
             assert!(
                 state.validate().is_ok(),
                 "validation: {context}; state={state:?}"
@@ -762,7 +762,7 @@ fn abort_is_terminal_and_clears_pending_work() {
     assert!(with_ack.is_closed());
     assert!(!with_ack.close_ack_pending());
     assert_eq!(with_ack.linger_until(), None);
-    assert_eq!(with_ack.kill_ack_frend_fback(), Some(ACK));
+    assert_eq!(with_ack.test_snapshot().1, Some(ACK));
     assert_eq!(
         with_ack.note_fback_kill(LAST, ACK),
         Err("KILL fback after the close protocol was aborted")

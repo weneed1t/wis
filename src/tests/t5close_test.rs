@@ -910,7 +910,7 @@ fn close_fback_counter_matrix_aborts_or_accepts() {
                             assert!(conn.final_close_received(), "final received: {context}");
                             assert!(conn.was_killed, "killed: {context}");
                             assert_eq!(
-                                conn.close.last_frend_fback(),
+                                conn.close.test_snapshot().2,
                                 Some(counter),
                                 "last snapshot: {context}"
                             );
@@ -925,7 +925,7 @@ fn close_fback_counter_matrix_aborts_or_accepts() {
                             _ => unreachable!(),
                         };
                         assert_eq!(
-                            conn.close.kill_ack_frend_fback(),
+                            conn.close.test_snapshot().1,
                             expected_ack,
                             "ack snapshot: {context}"
                         );
