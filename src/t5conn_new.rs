@@ -214,6 +214,12 @@ pub struct WsConnection<
     /// It distinguishes “no incoming data yet” from the valid first data counter
     /// (`DATA_START_CTR = 0`) when the old-key boundary is installed.
     pub(crate) incoming_data_seen: bool,
+    /// Whether at least one authenticated fback has been committed.
+    ///
+    /// The initial `frend_fback` is `FBACK_START_CTR`, which is also the first valid
+    /// wire counter. Without this flag an idempotency check on `counter <= frend_fback`
+    /// would discard the very first fback.
+    pub(crate) incoming_fback_seen: bool,
     pub(crate) network_unstability: f32,
     pub(crate) network_latency: f32,
     /// EMA of resend/send events: `0.0` for a normal send, `1.0` for a resend.
@@ -229,6 +235,22 @@ pub struct WsConnection<
     ///
     /// All mutations go through `CloseState` transition methods.
     pub(crate) close: CloseState,
+    /// Exact bytes of the final fback/fake-fback carrying `LAST_PACKET_BEFORE_CLOSE`.
+    ///
+    /// The terminal close receiver may resend this packet when the peer repeats its
+    /// authenticated close request. The cache is populated only after the original
+    /// final packet was accepted by transport, and its bytes are reused verbatim so the
+    /// fback counter and authentication tag stay valid.
+    pub(crate) final_fback_cache: Option<Box<[u8]>>,
+    /// Whether an authenticated duplicate peer close request asked for a cached LAST.
+    ///
+    /// The terminal receive path may set this flag, but it must not change any other
+    /// close, counter, queue, or file state.
+    pub(crate) final_fback_retry_pending: bool,
+    /// Number of cached-final resends already accepted by transport.
+    pub(crate) final_fback_resend_attempts: usize,
+    /// Whether the cached final fback was a fake packet.
+    pub(crate) final_fback_is_fake: bool,
     pub(crate) fuck_mut_struct:
         RefCell<MutCockSuck<Tnoncer, Tcrcser, Tthrasher, FuserLogicBuf, EndCpt>>,
     pub(crate) encrypt: SymmetricKeys<Tenc>,
@@ -428,6 +450,7 @@ impl_ws_connection! {
             completed_files: VecDeque::new(),
             ctrs,
             incoming_data_seen: false,
+            incoming_fback_seen: false,
             network_unstability: 0.0,
             network_latency: connect_param.start_ms_latency(),
             resend_share,
@@ -443,6 +466,10 @@ impl_ws_connection! {
             non_alloc_buf: vec![0; connect_param.mtu()].into_boxed_slice(),
             was_killed: false,
             close: CloseState::default(),
+            final_fback_cache: None,
+            final_fback_retry_pending: false,
+            final_fback_resend_attempts: 0,
+            final_fback_is_fake: false,
             fuck_mut_struct: RefCell::new(fuck_mut_struct),
             _end_cpt: PhantomData,
         };

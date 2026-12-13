@@ -249,6 +249,34 @@ impl_ws_connection! {
         Self::validate_received_flags(pack_type, head)?;
 
         let mut outcome = RecvOutcome::default();
+
+        // A terminal connection is receive-inert. Authentication and public flag
+        // validation still run, but no counter, queue, file, or close state may change.
+        // The sole exception is an authenticated repeat of the peer close request: it
+        // asks us to replay the cached final LAST, so record only that request.
+        if self.close.is_closed() {
+            if pack_type.is_data()
+                && head.is_kill()
+                && self.close.close_request_counter() == Some(counter)
+                && self.close.final_close_sent()
+                && self.final_fback_cache.is_some()
+            {
+                self.final_fback_retry_pending = true;
+            }
+            return Ok(outcome);
+        }
+
+        // An authenticated fback whose counter was already committed cannot carry new
+        // information. Duplicates and delayed older fbacks are therefore idempotent:
+        // they must not touch close state, queues, timing, or counters. This also makes
+        // a duplicated KILL acknowledgment harmless instead of a protocol abort.
+        if pack_type.is_fback()
+            && self.incoming_fback_seen
+            && counter <= self.ctrs.frend_fback
+        {
+            return Ok(outcome);
+        }
+
         if pack_type.is_fback() {
             self.recv_fback_packet(
                 pack,
@@ -258,6 +286,7 @@ impl_ws_connection! {
                 parsed.current_time,
                 &mut outcome,
             )?;
+            self.incoming_fback_seen = true;
             if counter > self.ctrs.frend_fback {
                 self.ctrs.frend_fback = counter;
             }

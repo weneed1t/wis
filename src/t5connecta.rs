@@ -499,7 +499,11 @@ impl_ws_connection! {
     /// changing the stored arrival time used by the fback payload.
      pub (crate) fn next_fback_in(&self, now: f32) -> WakeDeadline {
         if self.close.is_closed() {
-            return WakeDeadline::None;
+            return if self.cached_final_fback_may_retry() {
+                WakeDeadline::Some(0.0)
+            } else {
+                WakeDeadline::None
+            };
         }
         if self.close.close_ack_pending() || self.close.final_close_pending() {
             return WakeDeadline::Some(0.0);
@@ -962,6 +966,61 @@ impl_ws_connection! {
         Ok(())
     }
 
+    /// Whether the terminal close path still may replay the cached final LAST.
+    fn cached_final_fback_may_retry(&self) -> bool {
+        self.final_fback_retry_pending
+            && self.final_fback_cache.is_some()
+            && self.final_fback_resend_attempts
+                < self.connect_param().max_num_attempts_resend_package()
+    }
+
+    /// Replay the exact cached final LAST after an authenticated duplicate close request.
+    ///
+    /// The terminal close path may not build a new fback: the fback counter, flags, and
+    /// authentication tag must stay identical to the original final packet. The helper
+    /// therefore sends the cached bytes verbatim under the same retry budget as an
+    /// ordinary reliable packet. Once that budget is exhausted it stops responding
+    /// silently; the peer's own close-request retry limit is the matching backstop.
+    pub(crate) fn send_cached_final_fback<F>(
+        &mut self,
+        send_api: &mut F,
+    ) -> Result<SendResult, WTypeErr>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
+        // This helper is an internal transition, not a public "maybe send" method.
+        // Its caller must first observe `final_fback_retry_pending`; reaching here
+        // without that request means the close state machine and the caller disagree.
+        if !self.final_fback_retry_pending {
+            return Err(WTypeErr::WorkTimeErr(
+                "send_cached_final_fback called without a pending retry".to_string(),
+            ));
+        }
+        let Some(bytes) = self.final_fback_cache.as_ref() else {
+            return Err(WTypeErr::WorkTimeErr(
+                "send_cached_final_fback has no cached final packet".to_string(),
+            ));
+        };
+        let attempt_limit = self.connect_param().max_num_attempts_resend_package();
+        if self.final_fback_resend_attempts >= attempt_limit {
+            self.final_fback_retry_pending = false;
+            return Ok(SendResult::Nothing);
+        }
+
+        let sent_len = bytes.len();
+        let is_fake = self.final_fback_is_fake;
+        send_api(bytes)
+            .map_err(|error| WTypeErr::WorkTimeErr(format!("send_api: {error}")))?;
+        self.final_fback_resend_attempts = self.final_fback_resend_attempts.saturating_add(1);
+        self.final_fback_retry_pending = false;
+        Ok(SendResult::from_outcome(SendOutcome {
+            sent_len,
+            is_fake,
+            sent_kind: SendKind::Fback,
+            reported_next_resend_at: None,
+        }))
+    }
+
     /// Build and physically send one feedback packet from the fback queue.
     ///
     /// Returns [`SendResult::Nothing`] when the queue is empty and no fake fback was requested.
@@ -984,7 +1043,13 @@ impl_ws_connection! {
         F: FnMut(&[u8]) -> Result<(), String>,
     {
         if self.close.is_closed() {
-            return Ok(SendResult::Nothing);
+            // Calling `send_fback` after close without a retry request is a legal
+            // no-op. Only an authenticated duplicate close request arms the cached
+            // replay transition.
+            if !self.final_fback_retry_pending {
+                return Ok(SendResult::Nothing);
+            }
+            return self.send_cached_final_fback(&mut send_api);
         }
         let queue_empty = self
             .fback_queue
@@ -1040,6 +1105,22 @@ impl_ws_connection! {
             self.close.clear_ack_pending();
         }
         if final_close {
+            // The final LAST is a control packet, not a queued reliable packet. Keep an
+            // exact copy so a later authenticated duplicate close request can trigger a
+            // replay without rebuilding bytes or advancing the fback counter.
+            let final_bytes = match self.sent_packet(outcome.sent_len) {
+                Ok(bytes) => bytes.to_vec().into_boxed_slice(),
+                Err(error) => {
+                    return Err(self.abort_after_transport_success(format!(
+                        "cache final fback: {}",
+                        error.err_to_str()
+                    )));
+                },
+            };
+            self.final_fback_cache = Some(final_bytes);
+            self.final_fback_retry_pending = false;
+            self.final_fback_resend_attempts = 0;
+            self.final_fback_is_fake = outcome.is_fake;
             self.close.note_final_sent();
             self.was_killed = true;
         }

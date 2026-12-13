@@ -1974,6 +1974,44 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
             Ok((pre_pross.0, local_vec))
         }
     }
+
+    fn wtcq_sett<'a>(
+        tash1: &'a mut bool,
+        tash2: &'a mut bool,
+        tash3: &'a mut bool,
+        tash4: &'a mut bool,
+        w1: Option<(&'a mut bool, u64)>,
+        w2: Option<(&'a mut bool, u64)>,
+        w3: Option<(&'a mut bool, u64)>,
+        w4: Option<(&'a mut bool, u64)>,
+    ) -> (
+        (&'a mut bool, u64),
+        (&'a mut bool, u64),
+        (&'a mut bool, u64),
+        (&'a mut bool, u64),
+    ) {
+        macro_rules! init_wtcq {
+            ($dst:ident, $src:ident, $tash:expr) => {
+                let $dst = if let Some(x) = $src {
+                    *x.0 = false;
+                    x
+                } else {
+                    ($tash, 0)
+                };
+                        debug_assert!(
+            !*$dst.0,
+            "At the beginning of the function, $dst:ident, must always be explicitly set to false."
+        );
+            };
+        }
+        init_wtcq!(wtcq1, w1, tash1);
+        init_wtcq!(wtcq2, w2, tash2);
+        init_wtcq!(wtcq3, w3, tash3);
+        init_wtcq!(wtcq4, w4, tash4);
+
+        (wtcq1, wtcq2, wtcq3, wtcq4)
+    }
+
     ///receives a slice as input, i.e.
     ///  the output from the copy_ctrs_pack_to_slice or get_ctrs_as_byte_pack_vec
     /// method,
@@ -1996,15 +2034,34 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
     ///  serialized fback hold time (elapsed since the first arrival in the batch)
     ///
     /// )
+    /// `was_this_counter_in_queue` will be `true` if an item was removed from `wait_queue`
+    /// (that is, if `wait_queue` contained an element with this specific counter, and that very element was removed).
     pub fn delete_ctrs_in_byte_pack_from_ws_wait_queue<T>(
         payload_ctrs: &[u8],
         len_ctr_field: usize,
         wait_queue: &mut WSWaitQueue<T, P>,
+        was_this_counter_in_queue1: Option<(&mut bool, u64)>,
+        was_this_counter_in_queue2: Option<(&mut bool, u64)>,
+        was_this_counter_in_queue3: Option<(&mut bool, u64)>,
+        was_this_counter_in_queue4: Option<(&mut bool, u64)>,
     ) -> Result<(usize, Option<P>, Option<P>, P), WisErr<String, String>>
     where
         T: Clone + Debug,
         P: PartialEq + PartialOrd + Clone + Debug,
     {
+        let (mut trash_b1, mut trash_b2, mut trash_b3, mut trash_b4) = (false, false, false, false);
+
+        let (w1, w2, w3, w4) = Self::wtcq_sett(
+            &mut trash_b1,
+            &mut trash_b2,
+            &mut trash_b3,
+            &mut trash_b4,
+            was_this_counter_in_queue1,
+            was_this_counter_in_queue2,
+            was_this_counter_in_queue3,
+            was_this_counter_in_queue4,
+        );
+
         let pre_pross = Self::len_check(payload_ctrs, len_ctr_field)?;
 
         // Validate every delta before removing anything. A malformed fback packet
@@ -2025,19 +2082,25 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
         let mut how_was_deleted: usize = 0;
         let mut min_del = None;
         let mut max_del = None;
+
         for ctr_chank in pre_pross.3 {
             let delta = w1utils::bytes_to_u64(ctr_chank).map_err(|e| {
                 WisErr::warning(format!("invalid delta counter bytes in fback packet: {e}"))
             })?;
-            let ret_el = pre_pross.1.checked_add(delta).ok_or_else(|| {
+            let ret_el_id = pre_pross.1.checked_add(delta).ok_or_else(|| {
                 WisErr::warning(
                     "The reference counter + one of the delta counters caused overflow \
                      operations; most likely, the packet has an error.",
                 )
             })?;
 
-            if let Some(ref del_elem) = wait_queue.remove(ret_el)? {
+            if let Some(ref del_elem) = wait_queue.remove(ret_el_id)? {
                 if let Some(min_xax) = &mut min_del {
+                    *w1.0 |= ret_el_id == w1.1;
+                    *w2.0 |= ret_el_id == w2.1;
+                    *w3.0 |= ret_el_id == w3.1;
+                    *w4.0 |= ret_el_id == w4.1;
+
                     if *min_xax > del_elem.1 {
                         *min_xax = del_elem.1.clone();
                     }
@@ -2058,7 +2121,7 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
                     .ok_or_else(|| WisErr::critical("err 1 + how_was_deleted"))?;
             }
 
-            if pre_pross.1 == ret_el {
+            if pre_pross.1 == ret_el_id {
                 //if this is the final element, then the payload is complete
                 return Ok((how_was_deleted, min_del, max_del, pre_pross.0));
             }
