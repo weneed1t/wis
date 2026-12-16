@@ -255,6 +255,68 @@ fn real_fback_removes_confirmed_wait_entries_after_authentication() {
 }
 
 #[test]
+fn older_fback_payload_is_processed_without_moving_frend_fback() {
+    let mut conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
+    install_new_key(&mut conn, &NEW_KEY, None);
+    for counter in [0u64, 2] {
+        conn.wait_queue
+            .push(
+                counter,
+                0.0,
+                UnconfirmedPacket {
+                    attempts: 0,
+                    payload: Rc::from(vec![counter as u8].into_boxed_slice()),
+                    is_fake: false,
+                },
+            )
+            .unwrap();
+    }
+    let topology = one_topology();
+
+    let newer_payload = fback_payload(&[0]);
+    let mut newer = build_packet(
+        3,
+        PackType::Fback,
+        false,
+        false,
+        false,
+        false,
+        &NEW_KEY,
+        &newer_payload,
+    );
+    let info = parse_info(&mut newer, &topology);
+    conn.recv_data(parsed_from(&mut newer, &topology, info))
+        .unwrap();
+    assert_eq!(conn.ctrs.frend_fback, 3);
+    assert_eq!(conn.wait_queue.elems_in_me(), 1);
+
+    let older_payload = fback_payload(&[2]);
+    let mut older = build_packet(
+        1,
+        PackType::Fback,
+        false,
+        false,
+        false,
+        false,
+        &NEW_KEY,
+        &older_payload,
+    );
+    let info = parse_info(&mut older, &topology);
+    conn.recv_data(parsed_from(&mut older, &topology, info))
+        .unwrap();
+
+    assert_eq!(
+        conn.ctrs.frend_fback, 3,
+        "an older fback must not lower the high-water mark"
+    );
+    assert_eq!(
+        conn.wait_queue.elems_in_me(),
+        0,
+        "the older fback payload must still remove its data counter"
+    );
+}
+
+#[test]
 fn fake_fback_is_authenticated_but_does_not_delete_wait_entries() {
     let mut conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
     install_new_key(&mut conn, &NEW_KEY, None);
@@ -287,53 +349,26 @@ fn fake_fback_is_authenticated_but_does_not_delete_wait_entries() {
 fn close_flags_are_applied_only_after_authentication() {
     let mut data_conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
     install_new_key(&mut data_conn, &NEW_KEY, None);
-    let payload = file_stream(b"close");
-    let mut data = build_packet(
-        0,
-        PackType::Data,
-        false,
-        false,
-        true,
-        false,
-        &NEW_KEY,
-        &payload,
-    );
+    let mut data = build_packet(0, PackType::Data, true, false, true, false, &NEW_KEY, &[]);
     let topology = one_topology();
     let info = parse_info(&mut data, &topology);
-    let _outcome = data_conn
+    data_conn
         .recv_data(parsed_from(&mut data, &topology, info))
         .unwrap();
-    assert!(!data_conn.get_files().is_empty());
     assert!(data_conn.peer_kill_received());
     assert!(data_conn.was_killed);
     assert_eq!(data_conn.close_request_counter(), Some(0));
 
+    // Fback never carries close flags.
     let mut fback_conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
     install_new_key(&mut fback_conn, &NEW_KEY, None);
-    fback_conn.close.request_local();
-    fback_conn
-        .close
-        .mark_local_request_sent(0, fback_conn.ctrs.frend_fback);
     let mut fback = build_packet(3, PackType::Fback, true, false, true, false, &NEW_KEY, &[]);
     let info = parse_info(&mut fback, &topology);
-    fback_conn
-        .recv_data(parsed_from(&mut fback, &topology, info))
-        .unwrap();
-    assert!(fback_conn.close_request_acknowledged());
-
-    let mut final_conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
-    install_new_key(&mut final_conn, &NEW_KEY, None);
-    final_conn.close.request_local();
-    final_conn
-        .close
-        .mark_local_request_sent(0, final_conn.ctrs.frend_fback);
-    let mut final_packet = build_packet(3, PackType::Fback, true, false, true, true, &NEW_KEY, &[]);
-    let info = parse_info(&mut final_packet, &topology);
-    final_conn
-        .recv_data(parsed_from(&mut final_packet, &topology, info))
-        .unwrap();
-    assert!(final_conn.final_close_received());
-    assert!(final_conn.was_killed);
+    assert!(
+        fback_conn
+            .recv_data(parsed_from(&mut fback, &topology, info))
+            .is_err()
+    );
 }
 
 #[test]
@@ -361,7 +396,7 @@ fn invalid_flag_combinations_are_rejected_before_state_commit() {
     assert_eq!(
         error,
         WTypeErr::CompileFieldsErr(
-            "LAST_PACKET_BEFORE_CLOSE is only valid on fback packets".to_string()
+            "KILL and LAST_PACKET_BEFORE_CLOSE are allowed only on fake data".to_string()
         )
     );
     assert_eq!(recv_state(&mut last_data_conn), before);
@@ -679,28 +714,23 @@ fn late_old_key_fback_is_dropped_without_wait_queue_changes() {
 }
 
 #[test]
-fn final_close_waits_for_all_data_through_the_close_request() {
+fn peer_last_waits_for_all_data_through_the_last_counter() {
     let mut conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
     install_new_key(&mut conn, &NEW_KEY, None);
-    conn.close.request_local();
-    conn.close.mark_local_request_sent(0, conn.ctrs.frend_fback);
-    conn.close.note_peer_kill(4);
-    conn.was_killed = true;
-    conn.ctrs.frend_data = 0;
     let topology = one_topology();
 
-    let mut early = build_packet(3, PackType::Fback, true, false, true, true, &NEW_KEY, &[]);
-    let info = parse_info(&mut early, &topology);
-    conn.recv_data(parsed_from(&mut early, &topology, info))
+    let mut last = build_packet(2, PackType::Data, true, false, false, true, &NEW_KEY, &[]);
+    let info = parse_info(&mut last, &topology);
+    conn.recv_data(parsed_from(&mut last, &topology, info))
         .unwrap();
-    assert!(!conn.final_close_received());
+    assert_eq!(conn.peer_last_counter(), Some(2));
+    assert!(!conn.is_closed(), "LAST must wait for the missing data gap");
 
-    conn.ctrs.frend_data = 4;
-    let mut late = build_packet(5, PackType::Fback, true, false, true, true, &NEW_KEY, &[]);
-    let info = parse_info(&mut late, &topology);
-    conn.recv_data(parsed_from(&mut late, &topology, info))
+    let mut first = build_packet(0, PackType::Data, true, false, false, false, &NEW_KEY, &[]);
+    let info = parse_info(&mut first, &topology);
+    conn.recv_data(parsed_from(&mut first, &topology, info))
         .unwrap();
-    assert!(conn.final_close_received());
+    assert!(conn.is_closed());
 }
 
 #[test]

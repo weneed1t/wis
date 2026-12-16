@@ -89,6 +89,10 @@ fn fuzz_fback_parsing_does_not_panic() {
                 &data,
                 1,
                 &mut wait_queue,
+                None,
+                None,
+                None,
+                None,
             );
             let _ = fback.push(1, 0.0);
         }));

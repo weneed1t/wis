@@ -38,6 +38,13 @@ pub(crate) use crate::t5packets::{PayloadSource, WhatSend, get_any_payload};
 use crate::t3files_m::WSFileSplitter;
 use crate::t5conn_new::*;
 use crate::w1types::WTypeErr;
+
+/// Reliable fake-data packet that advances the close protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseControl {
+    Kill,
+    Last,
+}
 use crate::w1types::{
     AtomHandFile, Crcser, EncWis, EndCryptStuctor, HandMaker, Noncer, Randomer, Rcc, Thrasher,
     TrickyBMaker,
@@ -186,31 +193,37 @@ impl_ws_connection! {
         if self.close.is_closed() {
             return Ok(SendResult::Nothing);
         }
-        let close_request = self.close_request_needed();
+        let control = if self.close.close_kill_needed() {
+            Some(CloseControl::Kill)
+        } else if self.close.close_last_needed() {
+            Some(CloseControl::Last)
+        } else {
+            None
+        };
         let Some(remaining) = self
             .file_splitter
             .remaining_len_of_send_file()
             .map_err(WTypeErr::WorkTimeErr)?
         else {
-            if close_request {
-                return self.send_close_request_packet(&mut send_api, curent_time);
+            if let Some(control) = control
+                && self.close_control_ready(control)
+            {
+                return self.send_close_control_packet(control, &mut send_api, curent_time);
             }
             return Ok(SendResult::Nothing);
         };
         if remaining == 0 {
-            if close_request {
-                return self.send_close_request_packet(&mut send_api, curent_time);
+            if let Some(control) = control
+                && self.close_control_ready(control)
+            {
+                return self.send_close_control_packet(control, &mut send_api, curent_time);
             }
             return Ok(SendResult::Nothing);
         }
 
         let (pack_ctr, nctr) = self.prepare_data_packet_send()?;
-        let close_on_this_packet = close_request
-            && fake_mode == FakeMode::Real
-            && remaining <= self.data_free_payload_zone()?;
 
-        let (outcome, payload) =
-            self.build_file_data_packet(fake_mode, remaining, pack_ctr, close_on_this_packet)?;
+        let (outcome, payload) = self.build_file_data_packet(fake_mode, remaining, pack_ctr, false)?;
 
         let packet = UnconfirmedPacket {
             attempts: 0,
@@ -248,7 +261,7 @@ impl_ws_connection! {
         // The packet was sent, so commit its counter and record the send before the
         // fallible handshake tail. This keeps accounting truthful even when the
         // handshake step can no longer be advanced.
-        self.commit_data_send_counter(nctr, pack_ctr, close_on_this_packet);
+        self.commit_data_send_counter(nctr);
         let finalized = self.finalize_data_send(outcome, applied_p_order, curent_time);
 
         if let Some(error) = commit_error {
@@ -270,15 +283,20 @@ impl_ws_connection! {
         Ok(finalized)
     }
 
-    /// Send one reliable fake-data packet carrying the local close request.
-    fn send_close_request_packet<F>(
+    /// Send one reliable fake-data KILL or LAST packet.
+    fn send_close_control_packet<F>(
         &mut self,
+        control: CloseControl,
         send_api: &mut F,
         curent_time: f32,
     ) -> Result<SendResult, WTypeErr>
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
+        debug_assert!(
+            self.close_own_send_drained(),
+            "close control packet requires an empty send side"
+        );
         let (pack_ctr, nctr) = self.prepare_data_packet_send()?;
         let outcome = self.send_any_pack_with_flags(
             WhatSend::Data,
@@ -286,8 +304,8 @@ impl_ws_connection! {
             Some(0),
             0,
             pack_ctr,
-            true,
-            false,
+            matches!(control, CloseControl::Kill),
+            matches!(control, CloseControl::Last),
             |_gate| Ok(()),
         )?;
         let packet = UnconfirmedPacket {
@@ -303,7 +321,11 @@ impl_ws_connection! {
             send_api,
         )?;
 
-        self.commit_data_send_counter(nctr, pack_ctr, true);
+        self.commit_data_send_counter(nctr);
+        match control {
+            CloseControl::Kill => self.close.mark_local_kill_sent(pack_ctr),
+            CloseControl::Last => self.close.mark_local_last_sent(pack_ctr),
+        }
         Ok(self.finalize_data_send(outcome, applied_p_order, curent_time))
     }
 
@@ -360,20 +382,8 @@ impl_ws_connection! {
     }
 
     /// Commit a successfully transported data packet to the data counter.
-    ///
-    /// The close request is marked only after the transport callback accepted the
-    /// packet, so a failed send leaves the request pending for a later attempt.
-    fn commit_data_send_counter(
-        &mut self,
-        nctr: u64,
-        pack_ctr: u64,
-        close_on_this_packet: bool,
-    ) {
+    fn commit_data_send_counter(&mut self, nctr: u64) {
         self.ctrs.my_data = nctr;
-        if close_on_this_packet {
-            self.close
-                .mark_local_request_sent(pack_ctr, self.ctrs.frend_fback);
-        }
     }
 
     /// Finish a successfully transported data packet.
@@ -476,7 +486,7 @@ impl_ws_connection! {
     /// promotes a smaller requested priority to the current maximum, so this is the
     /// actual deadline of the oldest packet, not necessarily the newest request.
     pub(crate) fn next_resend_in(&self, now: f32) -> WakeDeadline {
-        if self.close.is_closed() {
+        if self.close.is_aborted() {
             return WakeDeadline::None;
         }
         let Some((_, p_order)) = self.wait_queue.min_elem_id_and_p() else {
@@ -497,22 +507,25 @@ impl_ws_connection! {
     /// `rto_noise_filtering` is deliberately not added. A gap detected with
     /// `instant_feedback_on_packet_loss` makes the batch immediately due without
     /// changing the stored arrival time used by the fback payload.
-     pub (crate) fn next_fback_in(&self, now: f32) -> WakeDeadline {
-        if self.close.is_closed() {
-            return if self.cached_final_fback_may_retry() {
-                WakeDeadline::Some(0.0)
-            } else {
-                WakeDeadline::None
-            };
+    ///
+    /// A full queue is also immediately due. Its capacity is bounded by the fback
+    /// packet payload, so waiting for the normal hold time can make the next data
+    /// packet unacknowledgeable; `send_fback` must drain the batch now.
+    pub(crate) fn next_fback_in(&self, now: f32) -> WakeDeadline {
+        if self.close.is_aborted() {
+            return WakeDeadline::None;
         }
-        if self.close.close_ack_pending() || self.close.final_close_pending() {
-            return WakeDeadline::Some(0.0);
+        if self.close.is_closed() && !self.close.terminal_ack_active(now) {
+            return WakeDeadline::None;
         }
         // This read-only path never nests another fback borrow. A borrow conflict is
         // treated as "no deadline" instead of panicking.
         let Ok(queue) = self.fback_queue.try_borrow() else {
             return WakeDeadline::None;
         };
+        if queue.elems_in_me() >= queue.capacity() {
+            return WakeDeadline::Some(0.0);
+        }
         let Some(first) = queue.first_p_in_queue() else {
             return WakeDeadline::None;
         };
@@ -527,73 +540,83 @@ impl_ws_connection! {
         }
     }
 
-    /// Return the bounded close-wait deadline.
+    /// Close protocol has no separate bounded-wait deadline.
     ///
-    /// `None` means no bounded wait is armed. `Some(0.0)` means the local queues are
-    /// drained and the caller should call [`Self::poll_close`] to arm or fire the
-    /// wait. `Overdue` means the wait has expired.
-    pub fn next_close_in(&self, now: f32) -> WakeDeadline {
-        if self.close.is_closed()
-            || self.close.final_close_received()
-            || self.close.final_close_sent()
-        {
-            return WakeDeadline::None;
-        }
-        if let Some(deadline) = self.close.linger_until() {
-            return if deadline < now {
-                WakeDeadline::Overdue
-            } else {
-                WakeDeadline::Some(deadline - now)
-            };
-        }
-        if self.close.local_close_requested()
-            && self.close.close_request_sent_ctr().is_some()
-            && self.close_own_send_drained()
-            && self.close_fback_drained()
-        {
-            return WakeDeadline::Some(0.0);
-        }
+    /// KILL and LAST are ordinary reliable packets and are retransmitted through the
+    /// wait queue. A duplicate terminal LAST is answered by an ordinary fback within
+    /// the terminal window, which is driven by `next_fback_in`.
+    pub fn next_close_in(&self, _now: f32) -> WakeDeadline {
         WakeDeadline::None
     }
 
     /// Return the single scheduling snapshot for this connection.
     ///
     /// `fback`, `resend`, and `close` are relative deadlines. `send` is true when the
-    /// file splitter has outgoing data or a local close request has not been sent yet,
+    /// file splitter has outgoing data or a close control packet is ready to be sent,
     /// so the caller should run `send_data`.
     pub fn next_wake_in(&self, now: f32) -> WakeState {
+        let control_ready = if self.close.close_kill_needed() {
+            self.close_control_ready(CloseControl::Kill)
+        } else if self.close.close_last_needed() {
+            self.close_control_ready(CloseControl::Last)
+        } else {
+            false
+        };
         WakeState {
             fback: self.next_fback_in(now),
             resend: self.next_resend_in(now),
             close: self.next_close_in(now),
-            send: !self.close.is_closed()
-                && (self.file_splitter.i_have_some_send() || self.close_request_needed()),
+            send: !self.close.is_hard_closed()
+                && (self.file_splitter.i_have_some_send() || control_ready),
         }
     }
 
-    /// Whether a local close request still needs a reliable data/fake-data packet.
+    /// Whether a local KILL still needs a reliable fake-data packet.
     pub(crate) fn close_request_needed(&self) -> bool {
-        self.close.close_request_needed()
+        self.close.close_kill_needed()
     }
 
-    /// Whether an outbound data/fback packet must carry `KILL=1`.
+    /// Whether a local LAST still needs a reliable fake-data packet.
+    pub(crate) fn close_last_needed(&self) -> bool {
+        self.close.close_last_needed()
+    }
+
+    /// Whether an outbound data packet must carry `KILL=1`.
     #[cfg(test)]
     pub(crate) fn outbound_kill_flag(&self, what: WhatSend, pack_ctr: u64) -> bool {
         match what {
-            WhatSend::Data | WhatSend::DataResending => self.close.outbound_data_kill(pack_ctr),
-            WhatSend::Fback => self.close.outbound_fback_kill(),
+            WhatSend::Data | WhatSend::DataResending => {
+                self.close.local_kill_ctr() == Some(pack_ctr)
+            },
+            WhatSend::Fback => false,
         }
     }
 
-    /// Whether an outbound fback must carry `LAST_PACKET_BEFORE_CLOSE=1`.
+    /// Whether an outbound data packet must carry `LAST_PACKET_BEFORE_CLOSE=1`.
     #[cfg(test)]
-    pub(crate) fn outbound_last_flag(&self, what: WhatSend) -> bool {
-        matches!(what, WhatSend::Fback) && self.close.outbound_last()
+    pub(crate) fn outbound_last_flag(&self, what: WhatSend, pack_ctr: u64) -> bool {
+        match what {
+            WhatSend::Data | WhatSend::DataResending => {
+                self.close.local_last_ctr() == Some(pack_ctr)
+            },
+            WhatSend::Fback => false,
+        }
     }
 
     /// Whether the local send file and retransmission queue are drained.
     pub(crate) fn close_own_send_drained(&self) -> bool {
         !self.file_splitter.i_have_some_send() && self.wait_queue.is_empty()
+    }
+
+    /// Whether a KILL or LAST packet may be put on the wire now.
+    fn close_control_ready(&self, control: CloseControl) -> bool {
+        self.close_own_send_drained()
+            && match control {
+                CloseControl::Kill => true,
+                CloseControl::Last => {
+                    self.data_through_close_received() && self.close_fback_drained()
+                },
+            }
     }
 
     /// Whether the outgoing fback queue is drained.
@@ -604,37 +627,39 @@ impl_ws_connection! {
             .unwrap_or(false)
     }
 
-    /// Recompute final-close and bounded-wait state after a public operation.
+    /// Recompute close state after a public operation.
+    ///
+    /// The peer LAST becomes authoritative only after every earlier data packet has
+    /// been drained and committed. At that point the controller's KILL is removed
+    /// without waiting for its own acknowledgment: the peer LAST is the proof that the
+    /// KILL arrived.
     pub(crate) fn refresh_close_state(&mut self, now: f32) {
         if self.close.is_closed() {
             self.assert_close_state();
             return;
         }
-        if self.close.peer_kill_received()
+        if self.close.peer_last_ctr().is_some()
+            && !self.close.peer_last_fback_queued()
             && self.data_through_close_received()
-            && self.close_own_send_drained()
-            && self.close_fback_drained()
         {
-            self.close.mark_final_pending();
-        }
-        if self.close.local_close_requested()
-            && self.close.close_request_sent_ctr().is_some()
-            && !self.close.final_close_received()
-            && !self.close.final_close_sent()
-            && self.close_own_send_drained()
-            && self.close_fback_drained()
-        {
-            let deadline = self
-                .close
-                .linger_until()
-                .unwrap_or(now + self.connect_param().max_ms_latency());
-            self.close.arm_linger(deadline);
-            if now >= deadline {
-                self.close.note_timed_out();
-                self.was_killed = true;
+            let until = now + self.terminal_ack_window();
+            self.close.note_peer_last(until);
+            if let Some(kill_ctr) = self.close.local_kill_ctr() {
+                let _ = self.wait_queue.remove(kill_ctr);
             }
+            self.was_killed = true;
         }
         self.assert_close_state();
+    }
+
+    /// Upper bound on how long a duplicate terminal LAST may be acknowledged.
+    pub(crate) fn terminal_ack_window(&self) -> f32 {
+        let attempts = self.connect_param().max_num_attempts_resend_package();
+        let attempts = f32::from(u16::try_from(attempts).unwrap_or(u16::MAX));
+        attempts
+            * (self.connect_param().max_ms_latency()
+                + self.connect_param().sleep_time_fback()
+                + self.connect_param().rto_noise_filtering())
     }
 
     /// Assert the internal close-state invariants in debug builds.
@@ -966,60 +991,7 @@ impl_ws_connection! {
         Ok(())
     }
 
-    /// Whether the terminal close path still may replay the cached final LAST.
-    fn cached_final_fback_may_retry(&self) -> bool {
-        self.final_fback_retry_pending
-            && self.final_fback_cache.is_some()
-            && self.final_fback_resend_attempts
-                < self.connect_param().max_num_attempts_resend_package()
-    }
 
-    /// Replay the exact cached final LAST after an authenticated duplicate close request.
-    ///
-    /// The terminal close path may not build a new fback: the fback counter, flags, and
-    /// authentication tag must stay identical to the original final packet. The helper
-    /// therefore sends the cached bytes verbatim under the same retry budget as an
-    /// ordinary reliable packet. Once that budget is exhausted it stops responding
-    /// silently; the peer's own close-request retry limit is the matching backstop.
-    pub(crate) fn send_cached_final_fback<F>(
-        &mut self,
-        send_api: &mut F,
-    ) -> Result<SendResult, WTypeErr>
-    where
-        F: FnMut(&[u8]) -> Result<(), String>,
-    {
-        // This helper is an internal transition, not a public "maybe send" method.
-        // Its caller must first observe `final_fback_retry_pending`; reaching here
-        // without that request means the close state machine and the caller disagree.
-        if !self.final_fback_retry_pending {
-            return Err(WTypeErr::WorkTimeErr(
-                "send_cached_final_fback called without a pending retry".to_string(),
-            ));
-        }
-        let Some(bytes) = self.final_fback_cache.as_ref() else {
-            return Err(WTypeErr::WorkTimeErr(
-                "send_cached_final_fback has no cached final packet".to_string(),
-            ));
-        };
-        let attempt_limit = self.connect_param().max_num_attempts_resend_package();
-        if self.final_fback_resend_attempts >= attempt_limit {
-            self.final_fback_retry_pending = false;
-            return Ok(SendResult::Nothing);
-        }
-
-        let sent_len = bytes.len();
-        let is_fake = self.final_fback_is_fake;
-        send_api(bytes)
-            .map_err(|error| WTypeErr::WorkTimeErr(format!("send_api: {error}")))?;
-        self.final_fback_resend_attempts = self.final_fback_resend_attempts.saturating_add(1);
-        self.final_fback_retry_pending = false;
-        Ok(SendResult::from_outcome(SendOutcome {
-            sent_len,
-            is_fake,
-            sent_kind: SendKind::Fback,
-            reported_next_resend_at: None,
-        }))
-    }
 
     /// Build and physically send one feedback packet from the fback queue.
     ///
@@ -1042,15 +1014,6 @@ impl_ws_connection! {
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
-        if self.close.is_closed() {
-            // Calling `send_fback` after close without a retry request is a legal
-            // no-op. Only an authenticated duplicate close request arms the cached
-            // replay transition.
-            if !self.final_fback_retry_pending {
-                return Ok(SendResult::Nothing);
-            }
-            return self.send_cached_final_fback(&mut send_api);
-        }
         let queue_empty = self
             .fback_queue
             .try_borrow()
@@ -1058,12 +1021,13 @@ impl_ws_connection! {
                 WTypeErr::WorkTimeErr("fback_queue is already mutably borrowed".to_string())
             })?
             .is_empty();
-        let close_pending = self.close.close_ack_pending() || self.close.final_close_pending();
-        let explicit_fake = fake_mode.allows_empty_fback() || (queue_empty && close_pending);
-        if queue_empty && !explicit_fake {
+        if queue_empty && (!fake_mode.allows_empty_fback() || self.close.is_closed()) {
             return Ok(SendResult::Nothing);
         }
-        let effective_fake = if queue_empty && close_pending {
+        if self.close.is_closed() && !self.close.terminal_ack_active(curent_time) {
+            return Ok(SendResult::Nothing);
+        }
+        let effective_fake = if queue_empty {
             FakeMode::Fake
         } else {
             fake_mode
@@ -1083,8 +1047,6 @@ impl_ws_connection! {
                     ))
                 })?
         };
-        let close_ack = self.close.close_ack_pending();
-        let final_close = self.close.final_close_pending();
         let nctr = {
             let mut x = self.ctrs.my_fback;
             add_two(&mut x).map_err(WTypeErr::WorkTimeErr)?;
@@ -1094,36 +1056,11 @@ impl_ws_connection! {
             effective_fake,
             serialized_len,
             self.ctrs.my_fback,
-            close_ack,
-            final_close,
             curent_time,
             &mut send_api,
         )?;
 
         self.ctrs.my_fback = nctr;
-        if close_ack {
-            self.close.clear_ack_pending();
-        }
-        if final_close {
-            // The final LAST is a control packet, not a queued reliable packet. Keep an
-            // exact copy so a later authenticated duplicate close request can trigger a
-            // replay without rebuilding bytes or advancing the fback counter.
-            let final_bytes = match self.sent_packet(outcome.sent_len) {
-                Ok(bytes) => bytes.to_vec().into_boxed_slice(),
-                Err(error) => {
-                    return Err(self.abort_after_transport_success(format!(
-                        "cache final fback: {}",
-                        error.err_to_str()
-                    )));
-                },
-            };
-            self.final_fback_cache = Some(final_bytes);
-            self.final_fback_retry_pending = false;
-            self.final_fback_resend_attempts = 0;
-            self.final_fback_is_fake = outcome.is_fake;
-            self.close.note_final_sent();
-            self.was_killed = true;
-        }
         self.refresh_close_state(curent_time);
         Ok(SendResult::from_outcome(outcome))
     }
@@ -1135,14 +1072,11 @@ impl_ws_connection! {
     /// build, length, or callback errors leave the batch untouched. The `Rc` handle is
     /// cloned so the payload closure can borrow the queue without borrowing `self`
     /// while `send_any_pack` holds `&mut self`.
-    #[allow(clippy::too_many_arguments)]
     fn build_fback_packet<F>(
         &mut self,
         fake_mode: FakeMode,
         serialized_len: usize,
         packet_ctr: u64,
-        close_ack: bool,
-        final_close: bool,
         curent_time: f32,
         send_api: &mut F,
     ) -> Result<SendOutcome, WTypeErr>
@@ -1156,8 +1090,8 @@ impl_ws_connection! {
             Some(serialized_len),
             serialized_len,
             packet_ctr,
-            close_ack || final_close,
-            final_close,
+            false,
+            false,
             |gate| {
                 let queue = fback_queue.try_borrow().map_err(|_| {
                     PayloadErr::FbackQueue(
@@ -1225,7 +1159,7 @@ impl_ws_connection! {
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
-        if self.close.is_closed() {
+        if self.close.is_aborted() {
             return Ok(SendResult::Nothing);
         }
         let mut due = std::mem::take(&mut self.prealoc_buf_wait_queue);
@@ -1304,16 +1238,16 @@ impl_ws_connection! {
     {
         let payload_len = packet.payload.len();
         let is_fake = packet.is_fake;
-        let is_close_request =
-            self.close.local_close_requested() && self.close.close_request_sent_ctr() == Some(ctr);
+        let is_kill = self.close.local_kill_ctr() == Some(ctr);
+        let is_last = self.close.local_last_ctr() == Some(ctr);
         let outcome = self.send_any_pack_with_flags(
             WhatSend::DataResending,
             FakeMode::from_is_fake(is_fake),
             Some(payload_len),
             payload_len,
             ctr,
-            is_close_request,
-            false,
+            is_kill,
+            is_last,
             |gate| get_any_payload(&mut PayloadSource::Resend(packet.payload.as_ref()), gate),
         )?;
 
@@ -1402,11 +1336,17 @@ impl_ws_connection! {
 impl_ws_connection! {
     /// Request a local close. No new files are accepted after this call.
     ///
-    /// The call is idempotent. An already queued file and reliable packets in the
-    /// retransmission queue may continue to drain according to the send rules.
+    /// The call is idempotent. It is rejected before the handshake completes because
+    /// KILL cannot be sent before the traffic key is installed. A late call after LAST
+    /// was sent is a no-op.
     pub fn kill(&mut self) -> Result<(), WTypeErr> {
+        if !self.handshake_is_end() {
+            return Err(WTypeErr::WorkTimeErr(
+                "kill is not allowed before the handshake is complete".to_string(),
+            ));
+        }
         self.was_killed = true;
-        self.close.request_local();
+        self.close.request_local(self.my_role);
         Ok(())
     }
 

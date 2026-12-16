@@ -162,6 +162,39 @@ fn watchdog_fback_first_arrival() {
 }
 
 #[test]
+fn watchdog_fback_full_forces_immediate_deadline_matrix() {
+    const SLEEP: f32 = 5.0;
+    let capacity = {
+        let conn = new_conn_with_sleep(SLEEP);
+        conn.fback_queue.try_borrow().unwrap().capacity()
+    };
+    assert!(capacity > 0, "fback queue capacity must be positive");
+
+    let fills = [0, 1, capacity / 2, capacity.saturating_sub(1), capacity];
+    for fill in fills {
+        for offset in [0.0, 1.0, SLEEP, SLEEP + 1.0, 100.0] {
+            let context = format!("fill={fill} capacity={capacity} offset={offset}");
+            let mut conn = new_conn_with_sleep(SLEEP);
+            for index in 0..fill {
+                push_fback(&mut conn, (index as u64) * 2, NOW);
+            }
+
+            let now = NOW + offset;
+            let expected = if fill >= capacity {
+                WakeDeadline::Some(0.0)
+            } else if fill == 0 {
+                WakeDeadline::None
+            } else {
+                relative_deadline(NOW + SLEEP, now)
+            };
+
+            assert_eq!(conn.next_fback_in(now), expected, "{context}");
+            assert_eq!(conn.next_wake_in(now).fback, expected, "{context}");
+        }
+    }
+}
+
+#[test]
 fn watchdog_resend_earliest() {
     let mut conn = new_conn_with_sleep(20.0);
     push_due_real(&mut conn, 0, NOW + 1.0, vec![1]);

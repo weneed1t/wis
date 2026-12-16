@@ -469,6 +469,36 @@ impl MatrixNet {
             .map_err(|error| format!("kill {node:?}: {error:?}"))
     }
 
+    /// Run every non-data path that becomes immediately due.
+    ///
+    /// The scheduler is re-read after each action. In particular, a full fback queue
+    /// is due now and must be drained before another received packet can hit the same
+    /// queue state.
+    fn pump_immediate_node(&mut self, from: NodeId) -> Result<(), String> {
+        const MAX_STEPS: usize = 16;
+        let now = self.now;
+        for _ in 0..MAX_STEPS {
+            let wake = self.conn_ref(from).next_wake_in(now);
+            let mut progressed = false;
+            if deadline_due(wake.resend) {
+                self.pump_resend_node(from)?;
+                progressed = true;
+            }
+            if deadline_due(wake.fback) {
+                self.pump_fback_node(from)?;
+                progressed = true;
+            }
+            if deadline_due(wake.close) {
+                self.pump_close_node(from, now);
+                progressed = true;
+            }
+            if !progressed {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn pump_data_node(&mut self, from: NodeId) -> Result<(), String> {
         let now = self.now;
         let mut emitted = 0;
@@ -516,6 +546,7 @@ impl MatrixNet {
             for bytes in sent {
                 self.enqueue(from, bytes, tbyte);
             }
+            self.pump_immediate_node(from)?;
         }
         Ok(())
     }
@@ -675,6 +706,7 @@ impl MatrixNet {
                 ));
             },
         }
+        self.pump_immediate_node(packet.to)?;
         Ok(())
     }
 
@@ -761,14 +793,18 @@ fn matrix_snapshot(connection: &KeyedConn) -> ConnectionSnapshot {
         close_request_counter: connection.close_request_counter(),
         close_ack_pending: connection.close_ack_pending(),
         close_request_acknowledged: connection.close_request_acknowledged(),
-        kill_sent_frend_fback: connection.close.test_snapshot().0,
-        kill_ack_frend_fback: connection.close.test_snapshot().1,
-        last_frend_fback: connection.close.test_snapshot().2,
-        kill_ack_and_last_same_fback: connection.close.test_snapshot().3,
+        kill_sent_frend_fback: connection.close.test_snapshot().local_kill_ctr,
+        kill_ack_frend_fback: connection
+            .close
+            .test_snapshot()
+            .local_kill_acked
+            .then_some(0),
+        last_frend_fback: connection.close.test_snapshot().local_last_ctr,
+        kill_ack_and_last_same_fback: connection.close.test_snapshot().local_last_acked,
         final_close_pending: connection.final_close_pending(),
         final_close_sent: connection.final_close_sent(),
         final_close_received: connection.final_close_received(),
-        linger_until: connection.close.linger_until(),
+        linger_until: connection.close.test_snapshot().terminal_ack_until,
         closed: connection.is_closed(),
         completed_files_len: connection.completed_files.len(),
         intermediate_queue_active: connection

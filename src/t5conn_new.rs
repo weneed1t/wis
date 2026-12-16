@@ -231,26 +231,10 @@ pub struct WsConnection<
     pub(crate) my_role: MyRole,
     pub(crate) identified: Identified,
     pub(crate) was_killed: bool,
-    /// Close-protocol state: local request, peer KILL, final LAST, and bounded wait.
+    /// Close-protocol state: local request, peer KILL, LAST, and terminal ack window.
     ///
     /// All mutations go through `CloseState` transition methods.
     pub(crate) close: CloseState,
-    /// Exact bytes of the final fback/fake-fback carrying `LAST_PACKET_BEFORE_CLOSE`.
-    ///
-    /// The terminal close receiver may resend this packet when the peer repeats its
-    /// authenticated close request. The cache is populated only after the original
-    /// final packet was accepted by transport, and its bytes are reused verbatim so the
-    /// fback counter and authentication tag stay valid.
-    pub(crate) final_fback_cache: Option<Box<[u8]>>,
-    /// Whether an authenticated duplicate peer close request asked for a cached LAST.
-    ///
-    /// The terminal receive path may set this flag, but it must not change any other
-    /// close, counter, queue, or file state.
-    pub(crate) final_fback_retry_pending: bool,
-    /// Number of cached-final resends already accepted by transport.
-    pub(crate) final_fback_resend_attempts: usize,
-    /// Whether the cached final fback was a fake packet.
-    pub(crate) final_fback_is_fake: bool,
     pub(crate) fuck_mut_struct:
         RefCell<MutCockSuck<Tnoncer, Tcrcser, Tthrasher, FuserLogicBuf, EndCpt>>,
     pub(crate) encrypt: SymmetricKeys<Tenc>,
@@ -466,10 +450,6 @@ impl_ws_connection! {
             non_alloc_buf: vec![0; connect_param.mtu()].into_boxed_slice(),
             was_killed: false,
             close: CloseState::default(),
-            final_fback_cache: None,
-            final_fback_retry_pending: false,
-            final_fback_resend_attempts: 0,
-            final_fback_is_fake: false,
             fuck_mut_struct: RefCell::new(fuck_mut_struct),
             _end_cpt: PhantomData,
         };
@@ -550,9 +530,9 @@ impl_ws_connection! {
         &self.identified
     }
 
-    /// Authenticated data counter of the peer close request, if one was received.
+    /// Authenticated data counter of the peer KILL, if one was received.
     pub fn close_request_counter(&self) -> Option<u64> {
-        self.close.close_request_counter()
+        self.close.peer_kill_ctr()
     }
 
     /// Whether the local caller requested a close.
@@ -560,39 +540,54 @@ impl_ws_connection! {
         self.close.local_close_requested()
     }
 
-    /// Data counter of the reliable close-request packet, once it was sent.
+    /// Data counter of the local KILL packet, once it was sent.
     pub fn close_request_sent_counter(&self) -> Option<u64> {
-        self.close.close_request_sent_ctr()
+        self.close.local_kill_ctr()
     }
 
-    /// Whether an authenticated data/fake-data close request was received.
+    /// Data counter of the local LAST packet, once it was sent.
+    pub fn local_last_counter(&self) -> Option<u64> {
+        self.close.local_last_ctr()
+    }
+
+    /// Data counter of the peer LAST, once one was observed.
+    pub fn peer_last_counter(&self) -> Option<u64> {
+        self.close.peer_last_ctr()
+    }
+
+    /// Whether an authenticated data/fake-data KILL was received.
     pub fn peer_kill_received(&self) -> bool {
         self.close.peer_kill_received()
     }
 
-    /// Whether a KILL fback response is still pending.
+    /// Whether the peer KILL is authoritative for this side.
+    pub fn peer_kill_accepted(&self) -> bool {
+        self.close.peer_kill_accepted()
+    }
+
+    /// Whether the local LAST still must be sent.
     pub fn close_ack_pending(&self) -> bool {
-        self.close.close_ack_pending()
+        self.close.close_last_needed()
     }
 
-    /// Whether an authenticated fback acknowledged our close request.
+    /// Whether an authenticated fback acknowledged the local KILL.
     pub fn close_request_acknowledged(&self) -> bool {
-        self.close.close_request_acknowledged()
+        self.close.local_kill_acked()
     }
 
-    /// Whether the final fback/fake fback with LAST must be sent.
+    /// Whether the local LAST still must be sent.
     pub fn final_close_pending(&self) -> bool {
-        self.close.final_close_pending()
+        self.close.close_last_needed()
     }
 
-    /// Whether the final fback/fake fback with LAST was accepted by the transport.
+    /// Whether the local LAST was accepted by the transport.
     pub fn final_close_sent(&self) -> bool {
-        self.close.final_close_sent()
+        self.close.local_last_sent()
     }
 
-    /// Whether the authenticated final close packet was received.
+    /// Whether the authenticated peer LAST completed the close.
     pub fn final_close_received(&self) -> bool {
-        self.close.final_close_received()
+        self.close.peer_last_fback_queued()
     }
 
     /// Whether the connection is closed.

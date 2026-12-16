@@ -251,32 +251,30 @@ impl_ws_connection! {
         let mut outcome = RecvOutcome::default();
 
         // A terminal connection is receive-inert. Authentication and public flag
-        // validation still run, but no counter, queue, file, or close state may change.
-        // The sole exception is an authenticated repeat of the peer close request: it
-        // asks us to replay the cached final LAST, so record only that request.
+        // validation still run, but no counter, file, or close state may change. The
+        // sole exception is a retransmitted peer LAST inside the terminal window: it is
+        // acknowledged with a fresh ordinary fback so the peer can remove its LAST from
+        // the reliable queue.
         if self.close.is_closed() {
-            if pack_type.is_data()
-                && head.is_kill()
-                && self.close.close_request_counter() == Some(counter)
-                && self.close.final_close_sent()
-                && self.final_fback_cache.is_some()
-            {
-                self.final_fback_retry_pending = true;
+            let known_control = pack_type.is_data()
+                && ((head.is_kill() && self.close.peer_kill_ctr() == Some(counter))
+                    || (head.is_last_packet_before_close()
+                        && self.close.peer_last_ctr() == Some(counter)));
+            if known_control && self.close.terminal_ack_active(parsed.current_time) {
+                let until = parsed.current_time + self.terminal_ack_window();
+                self.close.rearm_terminal_ack(until);
+                if let Ok(mut queue) = self.fback_queue.try_borrow_mut()
+                    && queue.push(counter, parsed.current_time).is_ok() {
+                        self.fback_immediate = true;
+                    }
             }
             return Ok(outcome);
         }
 
-        // An authenticated fback whose counter was already committed cannot carry new
-        // information. Duplicates and delayed older fbacks are therefore idempotent:
-        // they must not touch close state, queues, timing, or counters. This also makes
-        // a duplicated KILL acknowledgment harmless instead of a protocol abort.
-        if pack_type.is_fback()
-            && self.incoming_fback_seen
-            && counter <= self.ctrs.frend_fback
-        {
-            return Ok(outcome);
-        }
-
+        // The fback packet counter is a high-water mark for the fback stream, not a
+        // cumulative data-ack watermark. An older fback can still carry data counters
+        // that are absent from a newer one, so every authenticated fback payload must
+        // be processed. Wait-queue removal and close-ack handling are idempotent.
         if pack_type.is_fback() {
             self.recv_fback_packet(
                 pack,
@@ -384,9 +382,21 @@ impl_ws_connection! {
         pack_type: PackType,
         head: HeadByteStruct,
     ) -> Result<(), WTypeErr> {
-        if pack_type.is_data() && head.is_last_packet_before_close() {
+        let kill = head.is_kill();
+        let last = head.is_last_packet_before_close();
+        if kill && last {
             return Err(WTypeErr::CompileFieldsErr(
-                "LAST_PACKET_BEFORE_CLOSE is only valid on fback packets".to_string(),
+                "KILL and LAST_PACKET_BEFORE_CLOSE must never share one packet".to_string(),
+            ));
+        }
+        if pack_type.is_fback() && (kill || last) {
+            return Err(WTypeErr::CompileFieldsErr(
+                "fback carries no KILL or LAST_PACKET_BEFORE_CLOSE flags".to_string(),
+            ));
+        }
+        if pack_type.is_data() && !head.is_fake() && (kill || last) {
+            return Err(WTypeErr::CompileFieldsErr(
+                "KILL and LAST_PACKET_BEFORE_CLOSE are allowed only on fake data".to_string(),
             ));
         }
         if pack_type.is_fback() && head.need_trim() {
@@ -412,6 +422,14 @@ impl_ws_connection! {
         head: HeadByteStruct,
         current_time: f32,
     ) -> Result<bool, WTypeErr> {
+        if !self.handshake_is_end()
+            && (head.is_kill() || head.is_last_packet_before_close())
+        {
+            return Err(WTypeErr::CompileFieldsErr(
+                "KILL and LAST_PACKET_BEFORE_CLOSE are forbidden before the handshake completes"
+                    .to_string(),
+            ));
+        }
         let payload = t1fields::payload_sls(pack, topology)?;
         let useful = if head.need_trim() {
             let len = crate::w1utils::pad_trim(payload);
@@ -457,8 +475,11 @@ impl_ws_connection! {
             .map_err(|error| map_wis_err("fback_queue.push", error))?;
 
         if head.is_kill() {
-            self.close.note_peer_kill(counter);
+            self.close.note_peer_kill(counter, self.my_role);
             self.was_killed = true;
+        }
+        if head.is_last_packet_before_close() {
+            self.close.note_peer_last_seen(counter);
         }
 
         Ok(true)
@@ -484,36 +505,11 @@ impl_ws_connection! {
         pack: &[u8],
         topology: &PackTopology,
         head: HeadByteStruct,
-        counter: u64,
+        _counter: u64,
         current_time: f32,
         outcome: &mut RecvOutcome,
     ) -> Result<(), WTypeErr> {
         outcome.fback_processed = true;
-
-        // Validate close flags before mutating the wait queue or timing state. An
-        // illegal close fback aborts the connection without acknowledging anything.
-        let current_frend_fback = self.ctrs.frend_fback;
-        let kill = head.is_kill();
-        let last = head.is_last_packet_before_close();
-        if kill && last {
-            if let Err(reason) = self
-                .close
-                .check_fback_last(counter, current_frend_fback, true)
-            {
-                return Err(self.abort_close_protocol(reason));
-            }
-        } else if last {
-            if let Err(reason) = self
-                .close
-                .check_fback_last(counter, current_frend_fback, false)
-            {
-                return Err(self.abort_close_protocol(reason));
-            }
-        } else if kill
-            && let Err(reason) = self.close.check_fback_kill(counter, current_frend_fback)
-        {
-            return Err(self.abort_close_protocol(reason));
-        }
 
         if !head.is_fake() {
             let payload = t1fields::payload_sls(pack, topology)?;
@@ -525,58 +521,32 @@ impl_ws_connection! {
                     )
                 })?
                 .2;
+            let kill_target = self.close.local_kill_ctr();
+            let last_target = self.close.local_last_ctr();
+            let mut kill_acked = false;
+            let mut last_acked = false;
             let (removed, min_removed, _max_removed, p_my) =
                 WSFbackQueue::<f32>::delete_ctrs_in_byte_pack_from_ws_wait_queue(
                     payload,
                     counter_len,
                     &mut self.wait_queue,
+                    kill_target.map(|ctr| (&mut kill_acked, ctr)),
+                    last_target.map(|ctr| (&mut last_acked, ctr)),
+                    None,
+                    None,
                 )
                 .map_err(|error| map_wis_err("fback payload", error))?;
 
+            if kill_acked {
+                self.close.note_local_kill_acked();
+            }
+            if last_acked {
+                let until = current_time + self.terminal_ack_window();
+                self.close.note_local_last_acked(until);
+            }
             if removed > 0 {
                 self.update_timing_on_confirmation(current_time, removed, min_removed, p_my);
             }
-        }
-
-        if kill && last {
-            if self.data_through_close_received() {
-                if let Err(reason) = self
-                    .close
-                    .note_fback_kill_and_last(counter, current_frend_fback)
-                {
-                    return Err(self.abort_close_protocol(reason));
-                }
-                self.was_killed = true;
-            } else {
-                if let Err(reason) =
-                    self.close
-                        .check_fback_last(counter, current_frend_fback, true)
-                {
-                    return Err(self.abort_close_protocol(reason));
-                }
-                if let Err(reason) = self.close.note_fback_kill(counter, current_frend_fback) {
-                    return Err(self.abort_close_protocol(reason));
-                }
-            }
-        } else if last {
-            if let Err(reason) = self
-                .close
-                .check_fback_last(counter, current_frend_fback, false)
-            {
-                return Err(self.abort_close_protocol(reason));
-            }
-            if self.data_through_close_received()
-                && let Err(reason) = self.close.note_fback_last(counter, current_frend_fback)
-            {
-                return Err(self.abort_close_protocol(reason));
-            }
-            if self.close.final_close_received() {
-                self.was_killed = true;
-            }
-        } else if kill
-            && let Err(reason) = self.close.note_fback_kill(counter, current_frend_fback)
-        {
-            return Err(self.abort_close_protocol(reason));
         }
 
         Ok(())
@@ -655,9 +625,13 @@ impl_ws_connection! {
         self.update_timing_on_confirmation(now, removed, min_removed_deadline, p_my);
     }
 
-    /// Whether every data counter through an observed close request has arrived in order.
+    /// Whether every data counter through the observed KILL or LAST has arrived in order.
     pub(crate) fn data_through_close_received(&self) -> bool {
-        let Some(close_counter) = self.close.close_request_counter() else {
+        let Some(close_counter) = self
+            .close
+            .peer_last_ctr()
+            .or_else(|| self.close.peer_kill_ctr())
+        else {
             return true;
         };
         self.ctrs.frend_data >= close_counter && !self.udp_queue.gap_in_queue()

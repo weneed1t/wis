@@ -51,7 +51,7 @@ where
     F: FnMut(&mut [u8]) -> Result<(), PayloadErr>,
 {
     let is_kill = self.outbound_kill_flag(what_should_send, pack_ctr);
-    let is_last_before_close = self.outbound_last_flag(what_should_send);
+    let is_last_before_close = self.outbound_last_flag(what_should_send, pack_ctr);
     self.send_any_pack_with_flags(
         what_should_send,
         fake_mode,
@@ -357,13 +357,18 @@ fn forced_length_above_mtu_free_zone_is_rejected_without_callback() {
 fn kill_flag_is_propagated() {
     let param = test_param(1400, None, None);
     let mut conn = new_conn(&param);
-    conn.kill().unwrap();
 
     let outcome = conn
-        .send_any_pack(WhatSend::Data, FakeMode::Real, None, 3, 0, |gate| {
-            gate.copy_from_slice(&[1, 2, 3]);
-            Ok(())
-        })
+        .send_any_pack_with_flags(
+            WhatSend::Data,
+            FakeMode::Fake,
+            Some(0),
+            0,
+            0,
+            true,
+            false,
+            |_gate| Ok(()),
+        )
         .unwrap();
     let (_, head, _) = decrypt(&conn, WhatSend::Data, 0, outcome.sent_len);
 

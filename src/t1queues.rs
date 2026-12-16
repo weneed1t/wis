@@ -2095,12 +2095,12 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
             })?;
 
             if let Some(ref del_elem) = wait_queue.remove(ret_el_id)? {
-                if let Some(min_xax) = &mut min_del {
-                    *w1.0 |= ret_el_id == w1.1;
-                    *w2.0 |= ret_el_id == w2.1;
-                    *w3.0 |= ret_el_id == w3.1;
-                    *w4.0 |= ret_el_id == w4.1;
+                *w1.0 |= ret_el_id == w1.1;
+                *w2.0 |= ret_el_id == w2.1;
+                *w3.0 |= ret_el_id == w3.1;
+                *w4.0 |= ret_el_id == w4.1;
 
+                if let Some(min_xax) = &mut min_del {
                     if *min_xax > del_elem.1 {
                         *min_xax = del_elem.1.clone();
                     }

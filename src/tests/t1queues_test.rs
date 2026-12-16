@@ -800,6 +800,162 @@ mod tests_wtcp {
 
         assert_eq!(collecting_err, incremental_err);
     }
+
+    fn close_ctr_payload(counters: &[u64]) -> Box<[u8]> {
+        let mut fback = WSFbackQueue::<f32>::new(1, 32, 256).unwrap();
+        for &ctr in counters {
+            fback.push(ctr, 0.0).unwrap();
+        }
+        fback.get_ctrs_as_byte_pack_vec(0.0).unwrap().0
+    }
+
+    fn close_wait_queue(counters: &[u64]) -> WSWaitQueue<usize, f32> {
+        let mut queue = WSWaitQueue::<usize, f32>::new(32).unwrap();
+        for &ctr in counters {
+            queue.push(ctr, 0.0, 0usize).unwrap();
+        }
+        queue
+    }
+
+    #[test]
+    fn delete_ctrs_sets_each_target_slot_and_position() {
+        let counters = [2u64, 4, 6, 8, 10];
+        for target_pos in 0..counters.len() {
+            for slot in 0..4 {
+                let target = counters[target_pos];
+                let payload = close_ctr_payload(&counters);
+                let mut queue = close_wait_queue(&counters);
+                let mut flag0 = false;
+                let mut flag1 = false;
+                let mut flag2 = false;
+                let mut flag3 = false;
+                let targets = [
+                    if slot == 0 { target } else { u64::MAX },
+                    if slot == 1 { target } else { u64::MAX },
+                    if slot == 2 { target } else { u64::MAX },
+                    if slot == 3 { target } else { u64::MAX },
+                ];
+
+                let (removed, _, _, _) =
+                    WSFbackQueue::<f32>::delete_ctrs_in_byte_pack_from_ws_wait_queue(
+                        &payload,
+                        1,
+                        &mut queue,
+                        Some((&mut flag0, targets[0])),
+                        Some((&mut flag1, targets[1])),
+                        Some((&mut flag2, targets[2])),
+                        Some((&mut flag3, targets[3])),
+                    )
+                    .unwrap();
+
+                assert_eq!(removed, counters.len());
+                assert_eq!(
+                    [flag0, flag1, flag2, flag3],
+                    [slot == 0, slot == 1, slot == 2, slot == 3],
+                    "target_pos={target_pos} slot={slot}"
+                );
+                assert!(queue.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn delete_ctrs_resets_flags_and_never_marks_an_absent_target() {
+        let counters = [2u64, 4, 6];
+        for initial in [false, true] {
+            for slot in 0..4 {
+                let payload = close_ctr_payload(&counters);
+                let mut queue = close_wait_queue(&[2u64, 4, 6, 8]);
+                let mut flag0 = initial;
+                let mut flag1 = initial;
+                let mut flag2 = initial;
+                let mut flag3 = initial;
+                let targets = [
+                    if slot == 0 { 999 } else { u64::MAX },
+                    if slot == 1 { 999 } else { u64::MAX },
+                    if slot == 2 { 999 } else { u64::MAX },
+                    if slot == 3 { 999 } else { u64::MAX },
+                ];
+
+                let (removed, _, _, _) =
+                    WSFbackQueue::<f32>::delete_ctrs_in_byte_pack_from_ws_wait_queue(
+                        &payload,
+                        1,
+                        &mut queue,
+                        Some((&mut flag0, targets[0])),
+                        Some((&mut flag1, targets[1])),
+                        Some((&mut flag2, targets[2])),
+                        Some((&mut flag3, targets[3])),
+                    )
+                    .unwrap();
+
+                assert_eq!(removed, counters.len());
+                assert_eq!([flag0, flag1, flag2, flag3], [false; 4]);
+                assert!(!queue.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn delete_ctrs_handles_multiple_targets_and_none_targets() {
+        let counters = [2u64, 4, 6, 8, 10];
+        let payload = close_ctr_payload(&counters);
+        let mut queue = close_wait_queue(&counters);
+        let mut flag0 = false;
+        let mut flag1 = false;
+        let mut flag2 = false;
+        let mut flag3 = false;
+
+        let (removed, _, _, _) = WSFbackQueue::<f32>::delete_ctrs_in_byte_pack_from_ws_wait_queue(
+            &payload,
+            1,
+            &mut queue,
+            Some((&mut flag0, 2)),
+            Some((&mut flag1, 4)),
+            Some((&mut flag2, 6)),
+            Some((&mut flag3, 8)),
+        )
+        .unwrap();
+
+        assert_eq!(removed, counters.len());
+        assert_eq!([flag0, flag1, flag2, flag3], [true; 4]);
+        assert!(queue.is_empty());
+
+        let payload = close_ctr_payload(&counters);
+        let mut queue = close_wait_queue(&counters);
+        let (removed, _, _, _) = WSFbackQueue::<f32>::delete_ctrs_in_byte_pack_from_ws_wait_queue(
+            &payload, 1, &mut queue, None, None, None, None,
+        )
+        .unwrap();
+
+        assert_eq!(removed, counters.len());
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn delete_ctrs_malformed_payload_leaves_queue_and_flags_unchanged() {
+        let counters = [2u64, 4, 6];
+        let mut queue = close_wait_queue(&counters);
+        let before = queue.elems_in_me();
+        let mut flag0 = true;
+        let mut flag1 = true;
+        let mut flag2 = true;
+        let mut flag3 = true;
+
+        let result = WSFbackQueue::<f32>::delete_ctrs_in_byte_pack_from_ws_wait_queue(
+            &[0u8; 2],
+            1,
+            &mut queue,
+            Some((&mut flag0, 2)),
+            Some((&mut flag1, 4)),
+            Some((&mut flag2, 6)),
+            Some((&mut flag3, 8)),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(queue.elems_in_me(), before);
+        assert_eq!([flag0, flag1, flag2, flag3], [false; 4]);
+    }
 }
 
 mod tests_wudp {
@@ -1486,7 +1642,7 @@ mod test_recv_queue_ctrs {
                 assert_eq!(ws_wa.elems_in_me(), 256, "assert №17");
 
                 let re_recv = WSFbackQueue::delete_ctrs_in_byte_pack_from_ws_wait_queue(
-                    &ret_ve, ctr_len, &mut ws_wa,
+                    &ret_ve, ctr_len, &mut ws_wa, None, None, None, None,
                 )
                 .unwrap();
 
@@ -1664,6 +1820,10 @@ mod test_recv_queue_ctrs {
                     &temp_vec_sl,
                     ctr_len,
                     &mut ws_wa,
+                    None,
+                    None,
+                    None,
+                    None,
                 )
                 .unwrap();
 
@@ -1896,6 +2056,10 @@ mod test_collab {
                         &xxx[..],
                         pack_topology.counter_slice().unwrap().2,
                         &mut wait_que,
+                        None,
+                        None,
+                        None,
+                        None,
                     )
                     .unwrap();
                 }

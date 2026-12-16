@@ -455,14 +455,18 @@ pub fn snapshot(connection: &TestConn) -> ConnectionSnapshot {
         close_request_counter: connection.close_request_counter(),
         close_ack_pending: connection.close_ack_pending(),
         close_request_acknowledged: connection.close_request_acknowledged(),
-        kill_sent_frend_fback: connection.close.test_snapshot().0,
-        kill_ack_frend_fback: connection.close.test_snapshot().1,
-        last_frend_fback: connection.close.test_snapshot().2,
-        kill_ack_and_last_same_fback: connection.close.test_snapshot().3,
+        kill_sent_frend_fback: connection.close.test_snapshot().local_kill_ctr,
+        kill_ack_frend_fback: connection
+            .close
+            .test_snapshot()
+            .local_kill_acked
+            .then_some(0),
+        last_frend_fback: connection.close.test_snapshot().local_last_ctr,
+        kill_ack_and_last_same_fback: connection.close.test_snapshot().local_last_acked,
         final_close_pending: connection.final_close_pending(),
         final_close_sent: connection.final_close_sent(),
         final_close_received: connection.final_close_received(),
-        linger_until: connection.close.linger_until(),
+        linger_until: connection.close.test_snapshot().terminal_ack_until,
         closed: connection.is_closed(),
         completed_files_len: connection.completed_files.len(),
         intermediate_queue_active: connection

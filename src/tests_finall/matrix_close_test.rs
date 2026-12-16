@@ -1,11 +1,10 @@
-//! Close-path reliability matrix.
+//! Terminal close matrix.
 //!
-//! These tests pin the terminal-close contract that the ordinary network matrix
-//! exercises under heavy loss:
-//! - authenticated duplicate/old fbacks are idempotent;
-//! - a terminal receiver changes no protocol state for ordinary data or fbacks;
-//! - a repeated authenticated close request asks for the cached final LAST;
-//! - the cached LAST is replayed byte-for-byte under its own retry budget.
+//! These tests pin the contract that replaced the cached final packet:
+//! - KILL and LAST are ordinary reliable fake-data packets;
+//! - fback carries no close flags;
+//! - a terminal receiver stays inert except for a duplicate LAST inside the
+//!   terminal fback window, which is acknowledged with a fresh ordinary fback.
 
 #![allow(clippy::arithmetic_side_effects)]
 #![allow(clippy::as_conversions)]
@@ -15,9 +14,9 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::unwrap_used)]
 
-use crate::t5connecta::{RecvOutcome, SendKind, WakeDeadline};
+use crate::t5connecta::{RecvOutcome, WakeDeadline};
 use crate::t5coon_d3_rand::FakeMode;
-use crate::w1types::{MyRole, PackType, WTypeErr};
+use crate::w1types::{MyRole, PackType};
 
 use crate::tests::t5recv_helpers::{
     KeyedConn, NEW_KEY, build_keyed_packet, fback_payload, keyed_connection, keyed_install_new_key,
@@ -33,23 +32,32 @@ fn receive(conn: &mut KeyedConn, mut bytes: Vec<u8>) -> RecvOutcome {
         .expect("matrix close packet must be accepted")
 }
 
-fn kill_data(counter: u64) -> Vec<u8> {
+fn try_receive(
+    conn: &mut KeyedConn,
+    mut bytes: Vec<u8>,
+) -> Result<RecvOutcome, crate::w1types::WTypeErr> {
+    let topology = one_topology();
+    let info = parse_info(&mut bytes, &topology);
+    conn.recv_data(parsed_from(&mut bytes, &topology, info))
+}
+
+fn fake_data(counter: u64, kill: bool, last: bool) -> Vec<u8> {
     build_keyed_packet(
         counter,
         PackType::Data,
-        false,
-        false,
         true,
         false,
+        kill,
+        last,
         &NEW_KEY,
         &[],
     )
 }
 
-fn send_and_capture(conn: &mut KeyedConn) -> (Vec<u8>, bool) {
+fn send_data(conn: &mut KeyedConn) -> Vec<u8> {
     let mut sent = Vec::new();
     let result = conn
-        .send_fback(
+        .send_data(
             FakeMode::Real,
             |bytes| {
                 sent.push(bytes.to_vec());
@@ -57,243 +65,209 @@ fn send_and_capture(conn: &mut KeyedConn) -> (Vec<u8>, bool) {
             },
             NOW,
         )
-        .expect("fback send must succeed");
-    assert!(result.is_sent(), "expected one physical fback send");
-    assert_eq!(sent.len(), 1, "one call must produce one packet");
-    (sent.remove(0), result.is_fake())
+        .expect("close control send must succeed");
+    assert!(result.is_sent(), "expected one close control packet");
+    assert_eq!(sent.len(), 1);
+    sent.remove(0)
 }
 
-/// Drive a passive receiver to the terminal `Sent` state and return the exact
-/// final LAST bytes. The first fback acknowledges the close request; the second
-/// is the final LAST (a fake fback because the queue is now empty).
-fn terminal_receiver() -> (KeyedConn, Vec<u8>) {
+fn send_fback(conn: &mut KeyedConn, now: f32) -> bool {
+    conn.send_fback(FakeMode::Real, |_bytes| Ok(()), now)
+        .expect("fback send must succeed")
+        .is_sent()
+}
+
+fn closed_controller() -> KeyedConn {
     let mut conn = keyed_connection(MyRole::Passive, 1000);
     keyed_install_new_key(&mut conn, &NEW_KEY, None);
-
-    receive(&mut conn, kill_data(0));
-    assert!(conn.close_ack_pending());
-    let (ack, ack_fake) = send_and_capture(&mut conn);
-    assert!(
-        !ack_fake,
-        "the KILL acknowledgment carries the fback payload"
-    );
-    assert!(!ack.is_empty());
-
-    assert!(conn.final_close_pending());
-    let (final_last, final_fake) = send_and_capture(&mut conn);
-    assert!(final_fake, "an empty final fback is a fake packet");
+    conn.kill().unwrap();
+    let kill = send_data(&mut conn);
+    assert!(!kill.is_empty());
+    receive(&mut conn, fake_data(0, false, true));
     assert!(conn.is_closed());
-    assert!(conn.final_close_sent());
-    assert!(conn.final_fback_cache.is_some());
-    assert_eq!(conn.final_fback_resend_attempts, 0);
-    assert!(!conn.final_fback_retry_pending);
-    (conn, final_last)
+    assert!(conn.wait_queue.is_empty());
+    conn
 }
 
 #[test]
-fn cached_last_helper_rejects_inconsistent_state() {
-    let (mut conn, _final_last) = terminal_receiver();
-    assert!(!conn.final_fback_retry_pending);
-    assert!(conn.final_fback_cache.is_some());
+fn terminal_duplicate_last_is_reacked_and_rearms_the_window() {
+    let mut conn = closed_controller();
+    assert!(send_fback(&mut conn, NOW));
+    let my_data = conn.my_ctr_data();
+    let peer_data = conn.frend_ctr_data();
+    let peer_fback = conn.frend_ctr_fback();
+    let wait_len = conn.wait_queue.elems_in_me();
 
-    let mut sent = false;
-    let error = conn
-        .send_cached_final_fback(&mut |_bytes| {
-            sent = true;
-            Ok(())
-        })
-        .expect_err("the helper must not be called without a pending retry");
-    assert_eq!(
-        error,
-        WTypeErr::WorkTimeErr("send_cached_final_fback called without a pending retry".to_string())
-    );
-    assert!(!sent, "an inconsistent state must not emit a packet");
+    receive(&mut conn, fake_data(0, false, true));
+    assert_eq!(conn.my_ctr_data(), my_data);
+    assert_eq!(conn.frend_ctr_data(), peer_data);
+    assert_eq!(conn.frend_ctr_fback(), peer_fback);
+    assert_eq!(conn.wait_queue.elems_in_me(), wait_len);
+    assert!(conn.is_closed());
+    assert!(!conn.fback_queue.try_borrow().unwrap().is_empty());
 
-    // The public send path is still a no-op after close when no replay is pending.
-    let result = conn
-        .send_fback(
-            FakeMode::Real,
-            |_bytes| panic!("send_fback must not emit without a pending retry"),
-            NOW,
-        )
-        .unwrap();
-    assert!(!result.is_sent());
-
-    // A pending retry without cached bytes is also a state-machine violation.
-    conn.final_fback_retry_pending = true;
-    conn.final_fback_cache = None;
-    let error = conn
-        .send_cached_final_fback(&mut |_bytes| {
-            sent = true;
-            Ok(())
-        })
-        .expect_err("pending replay without cached bytes must fail loudly");
-    assert_eq!(
-        error,
-        WTypeErr::WorkTimeErr("send_cached_final_fback has no cached final packet".to_string())
-    );
-    assert!(!sent);
-    assert!(
-        conn.final_fback_retry_pending,
-        "the error must not silently clear the inconsistent flag"
-    );
+    assert!(send_fback(&mut conn, NOW + 1.0));
+    assert!(conn.fback_queue.try_borrow().unwrap().is_empty());
 }
 
 #[test]
-fn duplicate_authenticated_fback_is_idempotent() {
-    let mut conn = keyed_connection(MyRole::Passive, 1000);
-    keyed_install_new_key(&mut conn, &NEW_KEY, None);
+fn terminal_ignores_unknown_last_counter_and_expired_window() {
+    let mut conn = closed_controller();
+    assert!(send_fback(&mut conn, NOW));
 
-    let bytes = build_keyed_packet(
-        1,
-        PackType::Fback,
-        false,
-        false,
-        false,
-        false,
-        &NEW_KEY,
-        &fback_payload(&[0, 2]),
-    );
+    receive(&mut conn, fake_data(2, false, true));
+    assert!(conn.fback_queue.try_borrow().unwrap().is_empty());
+    assert!(!send_fback(&mut conn, NOW + 1.0));
 
-    let before_first = conn.frend_ctr_fback();
-    receive(&mut conn, bytes.clone());
-    assert!(conn.incoming_fback_seen);
-    assert_eq!(conn.frend_ctr_fback(), 1);
-    assert!(conn.frend_ctr_fback() >= before_first);
-
-    let before_duplicate = recv_state_keyed(&mut conn);
-    receive(&mut conn, bytes);
-    assert_eq!(
-        recv_state_keyed(&mut conn),
-        before_duplicate,
-        "a duplicate authenticated fback must not mutate any protocol state"
-    );
+    conn.close.rearm_terminal_ack(NOW - 1.0);
+    receive(&mut conn, fake_data(0, false, true));
+    assert!(conn.fback_queue.try_borrow().unwrap().is_empty());
+    assert!(!send_fback(&mut conn, NOW + 1.0));
+    assert_eq!(conn.next_fback_in(NOW + 1.0), WakeDeadline::None);
 }
 
 #[test]
-fn terminal_receiver_ignores_ordinary_data_and_fbacks() {
-    let (mut conn, final_last) = terminal_receiver();
+fn terminal_ignores_ordinary_data_and_fback_packets() {
+    let mut conn = closed_controller();
+    assert!(send_fback(&mut conn, NOW));
     let before = recv_state_keyed(&mut conn);
 
-    for (counter, byte) in [
-        // Ordinary data after the close request.
-        (
-            2u64,
+    for (kind, kill, last, fake) in [
+        (PackType::Data, false, false, true),
+        (PackType::Data, true, false, true),
+        (PackType::Fback, false, false, false),
+    ] {
+        let packet = build_keyed_packet(
+            2,
+            kind,
+            fake,
+            false,
+            kill,
+            last,
+            &NEW_KEY,
+            &fback_payload(&[2]),
+        );
+        let _ = receive(&mut conn, packet);
+        assert_eq!(
+            recv_state_keyed(&mut conn),
+            before,
+            "terminal packet kind={kind:?} kill={kill} last={last}"
+        );
+    }
+    assert!(!send_fback(&mut conn, NOW + 1.0));
+}
+
+#[test]
+fn fback_close_flags_are_always_rejected() {
+    for kill in [false, true] {
+        for last in [false, true] {
+            if !kill && !last {
+                continue;
+            }
+            let mut conn = keyed_connection(MyRole::Initiator, 1000);
+            keyed_install_new_key(&mut conn, &NEW_KEY, None);
+            let packet =
+                build_keyed_packet(1, PackType::Fback, false, false, kill, last, &NEW_KEY, &[]);
+            assert!(
+                try_receive(&mut conn, packet).is_err(),
+                "fback kill={kill} last={last} must be rejected"
+            );
+        }
+    }
+}
+
+#[test]
+fn close_control_flags_are_valid_only_on_fake_data() {
+    for fake in [false, true] {
+        for kill in [false, true] {
+            for last in [false, true] {
+                if !kill && !last {
+                    continue;
+                }
+                let mut conn = keyed_connection(MyRole::Initiator, 1000);
+                keyed_install_new_key(&mut conn, &NEW_KEY, None);
+                let payload = if fake { &[][..] } else { b"x" };
+                let packet = build_keyed_packet(
+                    0,
+                    PackType::Data,
+                    fake,
+                    false,
+                    kill,
+                    last,
+                    &NEW_KEY,
+                    payload,
+                );
+                let result = try_receive(&mut conn, packet);
+                if fake && !(kill && last) {
+                    assert!(result.is_ok(), "fake={fake} kill={kill} last={last}");
+                } else {
+                    assert!(result.is_err(), "fake={fake} kill={kill} last={last}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn responder_close_matrix_keeps_kill_and_last_separate() {
+    for peer_kill_first in [false, true] {
+        let mut conn = keyed_connection(MyRole::Passive, 1000);
+        keyed_install_new_key(&mut conn, &NEW_KEY, None);
+
+        if peer_kill_first {
+            receive(&mut conn, fake_data(0, true, false));
+        }
+        conn.kill().unwrap();
+
+        if !peer_kill_first {
+            let local_kill = send_data(&mut conn);
+            assert!(!local_kill.is_empty());
+            let kill_ctr = conn.close_request_sent_counter().unwrap();
+            receive(&mut conn, fake_data(0, true, false));
+            assert!(conn.peer_kill_accepted());
+            assert!(conn.close_ack_pending());
+            assert!(conn.close.local_kill_demoted());
+            receive(
+                &mut conn,
+                build_keyed_packet(
+                    1,
+                    PackType::Fback,
+                    false,
+                    false,
+                    false,
+                    false,
+                    &NEW_KEY,
+                    &fback_payload(&[kill_ctr]),
+                ),
+            );
+            assert!(!conn.is_closed());
+        } else {
+            assert!(conn.peer_kill_accepted());
+            assert!(conn.close_ack_pending());
+            assert!(conn.close_request_sent_counter().is_none());
+        }
+
+        if !conn.fback_queue.try_borrow().unwrap().is_empty() {
+            assert!(send_fback(&mut conn, NOW));
+        }
+        let last = send_data(&mut conn);
+        assert!(!last.is_empty());
+        let last_ctr = conn.local_last_counter().unwrap();
+
+        receive(
+            &mut conn,
             build_keyed_packet(
-                2,
-                PackType::Data,
+                if peer_kill_first { 1 } else { 3 },
+                PackType::Fback,
                 false,
                 false,
                 false,
                 false,
                 &NEW_KEY,
-                b"late",
+                &fback_payload(&[last_ctr]),
             ),
-        ),
-        // A KILL with a different counter is still not the close request.
-        (4u64, kill_data(4)),
-        // A delayed duplicate of the final LAST fback.
-        (6u64, final_last),
-    ] {
-        let _ = counter;
-        receive(&mut conn, byte);
-        assert_eq!(
-            recv_state_keyed(&mut conn),
-            before,
-            "terminal receive must not change data/fback/close state"
         );
-        assert!(
-            !conn.final_fback_retry_pending,
-            "ordinary packets must not trigger a cached LAST replay"
-        );
+        assert!(conn.is_closed());
+        assert!(conn.wait_queue.is_empty());
     }
-}
-
-#[test]
-fn repeated_close_request_replays_exact_cached_last() {
-    let (mut conn, final_last) = terminal_receiver();
-    let fback_ctr = conn.my_ctr_fback();
-    let before = recv_state_keyed(&mut conn);
-
-    receive(&mut conn, kill_data(0));
-    assert!(conn.final_fback_retry_pending);
-    assert_eq!(
-        recv_state_keyed(&mut conn),
-        before,
-        "the trigger may only set the internal replay flag"
-    );
-    assert_eq!(conn.next_wake_in(NOW).fback, WakeDeadline::Some(0.0));
-
-    let mut replay = Vec::new();
-    let result = conn
-        .send_fback(
-            FakeMode::Real,
-            |bytes| {
-                replay.push(bytes.to_vec());
-                Ok(())
-            },
-            NOW,
-        )
-        .expect("cached LAST replay must succeed");
-    assert!(result.is_sent());
-    assert_eq!(result.outcome().unwrap().sent_kind, SendKind::Fback);
-    assert_eq!(replay.len(), 1);
-    assert_eq!(replay[0], final_last, "replay must reuse the exact bytes");
-    assert_eq!(
-        conn.my_ctr_fback(),
-        fback_ctr,
-        "replay must not advance the fback counter"
-    );
-    assert_eq!(conn.final_fback_resend_attempts, 1);
-    assert!(!conn.final_fback_retry_pending);
-    assert_eq!(conn.next_wake_in(NOW).fback, WakeDeadline::None);
-}
-
-#[test]
-fn cached_last_replay_stops_after_the_retry_budget() {
-    let (mut conn, final_last) = terminal_receiver();
-    let limit = conn.connect_param().max_num_attempts_resend_package();
-    assert!(limit > 0);
-
-    // First replay, then trigger/replay until the shared packet budget is spent.
-    for attempt in 0..limit {
-        receive(&mut conn, kill_data(0));
-        assert!(conn.final_fback_retry_pending, "attempt {attempt}");
-        if attempt + 1 < limit {
-            assert_eq!(
-                conn.next_wake_in(NOW).fback,
-                WakeDeadline::Some(0.0),
-                "attempt {attempt}"
-            );
-        }
-        let mut sent = Vec::new();
-        let result = conn
-            .send_fback(
-                FakeMode::Real,
-                |bytes| {
-                    sent.push(bytes.to_vec());
-                    Ok(())
-                },
-                NOW,
-            )
-            .unwrap();
-        assert!(result.is_sent(), "attempt {attempt}");
-        assert_eq!(sent[0], final_last, "attempt {attempt}");
-        assert_eq!(conn.final_fback_resend_attempts, attempt + 1);
-    }
-
-    assert_eq!(conn.final_fback_resend_attempts, limit);
-    assert_eq!(conn.next_wake_in(NOW).fback, WakeDeadline::None);
-
-    receive(&mut conn, kill_data(0));
-    assert!(conn.final_fback_retry_pending);
-    let result = conn
-        .send_fback(FakeMode::Real, |_bytes| Ok(()), NOW)
-        .unwrap();
-    assert!(
-        !result.is_sent(),
-        "exhausted cached LAST must stop responding silently"
-    );
-    assert!(!conn.final_fback_retry_pending);
-    assert_eq!(conn.final_fback_resend_attempts, limit);
 }

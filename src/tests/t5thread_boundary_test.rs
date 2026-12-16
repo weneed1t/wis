@@ -87,7 +87,10 @@ fn collect_library_sources(dir: &Path, out: &mut Vec<PathBuf>) {
         let entry = entry.unwrap();
         let path = entry.path();
         if path.is_dir() {
-            if path.file_name().and_then(|name| name.to_str()) == Some("tests") {
+            if matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("tests" | "tests_finall")
+            ) {
                 continue;
             }
             collect_library_sources(&path, out);
