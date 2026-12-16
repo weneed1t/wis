@@ -1,58 +1,101 @@
 # Wis
-# <img src="wis_logo.svg" width="128" height="128"> Wis
-**Secure, protocol‑agnostic toolkit for building P2P mesh networks over unreliable and reliable transports.**
 
+**Secure, protocol-agnostic toolkit for building P2P mesh networks over unreliable and reliable transports.**
 
+Wis is a synchronous Rust library that implements the protocol logic between your application and your transport. You provide the bytes transport (UDP, TCP, BLE, radio, an in-memory network, etc.) and the cryptographic/handshake implementations; Wis handles packet construction, parsing, authentication boundaries, fragmentation, acknowledgements, retransmission, reordering, duplicate suppression, TTL, and connection close.
 
-## Overview
+The crate is intended for building custom secure communication and mesh-routing protocols. It has no sockets, no async runtime, no platform-specific code, and forbids unsafe code.
 
-Wisleess2 is a **pure Rust** library that implements all the logic required to build secure, flexible, and censorship‑resistant communication protocols. It does **not** handle physical data transmission (sockets, Bluetooth, etc.) – you provide the byte transport, and Wisleess2 takes care of the rest.
+## Documentation
 
-The crate is:
-- **Cross‑platform** – no platform‑specific code, no external dependencies.
-- **Highly configurable** – plug your own crypto, key exchange, nonce generation, CRC, and traffic obfuscation.
-- **Memory‑safe** – `#![forbid(unsafe_code)]` and strict Clippy lints (no indexing, no unwrapping).
-- **Extensively tested** – test code is more than twice the size of production code.
+| Document | What it covers |
+| --- | --- |
+| [Usage guide](docs/USAGE.md) | How to integrate Wis: packet schemes, connection parameters, required traits, connection lifecycle, send/receive loop, relay/forwarding pattern, close, and error handling. |
+| [Architecture](docs/ARCHITECTURE.md) | Module map, wire layout, handshake/data/fback/close state, queues, packet parsing and forwarding, scheduling model, and security boundaries. |
+| [Testing and verification](docs/TESTING.md) | How to run and verify the normal suite, the mesh256 smoke tests, and the full 256-profile mesh matrix, including the live progress file and expected results. |
 
-## Key features
+Rust API documentation is generated from the source:
 
-- **Packet framing & fragmentation** – split byte streams into packets and reassemble them, even when the underlying channel reorders, duplicates, or loses data.
-- **Pluggable cryptography** – support for any stream cipher + authentication tag (AEAD‑like) via simple traits (`EncWis`, `Noncer`, `Cfcser`, `Randomer`, `Thrasher`).
-- **Flexible key exchange** – implement arbitrary handshake protocols with the `HandMaker` trait.
-- **Intelligent queues**:
-  - `WSUdpLike` – reorder out‑of‑order packets and detect gaps.
-  - `WSWaitQueue` – track unconfirmed packets with configurable timeouts and resend logic.
-  - `WSFbackQueue` – batch acknowledgements (fback) to minimise overhead.
-  - `WSTcpLike` – reconstruct packet boundaries from a continuous byte stream (TCP‑style).
-- **Traffic obfuscation**:
-  - Insert randomised “trash” (user) fields at fixed positions.
-  - Send fake data and fake fback packets with configurable probabilities.
-  - Randomise packet lengths to resist DPI.
-- **Header integrity** – optional CRC32‑like checksums (pluggable algorithm) for unreliable channels.
-- **Time‑To‑Live (TTL)** – multi‑hop packet lifetime control with custom hop cost (positive or negative).
-- **Connection multiplexing** – separate sessions via `IdConnect` field.
-- **Minimal overhead** – as low as **18 bytes** (16‑byte authentication tag + 1‑byte counter + 1‑byte control flags). The exact size depends on your topology configuration.
-- **No heap allocations in hot paths** – many operations use stack‑allocated buffers.
+```sh
+cargo doc --no-deps --open
+```
 
-## Architecture overview
+## What Wis provides
 
-The library is built around several core concepts:
+- **Packet framing and topology** — `PackTopology` describes the header fields, encrypted payload, head byte, and authentication tag. `GroupTopology` / `PackScheme` allow multiple packet layouts selected by a tricky byte.
+- **Fragmentation and reassembly** — `WSFileSplitter` splits outgoing byte buffers into packets and reconstructs received files in stream order. Each connection has one active outgoing file and one active incoming file.
+- **Reliable delivery over unreliable links** — reorder and duplicate suppression (`WSUdpLike`), unacknowledged-packet tracking (`WSWaitQueue` / `UnconfirmedQueuePackets`), resend scheduling, and batched acknowledgements (`WSFbackQueue`).
+- **Stream transport support** — `WSTcpLike` (re-exported as `TcpPackageSplitter`) reconstructs packet boundaries from a continuous byte stream when the topology includes a `Len` field.
+- **Authentication boundary** — `WsConnection::recv_data` authenticates a packet before committing counters, queues, files, or close state. Public parsing with `get_all_pub_info_of_package` is available for relays and metadata inspection, but its results are untrusted until authentication.
+- **Pluggable cryptography and handshake** — implement `EncWis`, `EndCryptStuctor`, `Noncer`, `Crcser`, `Randomer`, `Thrasher`, `TrickyBMaker`, and `HandMaker` through traits. No production crypto backend is bundled.
+- **Traffic and topology options** — optional fake packets, payload-length trimming, user/trash fields, head CRC, nonce fields, sender/receiver IDs, connection IDs, TTL, and grouped/permuted packet layouts.
+- **Multi-hop support** — TTL updates, header-CRC repair, and public header parsing are available for relays. Only the destination feeds a packet into `recv_data`.
+- **Close protocol** — `kill()`, reliable KILL/LAST control packets, retransmission, and `poll_close()` / `is_closed()` lifecycle handling.
 
-- **`PackTopology`** – describes the layout of a packet header: positions and lengths of all fields (counter, IDs, length, CRC, nonce, TTL, user fields, etc.).  
-- **`GroupTopology`** – a set of interchangeable topologies selected by a “tricky byte”, allowing dynamic packet shapes.
-- **`WsConnectParam`** – static connection parameters (MTU, timeouts, queue sizes, fake traffic probabilities, etc.).
-- **`WsConnection`** – the main connection state machine (counters, queues, crypto, handshake, file splitting).
-- **`WSFileSplitter`** – splits large files into chunks and reassembles them from arbitrary slices.
-- **Traits** – all algorithms (encryption, nonce generation, CRC, random, user field generation, handshake) are injected via traits, making the library crypto‑agnostic.
+## What Wis does not provide
+
+- Physical network transmission, socket management, or transport buffers.
+- A production encryption cipher, authentication tag implementation, key exchange, or RNG.
+- Threads, async executors, timers, or event loops. You call the connection from your own scheduler and supply `now` in caller-defined relative units.
+- A storage layer, logging, metrics backend, or configuration format.
+- A guarantee that the protocol or a particular crypto backend is suitable for a specific threat model.
+
+> **Do not use the `t1dumb_srct` dump/test stubs in production.** They exist as deterministic fixtures for tests and the mesh harness, not as secure cryptography.
 
 ## Requirements
 
-- Rust **1.70** or later (edition 2021)
-- No `std::net`, no async runtime, no external crates – pure `core` + `alloc`.
+- Rust **1.85 or newer** (the crate uses Rust edition 2024).
+- Cargo dependency resolution for the current crate manifest; see `Cargo.toml` for the exact dependency set.
+- A caller-provided transport and implementations of the Wis traits.
+- `#![forbid(unsafe_code)]` and strict Clippy lints are enforced by the crate configuration.
 
-## Status
+## Quick start: run the tests
 
-The library is **~80% complete**. Core functionality is implemented and heavily tested. Remaining work focuses on:
-- API polishing
-- Final integration of the handshake machinery
-- Additional stress tests and documentation examples
+```sh
+# Normal unit/integration tests. The large mesh tests are ignored by default.
+cargo test --lib
+
+# Fast mesh256 smoke and contract tests.
+cargo test --lib tests_finall::mesh256_
+
+# One full-size profile (800 nodes, 2240 handlers), clean network profile.
+cargo test --lib tests_finall::mesh256_test::mesh256_full_single_profile -- --ignored --nocapture
+
+# Full 256-profile mesh matrix. This is a long run (about 14 minutes on the
+# development machine with 4 workers); progress is written to
+# target/mesh256_progress.json.
+cargo test --lib tests_finall::mesh256_test::mesh256_full_256_profiles -- --ignored --nocapture
+```
+
+The full matrix test is intentionally fixed at four worker threads. See [Testing and verification](docs/TESTING.md) for the profile definition, progress JSON schema, verification checklist, and measured baseline.
+
+## Minimal usage shape
+
+The short version for an integrator:
+
+1. Choose a `PackTopology` (or a `GroupTopology` / `PackScheme`) and build `WsConnectParam` with `WsConnectParamBuilder`.
+2. Implement the cryptographic, random, traffic-shaping, handshake, and tricky-byte traits for your application.
+3. Build `Seeds` and an `Identified` value whose optional fields match the chosen topology.
+4. Construct a `WsConnection` with your role (`MyRole::Initiator` or `MyRole::Passive`).
+5. Drive the connection synchronously:
+   - receive transport bytes, select the topology, parse with `get_all_pub_info_of_package`, and pass a `ParsedPacket` to `recv_data`;
+   - use `next_wake_in(now)` to decide when to call `send_data`, `send_resending`, and `send_fback`;
+   - use `get_files()` to pull completed incoming files;
+   - after the handshake and transfers complete, call `kill()` and keep pumping until `poll_close(now)` / `is_closed()` reports completion.
+6. For relay nodes, use `get_all_pub_info_of_package` with TTL decrementing, repair any configured head CRC, and forward the packet without calling `recv_data`. Only the destination opens the packet with `recv_data`.
+
+See [docs/USAGE.md](docs/USAGE.md) for the complete flow and code sketches.
+
+## Status and limitations
+
+Wis is a **v0.1.0 implementation under active development**. The core connection, fragmentation, receive/send, TTL, close, and group-topology logic is implemented and heavily tested, including the production-API-driven mesh256 suite. This does **not** mean the library has been independently security-audited or is guaranteed to be production-ready for every environment.
+
+Important limitations to plan for:
+
+- You must supply and validate the production crypto, RNG, handshake, CRC, and tricky-byte implementations.
+- The mesh256 tests use a deterministic simulated network and virtual clock; they do not replace integration or soak tests over real sockets, OS scheduling, and your actual crypto backend.
+- The full matrix covers four impairment axes with values `0/1/5/20` (percent-like levels) and fixed profile seeds. It is not an exhaustive search of every possible network failure or time distribution.
+- `WsConnection` is single-owner, synchronous state using `Rc`/`RefCell` internally; it is not designed for concurrent shared access across threads.
+- Packet overhead, counter capacity, queue sizes, MTU, TTL width, and maximum file size must be chosen consistently. Invalid combinations are rejected by `PackTopology::new`, `WsConnectParam::new`/builder, or connection construction.
+- The `PackageDamaged` error is normally a recoverable drop for a damaged, forged, or foreign packet. Other errors (especially failures after a transport callback accepted bytes) are terminal for that connection and require dropping it.
+- This repository contains no production cipher implementation and no real-transport integration suite. Validate those layers in your own application tests.
