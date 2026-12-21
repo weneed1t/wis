@@ -1,3 +1,5 @@
+//! Core traits, errors, and wire types.
+
 #![deny(clippy::indexing_slicing)]
 #![deny(clippy::unwrap_used)]
 #![deny(clippy::as_conversions)]
@@ -8,65 +10,34 @@
 #![deny(clippy::todo)]
 #![deny(clippy::float_cmp)]
 #![forbid(unsafe_code)]
-//use std::rc::Rc;
-use std::sync::Arc;
 
 use crate::t0grouper::GroupTopology;
 use crate::t0pology::PackTopology;
-///
-///You can switch from Rc to Arc
-pub type Rcc<T> = Arc<T>;
-//pub type InFile<T> = Arc<Vec<T>>;
+pub use crate::w1rcc::Rcc;
 
+/// Public identity and connection-routing metadata carried in packet headers.
 #[derive(Clone, Debug, PartialEq, Copy)]
-///all id
 pub struct Identified {
-    ///The identifier of a specific device—it doesn't really matter what this value is,
-    ///  since it's just for the user's convenience and isn't passed on when the device is
-    /// transferred;  it could be a TCP port number or a physical address.
+    /// Local application-selected metal identity (not transmitted automatically).
     pub my_metall_id: u64,
-    /// reed Ids doc
+    /// Optional sender/receiver IDs. Must be `Some` exactly when the topology has them.
     pub my_s_r_id: Option<Ids>,
-    ///identifier  connection role + value id
+    /// Optional connection ID and local role. Must be `Some` exactly when the topology has
+    /// an `IdConnect` field.
     pub id_conn: Option<(u64, MyRole)>,
 }
 
-/// defines the packet type for `grouptopology`.
+/// Packet kind class used when selecting a variant from a grouped topology.
 ///
-/// each set of fields has three options for usage:
-/// * `fback` — for packets that return an acknowledgment.
-/// * `data` — for data packets.
-/// * `any` — for both `data` and `fback` packets.
-///
-/// # why is this necessary?
-///
-/// `grouptopology` has methods for obtaining the minimum packet length:
-/// `fback_max_minimal_len` and `data_max_minimal_len`.
-///
-/// these values are required for the following context:
-///
-/// warning: the information below describes another package and may be outdated.
-///
-/// in `pub struct wsrecvqueuectrs::new`, the maximum capacity is strictly limited
-/// by `payload_mtu`. this parameter is defined as:
-/// `network mtu - packtopology::total_minimal_len()`.
-///
-/// since packets for `fback` and `data` may contain different fields (for example,
-/// `fback` packets do not have a `crc` or `nonce` field), the payload length
-/// will be greater.
-///
-/// # network constraints
-///
-/// * **internet networks (mtu ~1400–1500 bytes):** this functionality is redundant.
-/// * **mesh or iot networks (e.g., bluetooth ble with 26-byte payload):** saving
-///   a few extra bytes of free space provides a significant benefit.
+/// A group may use different layouts for data and feedback packets, or share one layout
+/// for both.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum PackTypeGroup {
-    /// packets that return an acknowledgment.
+    /// Feedback (acknowledgement) packets only.
     Fback,
-    /// data packets.
+    /// Data packets only.
     Data,
-    /// both data and fback packets.
+    /// Both data and feedback packets.
     Any,
 }
 
@@ -82,63 +53,47 @@ pub enum PackAddedStatus {
     UdpQueueCtrIsBig,
 }
 
+/// Result of inserting a packet into the reorder/deduplication queue.
+///
+/// "Logically added" means a duplicate or too-old packet that must not be inserted into
+/// the physical queue. Checks use this status to decide whether to acknowledge a packet.
 #[derive(Debug, Clone, PartialEq)]
-///WSQueueState is needed to inform the user whether a packet has been added to the queue or not.<br>
-/// In this context, "added" logically means that a packet with such a counter was,<br>
-/// once in this queue and should not be added, as the queue is responsible for restoring the packet<br>
-/// order and ensuring that there are no missed packets or duplicates.<br>
-/// This is necessary for determining whether a packet should be placed in Fback.<br>
-/// If the packet's status is NOT ElemIdIsBig,<br>
-/// then its counter should be placed in the Fback queue.<br>
-/// If the status is ElemIdIsBig, then such a packet should not be placed in Fback,<br>
-/// as it cannot be processed at the current state of the algorithm.<br>
 pub enum WSQueueState {
-    /// this means that the packet counter is too<br>
-    ///  large and the packet was not added physically and logically<br>
+    /// Counter is too far ahead for the current window; not added physically or logically.
     ElemIdIsBig,
-    ///ElemIdIsSmall means that the packet counter is too small to be added,<br>
-    ///and the queue has been moved forward.Since the queue cannot skip packets,<br>
-    ///this means that the packet is a duplicate of an old packet that was present in the past,<br>
-    ///and can be considered logically added.<br>
+    /// Counter is older than the window; considered a duplicate/logically added.
     ElemIdIsSmall,
-    ///This means that a packet with such a counter is already in the queue,<br>
-    ///  that is, it is a duplicate, logically added but not physically<br>
+    /// A packet with this counter is already stored; logically added but not reinserted.
     ElemIsAlreadyIn,
-    ///This means that there is no package with such a counter, and it was successfully added.
+    /// Counter is new and within the window; inserted successfully.
     SuccessfulInsertion,
 }
 
+/// Selects either one topology for every packet or a tricky-byte-indexed group.
 #[derive(Debug, PartialEq, Clone)]
-///It is used to select a mode:
-///a single topology for all connections,
-///or a mix of different topologies for different connections.
-///Actually, I could have used GroupTopology everywhere,
-///which would have had only one topology.
-/// But I decided to make things a little more complicated
-///  for myself so that the code would run just a tiny bit faster.
 pub enum PackScheme {
-    ///OnePack is needed when it is necessary to use only when there is only one package topology,
-    ///and all packages have the same field parameters
+    /// One topology for every packet.
     OnePack(PackTopology),
-    ///GroupPack is needed when different packet topologies are used in the same network,
-    ///and different packets have different fields in different packets.
+    /// Multiple compatible topologies selected by a tricky byte.
     GroupPack(GroupTopology),
 }
 
 impl PackScheme {
-    ///get topol If `OnePack` is passed as an argument,
-    ///it will return `PackTopology` regardless of the value of `tbyte`.
+    /// Resolves a topology for `tbyte` and packet kind.
+    ///
+    /// For [`PackScheme::OnePack`] the single topology is always returned, regardless of
+    /// `tbyte`.
     pub fn get_topol(&self, tbyte: u8, group_pack_type: PackTypeGroup) -> Option<&PackTopology> {
         match self {
             Self::GroupPack(x) => x.get_from_u8(tbyte, group_pack_type),
             Self::OnePack(x) => Some(x),
         }
     }
-    /// if i am GroupPack retutn true
+    /// Returns `true` for [`PackScheme::GroupPack`].
     pub fn is_group(&self) -> bool {
         matches!(self, Self::GroupPack(_))
     }
-    /// if i am OnePack retutn true
+    /// Returns `true` for [`PackScheme::OnePack`].
     pub fn is_one(&self) -> bool {
         matches!(self, Self::OnePack(_))
     }
@@ -166,31 +121,31 @@ impl PackScheme {
     }
 }
 
+/// Sender and receiver identifiers carried by a packet topology.
 #[derive(Clone, Debug, PartialEq, Copy)]
-///id sender and recv
 pub struct Ids {
-    ///
+    /// Sender's identifier.
     pub id_sender: u64,
-    ///
+    /// Receiver's identifier; must differ from `id_sender`.
     pub id_receiver: u64,
 }
-/// ttl max, ttl start, ttl edit
+/// Time-to-live policy: maximum, start, per-hop edit, and overflow handling.
 #[derive(Clone, Debug, PartialEq, Copy)]
 pub struct Ttl {
-    /// ttl max
+    /// Maximum accepted TTL value.
     max: u64,
-    /// ttl add or sub
+    /// Per-hop additive edit (normally negative for decrement).
     edit: i64,
-    ///start ttl num
+    /// Initial TTL written by the sender.
     start: u64,
-    /// true pruning if ttl from pack + ttl_edit > ttl max
-    /// false -> generate err
+    /// Whether values above `max` are pruned instead of returning an error.
     forced_pruning: bool,
 }
 
 impl Ttl {
-    /// true pruning if ttl from pack + ttl_edit > ttl max
-    /// max >0 , start >0 , edit !=0, max > start
+    /// Creates and validates a TTL policy.
+    ///
+    /// Requires `max > start > 0` and `edit != 0`.
     pub fn new(max: u64, edit: i64, start: u64, forced_pruning: bool) -> Result<Self, String> {
         if max == 0 {
             return Err("max == 0".to_string());
@@ -213,39 +168,42 @@ impl Ttl {
             forced_pruning,
         })
     }
-    ///get max ttl
+    /// Maximum accepted TTL.
     pub fn max(&self) -> u64 {
         self.max
     }
-    ///get edil num
+    /// Per-hop additive TTL edit.
     pub fn edit(&self) -> i64 {
         self.edit
     }
-    ///get statrt
+    /// Initial TTL written by the sender.
     pub fn start(&self) -> u64 {
         self.start
     }
-    /// if orced_pruning == true ret true
+    /// Whether out-of-range TTL values are pruned instead of rejected.
     pub fn forced_pruning(&self) -> bool {
         self.forced_pruning
     }
 }
 
-///use in handmaker
+/// One step of the user-defined handshake file exchange.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AtomHandFile<T: EndCryptStuctor + Clone> {
-    ///the file size generated by the session initiator and received by the passive
-    /// participant
+    /// Size declared by the initiator for its next sent file.
     InitiatorFileSize(usize),
-    ///the file size generated by a passive session participant, and they accept this
-    /// file and the session
+    /// Size declared by the passive side for its next sent file.
     PassiveFileSize(usize),
+    /// Terminal handshake step carrying the final symmetric-key container.
     EndOfHandMake(T),
 }
 
+/// Container for the symmetric key produced at the end of a handshake.
 pub trait EndCryptStuctor {
+    /// Returns the key bytes used to construct the session cipher.
     fn get_symmetric_key_byte_vec(&self) -> Box<[u8]>;
+    /// Creates an uninitialized key container.
     fn new() -> Self;
+    /// Installs key bytes after validating them for the chosen cipher.
     fn set_symmetric_key_byte_vec(&mut self, data: &[u8]) -> Result<(), String>;
 }
 
@@ -455,27 +413,24 @@ pub enum WTypeErr {
     WorkTimeErr(String),
 }
 
+/// Error wrapper distinguishing recoverable warnings from critical failures.
 #[derive(Debug)]
-///
 pub enum WisErr<WarT, CritT> {
-    ///#### An error that does not lead to irreparable situations and is mitigated by the program's
-    ///#### algorithms; the program can continue to operate.
+    /// Recoverable error; the operation was rejected but the caller may continue.
     Warning(WarT),
-    ///## Critical Error. The program received data or a condition that cannot be resolved normally.
-    ///## Further operation of the module that returned Critical is unsafe and unstable.
-    ///## The instance of the crash or the data that resulted in this error must be cleared.
+    /// Critical failure; the affected state is inconsistent and must be dropped.
     Critical(CritT),
 }
 
 impl<WarT, CritT> WisErr<WarT, CritT> {
-    ///
+    /// Returns `true` for [`WisErr::Critical`].
     pub fn is_critical(&self) -> bool {
         match self {
             Self::Critical(_) => true,
             Self::Warning(_) => false,
         }
     }
-    ///
+    /// Returns `true` for [`WisErr::Warning`].
     pub fn is_warning(&self) -> bool {
         !self.is_critical()
     }
@@ -519,23 +474,15 @@ impl<WarT: PartialEq, CritT: PartialEq> PartialEq for WisErr<WarT, CritT> {
 }
 
 impl WTypeErr {
-    ///
+    /// Returns `true` for [`WTypeErr::LenSizeErr`].
     pub fn is_len_small_err(&self) -> bool {
         matches!(self, Self::LenSizeErr(_))
     }
-    ///
+    /// Returns `true` for [`WTypeErr::CompileFieldsErr`].
     pub fn is_none_field(&self) -> bool {
         matches!(self, Self::CompileFieldsErr(_))
     }
-    ///
-    // pub fn is_pascage_damaget(&self) -> bool {
-    //     matches!(self, Self::PackageDamaged(_))
-    // }
-    ///
-    //pub fn is_work_time_err(&self) -> bool {
-    //    matches!(self, Self::WorkTimeErr(_))
-    //}
-    ///
+    /// Returns the message carried by this error variant.
     pub fn err_to_str(&self) -> String {
         match self {
             Self::LenSizeErr(x) => x,
@@ -558,31 +505,31 @@ impl PartialEq for WTypeErr {
         }
     }
 }
-///
+/// Local role in the connection handshake/close protocol.
 #[derive(Debug, Clone, PartialEq, Copy)]
 pub enum MyRole {
-    ///
+    /// Side that starts the handshake and sends the first file size.
     Initiator,
-    ///
+    /// Side that responds to the initiator.
     Passive,
 }
 impl MyRole {
-    ///
+    /// Returns `true` for [`MyRole::Initiator`].
     pub fn is_initiator(&self) -> bool {
         matches!(self, Self::Initiator)
     }
-    ///
+    /// Returns `true` for [`MyRole::Passive`].
     pub fn is_passive(&self) -> bool {
         matches!(self, Self::Passive)
     }
-    ///
+    /// Encodes the role as one bit (initiator = 1, passive = 0).
     pub fn sate_to_bit(&self) -> u8 {
         match self {
             Self::Passive => 0,
             Self::Initiator => 1,
         }
     }
-    ///
+    /// Decodes the one-bit role encoding.
     pub fn bit_to_state(bit: u8) -> Self {
         match bit & 1 {
             1 => Self::Initiator,
@@ -592,34 +539,31 @@ impl MyRole {
     }
 }
 
+/// Logical packet kind stored in the compact header counter encoding.
 #[derive(Debug, Clone, PartialEq, Copy)]
-///PackType is used when setting the counter bit.
-/// It is needed to separate packets into acknowledgement packets and data packets.
 pub enum PackType {
-    ///packet tick in which the confirmation counters of received packets are transmitted
+    /// Feedback packet carrying acknowledged packet counters.
     Fback,
-    ///a packet type that is fake, indistinguishable from Data,
-    ///also requires confirmation, but it is filled with garbage,
-    ///its head_byte has fake_bit = 1, so the packet data is not used in any way.
+    /// Data packet; fake data packets are marked by the head-byte fake flag.
     Data,
 }
 impl PackType {
-    ///
+    /// Returns `true` for [`PackType::Data`].
     pub fn is_data(&self) -> bool {
         matches!(self, Self::Data)
     }
-    ///
+    /// Returns `true` for [`PackType::Fback`].
     pub fn is_fback(&self) -> bool {
         matches!(self, Self::Fback)
     }
-    ///
+    /// Encodes the packet kind as one bit (fback = 1, data = 0).
     pub fn sate_to_bit(&self) -> u8 {
         match self {
             Self::Fback => 1,
             Self::Data => 0,
         }
     }
-    ///
+    /// Decodes the one-bit packet-kind encoding.
     pub fn bit_to_state(bit: u8) -> Self {
         match bit & 1 {
             1 => Self::Fback,
@@ -665,30 +609,30 @@ pub enum TypeGetMode {
 }
     */
 
+/// Direction of a field-level crypto operation.
 #[derive(Debug, Clone)]
-///
 pub enum Cryptlag {
-    ///
+    /// Encrypt and authenticate the payload.
     Encrypt,
-    ///
+    /// Authenticate and decrypt the payload.
     Decrypt,
 }
+/// Result of authenticating/decrypting a packet.
 #[derive(Debug, Clone, PartialEq)]
-///
 pub enum StatusDecrypt {
-    ///
+    /// Authentication failed; the packet must be discarded.
     PackageDamaged,
-    ///
+    /// Authentication succeeded and the payload is valid.
     DecodedCorrectly,
 }
 
 impl StatusDecrypt {
-    ///
+    /// Returns `true` for [`StatusDecrypt::DecodedCorrectly`].
     pub fn is_correctly(&self) -> bool {
         matches!(self, Self::DecodedCorrectly)
     }
 
-    ///
+    /// Returns `true` for [`StatusDecrypt::PackageDamaged`].
     pub fn is_damaged(&self) -> bool {
         matches!(self, Self::PackageDamaged)
     }
@@ -706,7 +650,7 @@ impl StatusDecrypt {
 /// it at the start of `enc_payload`, so it is encrypted and covered by the tag. Only
 /// TTL and the header CRC are intentionally excluded from authentication.
 pub trait EncWis<T: EndCryptStuctor>: Sized {
-    ///
+    /// Creates a cipher from key bytes; `handshake` is optional extra key material.
     fn new(key: &[u8], handshake: Option<&T>) -> Result<Self, String>;
 
     /// (HEAD non enc, authenticated), (PAYLOAD enc, including head byte), (TAG)
@@ -730,20 +674,18 @@ pub trait EncWis<T: EndCryptStuctor>: Sized {
         nonce: Option<&[u8]>,
     ) -> Result<StatusDecrypt, String>;
 }
-///
+/// Generates the nonce field bytes for outbound packets.
 pub trait Noncer: Sized {
-    ///
+    /// Creates a nonce generator from seed material.
     fn new(seed: &[u8]) -> Result<Self, String>;
-    ///
-
+    /// Fills `nonce_gener` with the next nonce; repeated calls must not repeat.
     fn set_nonce(&mut self, nonce_gener: &mut [u8]) -> Result<(), String>;
 }
-///
+/// Generates user-field/trash bytes for obfuscation and traffic shaping.
 pub trait Thrasher<FuserLogicBuf>: Sized {
-    ///
+    /// Creates a user-field generator from seed material.
     fn new(seed: &[u8]) -> Result<Self, String>;
-    ///
-
+    /// Fills one user field for the given packet counter and layout.
     fn set_user_field(
         &mut self,
         user_field: &mut [u8],
@@ -754,41 +696,43 @@ pub trait Thrasher<FuserLogicBuf>: Sized {
         user_logic_buffer: Option<&mut FuserLogicBuf>,
     ) -> Result<(), String>;
 }
-///
+/// Computes the header checksum field.
 pub trait Crcser: Sized {
-    ///
+    /// Creates a CRC generator from seed material.
     fn new(seed: &[u8]) -> Result<Self, String>;
-    ///
+    /// Writes the CRC of `payload` into `crc_field`.
     fn gen_crc(&mut self, payload: &[u8], crc_field: &mut [u8]) -> Result<(), String>;
 }
-///
+/// Supplies pseudo-random values for fake packets and payload trimming.
 pub trait Randomer: Sized {
-    ///
+    /// Creates a generator from seed material.
     fn new(seed: &[u8]) -> Result<Self, String>;
-    ///
+    /// Returns the next random `usize`.
     fn gen_rand_usize(&mut self) -> usize;
-    ///
+    /// Returns the next random `u32`.
     fn gen_rand_u32(&mut self) -> u32;
 }
-///It's too complicated to explain. I hope I don't forget to add this as an example for
-/// clarity.
+/// User-defined handshake state machine.
+///
+/// `next` peeks, `send`/`recv` consume one step, and both roles must terminate together
+/// with equal final symmetric keys. See `docs/HANDSHAKE.md` for the full contract and
+/// `crate::validation::validate_handshake` for executable checks.
 pub trait HandMaker<T: Clone + EndCryptStuctor>: Sized {
-    ///
+    /// Creates a role-specific handshake state machine from seed material.
     fn new(my_role: MyRole, seed: &[u8]) -> Result<Self, String>;
-    ///
+    /// Peeks the current step; returns `None` after the terminal step.
     fn next(&mut self) -> Option<AtomHandFile<T>>;
-    ///
+    /// Consumes the current local step and returns its compact file bytes.
     fn send(&mut self) -> Result<Rcc<Box<[u8]>>, String>;
-    ///
+    /// Consumes the current peer step from the received file bytes.
     fn recv(&mut self, file: &[u8]) -> Result<(), String>;
 }
 
-///It's too complicated to explain. I hope I don't forget to add this as an example for
-/// clarity.
+/// Chooses tricky bytes when a grouped topology is used.
 pub trait TrickyBMaker<FuserLogicBuf>: Sized {
-    ///
+    /// Creates a generator for the supplied packet scheme.
     fn new(seed: &[u8], pack_sheme: PackScheme) -> Result<Self, String>;
-    ///
+    /// Returns the tricky byte for the packet kind and counter.
     fn get_tricky_byte(
         &self,
         pack_type: PackType,
@@ -799,24 +743,29 @@ pub trait TrickyBMaker<FuserLogicBuf>: Sized {
 
 use std::fmt::Debug;
 
-/// Verifies that a user-provided `HandMaker<T>` implementation correctly
-/// implements the handshake protocol.
+/// Legacy smoke test for a user-provided `HandMaker<T>` implementation.
 ///
-/// This function is meant to be invoked FROM THE USER'S OWN TESTS, not from
-/// the library's internal tests: it validates the user's `HandMaker<T>`
-/// implementation, not the library itself.
+/// This function is meant to be invoked from the user's tests, not from the library's
+/// internal tests. It drives both roles with identical seeds for several seed lengths
+/// and byte values and checks the basic contract:
+/// - the first step is `InitiatorFileSize(_)` on both sides;
+/// - both sides expose matching size-step variants and terminate together;
+/// - only the role named by a size step may `send()`; the peer's `recv()` accepts
+///   the bytes returned by that `send()`;
+/// - both sides reach `EndOfHandMake` exactly once, produce byte-for-byte equal final
+///   keys, and those keys differ from `T::new().get_symmetric_key_byte_vec()`;
+/// - every `next()` after the terminal step returns `None`.
 ///
-/// Contract that every implementation must satisfy:
-///   * `next()` is a peek: it returns the current step and does NOT advance
-///     state, except for the single terminal step, where it advances once so
-///     that the following `next()` returns `None`.
-///   * `send()` / `recv()` consume the current step and advance state.
-///   * Both sides must return `Some(EndOfHandMake(_))` on exactly the same
-///     iteration, and `None` on exactly the same iteration right after.
-///   * The first step is always `InitiatorFileSize(_)`.
-///   * On an `InitiatorFileSize(_)` step only the initiator may `send()`;
-///     on a `PassiveFileSize(_)` step only the passive may `send()`.
-///   * The final symmetric keys of both sides must be byte-for-byte equal.
+/// It does not check declared-length versus actual-length agreement, repeated `next()`
+/// purity, malformed/replayed files, independent role seeds, transcript binding, or
+/// cryptographic security, and it panics if a step counter exceeds 100000.
+///
+/// This helper is re-exported as
+/// [`crate::validation::validate_handshake_contract`]. Prefer
+/// [`crate::validation::validate_handshake`], which checks independent
+/// initiator/passive seeds, declared file lengths, malformed and replayed files,
+/// wrong step-side calls, and returns a typed `ValidationError` instead of panicking
+/// when a step counter exceeds 100000.
 pub fn hand_maker_tester<Thm, T>() -> Result<(), String>
 where
     Thm: HandMaker<T> + Clone,
@@ -1105,7 +1054,7 @@ impl<T> ReplaceOnce<T> {
 
     /// Returns a shared reference to the stored value.
     ///
-    /// [`EncWis`](crate::w1types::EncWis) methods take `&self`, so this shared
+    /// [`EncWis`] methods take `&self`, so this shared
     /// reference is enough for encryption and decryption.
     pub fn get(&self) -> &T {
         &self.value
@@ -1137,6 +1086,7 @@ pub(crate) enum SymmetricKeysErr {
     /// A new key was already installed.
     NewKeyAlreadyInstalled,
     /// Old-key retirement was requested before a new key was installed.
+    #[cfg(test)]
     NewKeyNotInstalled,
     /// The stored key state violates its invariants.
     InvalidState(&'static str),
@@ -1146,6 +1096,7 @@ impl std::fmt::Display for SymmetricKeysErr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NewKeyAlreadyInstalled => write!(f, "new key is already installed"),
+            #[cfg(test)]
             Self::NewKeyNotInstalled => write!(f, "new key is not installed"),
             Self::InvalidState(reason) => write!(f, "invalid symmetric-keys state: {reason}"),
         }
@@ -1255,6 +1206,7 @@ impl<Tenc> SymmetricKeys<Tenc> {
     ///
     /// Repeated calls are idempotent. The old key bytes remain stored but are no
     /// longer returned by any selection method.
+    #[cfg(test)]
     pub(crate) fn retire_old(&mut self) -> Result<(), SymmetricKeysErr> {
         if self.new.is_none() {
             return Err(SymmetricKeysErr::NewKeyNotInstalled);

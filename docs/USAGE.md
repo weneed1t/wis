@@ -2,7 +2,7 @@
 
 This guide explains how an application integrates Wis and how the pieces fit together. It is a library integration guide, not a specification of a complete deployed protocol: the transport, cryptographic primitives, handshake contents, routing policy, and persistence are supplied by you.
 
-The Rust snippets below are schematic integration examples (they are not compiled as crate doctests). Replace marker names such as `AppConnection`, `MyCrc`, and `Transport` with your implementations; use `cargo doc --no-deps --open` for exact generated signatures.
+The Rust snippets below are schematic integration examples (they are not compiled as crate doctests). Replace marker names such as `AppConnection`, `MyCrc`, and `Transport` with your implementations; use `cargo doc --no-deps --open` for exact generated signatures. Normal applications can import the high-level API from the crate root or `use wis::prelude::*;`; low-level modules are under `wis::deep::...`. See [API.md](API.md) for the complete public API inventory.
 
 ## 1. Add the crate
 
@@ -14,6 +14,22 @@ wis = { path = "../wis" }
 ```
 
 The crate uses Rust edition 2024, so use Rust 1.85 or newer. It is synchronous and does not start threads or sockets.
+
+### Compile-time ownership selection (`Arc` vs `Rc`)
+
+`Rcc<T>` is the shared-ownership handle used by file and connection-parameter APIs. Select its concrete pointer type when compiling:
+
+- Default, or explicit `--features arc`: `Rcc<T>` is `WsArc<T>`, i.e. `std::sync::Arc<T>`.
+- `--features rc`: `Rcc<T>` is `WsRc<T>`, i.e. `std::rc::Rc<T>`.
+
+The `arc` and `rc` features are mutually exclusive. A target without atomic pointer support cannot compile `std::sync::Arc`; enable `rc` there. For a Cargo dependency, select the feature in the manifest:
+
+```toml
+[dependencies]
+wis = { path = "../wis", features = ["rc"] }
+```
+
+The explicit aliases `WsArc<T>` and `WsRc<T>` and the selected `Rcc<T>` are available at the crate root, in `wis::prelude`, and in `wis::deep::w1rcc`; `WsArc` exists only on targets with atomic pointer support. Internal connection state always uses `WsRc`/`RefCell` and must stay on one thread/event loop even in the default `Arc` mode. Production code should use these aliases rather than raw `std::sync::Arc` or `std::rc::Rc`; raw pointer types are confined to `src/w1rcc.rs` and tests (checked by `scripts/check_no_raw_arc_rc.sh`).
 
 ## 2. Understand the integration boundary
 
@@ -49,8 +65,7 @@ A packet has this general layout:
 Use `PackTopology::new` for one layout used by every packet:
 
 ```rust
-use wis::t0pology::{PackFields, PackTopology};
-use wis::w1types::PackScheme;
+use wis::{PackFields, PackScheme, PackTopology};
 
 let topology = PackTopology::new(
     16, // authentication tag length expected by your EncWis implementation
@@ -83,9 +98,7 @@ Key rules enforced by `PackTopology::new`:
 Use `GroupTopology` when different connections or packets use different layouts. Every variant in a group must have the same field lengths and the same tricky-byte position, and all variants must include `TrickyByte` when there is more than one topology.
 
 ```rust
-use wis::t0grouper::GroupTopology;
-use wis::t0pology::PackFields;
-use wis::w1types::{PackScheme, PackTypeGroup};
+use wis::{GroupTopology, PackFields, PackScheme, PackTypeGroup};
 
 let group = GroupTopology::new(
     &[
@@ -120,7 +133,7 @@ let group = GroupTopology::new(
 let scheme = PackScheme::GroupPack(group);
 ```
 
-Keep the variants compatible with your `TrickyBMaker` implementation: it selects the byte that `GroupTopology::get_from_u8` uses to choose a topology. On receive, select the topology before public parsing. For a `GroupPack`, read the byte at `group.tricky_position()` from the raw packet and call `group.get_from_u8(byte, PackTypeGroup::Any)`. For `OnePack`, the one topology applies to every packet.
+Keep the variants compatible with your `TrickyBMaker` implementation: it selects the byte that `PackScheme::get_topol` / `GroupTopology::get_from_u8` uses to choose a topology. The high-level `parse_packet_with_scheme` wrapper performs topology selection before public parsing. If you call the raw `wis::deep::t5pack_flds::get_all_pub_info_of_package` function, select the topology first: for a `GroupPack`, read the byte at `group.tricky_position()` from the raw packet (or `0` when the group has no tricky position) and call `group.get_from_u8(byte, PackTypeGroup::Any)`; for `OnePack`, the one topology applies to every packet.
 
 > The production `GroupTopology` API is deliberately validated and rejects incompatible field lengths or missing tricky-byte positions. The mesh256 test matrix constructs 255 variants and verifies that all are usable.
 
@@ -138,28 +151,41 @@ Wis is generic over algorithm implementations. The main generic arguments of `Ws
 8. `FuserLogicBuf: Clone` — your own per-connection traffic-shaping state type (for example `()` if unused)
 9. `EndCpt: EndCryptStuctor + Clone`
 
-The traits are in `wis::w1types`:
+The traits are re-exported from the crate root and `wis::prelude`, and are also available as `wis::deep::w1types`:
 
 | Trait | Purpose | Important contract |
 | --- | --- | --- |
-| `EndCryptStuctor` | Container for the session symmetric key. | Both sides must finish with byte-for-byte equal keys. It must support clone and key installation (`new`, `set_symmetric_key_byte_vec`, `get_symmetric_key_byte_vec`). |
-| `EncWis<T>` | Per-packet encryption and authentication. | `encrypt`/`decrypt` must authenticate `non_enc_head` as AEAD associated data together with `enc_payload`; the head byte is included in the encrypted payload by `crypt_procress`. Only TTL and head CRC are intentionally outside authentication. `decrypt` maps damage to `StatusDecrypt::PackageDamaged` and successful authentication to `DecodedCorrectly`. |
-| `HandMaker<T>` | Produces and consumes handshake files. | `next()` peeks the current step and must not advance except for the terminal step; `send()`/`recv()` consume the step and advance. Both roles must follow the same sequence, beginning with `InitiatorFileSize`, and finish with equal `EndOfHandMake` keys. |
+| `EndCryptStuctor` | Container for the session symmetric key. | `new()` represents an uninitialized key and must differ from every real session key. `get_symmetric_key_byte_vec()` returns the exact bytes passed to `EncWis::new`; both sides must finish with byte-for-byte equal, fresh session keys. The library calls only the getter on the terminal value; your `HandMaker` calls `new`/`set_symmetric_key_byte_vec`. |
+| `EncWis<T>` | Per-packet encryption and authentication. | `encrypt`/`decrypt` must authenticate `non_enc_head` as AEAD associated data together with `enc_payload`; the head byte is included in the encrypted payload by `crypt_procress`. Only TTL and head CRC are intentionally outside authentication. `decrypt` maps damage to `StatusDecrypt::PackageDamaged` and successful authentication to `DecodedCorrectly`. The same `new(key, None)` constructor receives the bootstrap key and, later, the final handshake key. |
+| `HandMaker<T>` | Defines and executes the handshake step machine. | It is a finite sequence of files: `next()` peeks size steps without advancing, while the first `next()` on `EndOfHandMake` returns the final key and consumes the terminal step. `send()`/`recv()` each consume exactly one step; the first step is initiator-owned, only the role named by a size step may send it, and both sides must expose the same logical sequence and produce equal final keys. The library drives all calls; the application must not call the trait methods directly. |
 | `Noncer` | Generates per-packet nonce bytes. | It is constructed from `Seeds::nonce` when the topology has a `Nonce` field. Nonces must be unique as required by your cipher. |
 | `Crcser` | Header CRC generator/checker. | Used when the topology has `HeadCRC`; must be deterministic for the configured seed. |
 | `Randomer` | Random values for fake-packet and length-trimming decisions. | Required when `percent_fake_any_packets` or `length_trimming_range` is configured. Use a secure RNG in production. |
 | `Thrasher<B>` | Fills `UserField`/trash content. | Required when the topology contains `UserField`; must write the requested bytes deterministically from its state/seed. |
 | `TrickyBMaker<B>` | Selects the tricky byte for a `GroupPack`. | `new(seed, scheme)` and `get_tricky_byte(...)`; the returned byte must select a topology that matches the packet being sent. |
 
-The crate contains `wis::t1dumb_srct` implementations (`DumpNonser`, `DumpCrcser`, `DumpRandomer`, `DumpThrasher`, `DumpEndCrypt`, etc.). They are **test fixtures** and intentionally insecure. Do not ship them in a real product.
+The crate contains `wis::deep::t1dumb_srct` implementations (`DumpNonser`, `DumpCrcser`, `DumpRandomer`, `DumpThrasher`, `DumpEndCrypt`, `DumpHandMaker`, etc.). They are **test fixtures** and intentionally insecure; most trait methods panic when compiled outside `cfg(test)`. Do not ship them in a real product.
 
-For handshake implementations, the public helper `wis::w1types::hand_maker_tester::<MyHandMaker, MyEndCrypt>()` checks the `HandMaker` contract in your own tests: step peeking, role ordering, terminal alignment, and equal final keys.
+For algorithm implementations, use the public `wis::validation` helpers in your own tests: `validate_handshake::<MyHandMaker, MyEndCrypt>()`, `validate_encryption::<MyCipher, MyEndCrypt>(...)`, `validate_noncer`, `validate_crcser`, `validate_randomer`, `validate_thrasher`, `validate_tricky_byte`, and `validate_end_crypt_stuctor`. `validate_handshake` checks the step machine with independent role seeds, declared file lengths, malformed/replayed file rejection, wrong-side calls, terminal key agreement, and typed `ValidationError`s. The legacy `validate_handshake_contract` (also `wis::deep::w1types::hand_maker_tester`) is a weaker smoke helper that uses identical seeds. Passing these tests is necessary but not sufficient for cryptographic security. See [HANDSHAKE.md](HANDSHAKE.md) for the complete handshake contract and [API.md](API.md) for all validation helpers.
+
+### Handshake implementation essentials
+
+The handshake is not a separate wire protocol implemented by Wis. It is a finite sequence of opaque files carried through the normal reliable data stream under `default_enc_key`:
+
+1. The sequence starts with `InitiatorFileSize`, may contain any number of initiator- and passive-owned size steps, and ends with one `EndOfHandMake`.
+2. A handshake file is not a packet. It can be split across many data packets, retransmitted, and reordered; your `send()`/`recv()` see one complete file at a time.
+3. `next()` must be a non-mutating peek for size steps. The terminal `EndOfHandMake` is the exception: the first call returns the final key and advances once; later calls return `None`.
+4. `send()` must return the exact declared non-empty file bytes, advance one step, and reject peer-owned or terminal steps. The library checks the declared size for `> 0` and against the connection's file-size limit (`max_len_file`, with a 10 MiB splitter fallback when it is `None`); it does not compare the declared size to the bytes you return.
+5. `recv()` must validate the exact file, role, order, length, transcript, and authenticity before advancing one step. The passive side's first `recv()` occurs before its first `next()` call, so initialize the maker at step zero.
+6. The initiator's first file is queued during construction; the passive queues its first response only after receiving the initiator's file. The sender may install the new key immediately after its last handshake packet is accepted, before the peer has received it.
+7. Handshake errors after a live connection has started are terminal, not recoverable packet drops. A malformed handshake file that decrypts successfully causes the connection to be aborted.
+
+Your implementation owns key exchange, authentication, identities, replay protection, and transcript binding. Do not derive a session key from `default_enc_key` or `Seeds::handmaker` alone; use a proper authenticated exchange and bind roles, step labels, identities, and all handshake files into the transcript.
 
 Define your connection type once in your application:
 
 ```rust
-use wis::t5conn_new::WsConnection;
-use wis::w1types::{EncWis, EndCryptStuctor, HandMaker, Noncer, Crcser, Randomer, Thrasher, TrickyBMaker};
+use wis::{EncWis, EndCryptStuctor, HandMaker, Noncer, Crcser, Randomer, Thrasher, TrickyBMaker, WsConnection};
 
 // Replace these marker names with your implementations.
 // type UserState = ();
@@ -184,8 +210,7 @@ Every generic slot must be a valid type even if a particular feature is disabled
 `WsConnectParamBuilder` is the recommended constructor. It validates the relationships between the topology, MTU, queue capacities, counter width, timing values, TTL, and optional random features.
 
 ```rust
-use wis::t4param::WsConnectParamBuilder;
-use wis::w1types::Ttl;
+use wis::{Ttl, WsConnectParamBuilder};
 
 let ttl = Ttl::new(
     1024, // maximum TTL that fits the TTL field
@@ -222,20 +247,57 @@ Notes that prevent common configuration mistakes:
 - `latency_increase_coefficient` is in `(0.0, 1.0]`.
 - `sleep_time_fback` is `>= 0` and `<= max_ms_latency`.
 - `rto_noise_filtering` is `>= 0` and `<= max_ms_latency / 2`.
-- Queue constraints: `maximum_length_fback_queue_packages < maximum_length_queue_unconfirmed_packages <= maximum_length_udp_queue_packages`; all must be positive and fit within the topology's counter capacity. The fback queue must also fit in one fback packet at the configured MTU. Start with conservative values and use the builder's validation errors to adjust them.
+- Queue constraints: `maximum_length_fback_queue_packages <= maximum_length_queue_unconfirmed_packages <= maximum_length_udp_queue_packages`; equality is accepted. All must be positive and fit within the topology's counter capacity. The fback queue must also fit in one fback packet at the configured MTU; `build()` returns an error if it is too large rather than silently reducing it. Start with conservative values and use the builder's validation errors to adjust them.
 - `percent_fake_any_packets` accepts a fraction in `(0.0, 1.0]`, despite its name. Use `FakeMode::Random` when sending to honor it; `FakeMode::Real` / `FakeMode::Fake` force a behavior.
 - `length_trimming_range` is 1..=mtu and requires a `Randomer` and `Seeds::random`.
 - `ttl_max_start_cost(ttl)` is required if and only if the topology has a `TTL` field.
-- `max_len_file` has a 10 MiB default/fallback in the splitter; use a positive explicit limit for bounded memory.
+- `max_len_file` defaults to 10 MiB. `Some(0)` is rejected, and `None` does not disable the limit for a live connection: `WSFileSplitter::new(None)` applies the 10 MiB `DEFAULT_MAX_RECV_FILE_SIZE` fallback. Use a positive explicit limit for bounded memory.
 - `intermediate_questionable_packages_queue(true)` keeps packets that failed authentication during an unfinished handshake so they can be retried after a key switch. It is useful on reordering links; it is optional.
-- `WsConnectParam` is cheap to clone/share as a configuration object; each connection copies the parameter into an internal `Rc`.
+- `WsConnectParam` is cheap to clone/share as a configuration object; each connection copies the parameter into an internal `Rcc` (compile-time selected `WsArc` or `WsRc`).
+
+### Parsing configuration from a `wis:` string
+
+High-level configuration types and functions are exported from the crate root (`wis::{ConnectionConfig, parse_connect_param, parse_connection_config, serialize_connection_config}`); their low-level definitions live in `wis::deep::t0config`, using the scalar codec in `wis::deep::t0parsel`. They build the production configuration objects from a `wis:` string:
+
+```rust
+use wis::{ConnectionConfig, parse_connect_param, parse_connection_config};
+
+let config: ConnectionConfig = parse_connection_config(&wire_string)?;
+let param = &config.connect_param;
+let key_bytes = &config.default_enc_key;
+let seeds = &config.seeds;
+
+// Or build only WsConnectParam when keys and seeds come from elsewhere:
+let param_only = parse_connect_param(&wire_string)?;
+```
+
+The parser does not accept identity values: `my_metall_id`, `my_s_r_id`, and `id_conn` are supplied separately when constructing `Identified`. `my_role` is also supplied separately. `default_enc_key` and every `Seeds` field use the codec's byte representation (`bb_<hex>`).
+
+Supported keys are flat and indexed:
+
+- `scheme.mode` — `one` or `group`
+- `scheme.tag_len`, `scheme.data_save`, `scheme.tcp_mode`
+- `scheme.one.fields` for a single topology
+- `scheme.group.count`, `scheme.group.<i>.key`, `scheme.group.<i>.type` (`data`, `fback`, `any`), and `scheme.group.<i>.fields` for grouped topologies (up to 255 variants)
+- required parameter keys: `param.maximum_length_udp_queue_packages`, `param.maximum_length_fback_queue_packages`, `param.maximum_length_queue_unconfirmed_packages`, `param.max_num_attempts_resend_package`
+- optional parameter keys: `param.mtu`, `param.instant_feedback_on_packet_loss`, `param.max_ms_latency`, `param.min_ms_latency`, `param.start_ms_latency`, `param.latency_increase_coefficient`, `param.sleep_time_fback`, `param.rto_noise_filtering`, `param.max_len_file` (`default`, `none`, or a positive integer), `param.intermediate_questionable_packages_queue`, `param.percent_fake_any_packets`, `param.length_trimming_range`
+- TTL keys (all four if any): `param.ttl.max`, `param.ttl.edit`, `param.ttl.start`, `param.ttl.forced_pruning`
+- connection keys: `connection.default_enc_key` (required by `parse_connection_config`), `seeds.handmaker` (required by `parse_connection_config`), and optional `seeds.nonce`, `seeds.random`, `seeds.user_field`, `seeds.crc`, `seeds.tricky`
+
+A field list is a comma-separated string such as `Counter:7,TrickyByte,HeadCRC:4,Len:2,UserField:8`. Supported tokens are `TrickyByte`, `Counter:<n>`, `IdSender:<n>`, `IdReceiver:<n>`, `IdConnect:<n>`, `Len:<n>`, `HeadCRC:<n>`, `TTL:<n>`, `Nonce:<n>`, and `UserField:<n>`. Field order is preserved, and repeated `UserField` tokens are preserved. Empty tokens, including leading, trailing, or consecutive commas, are rejected as syntax errors.
+
+The parser only handles wire syntax, known key names, value shapes, field-list grammar, and required key presence. Protocol validation remains in `PackTopology::new`, `GroupTopology::new`, `Ttl::new`, and `WsConnectParamBuilder::build`. For example, the parser does not check whether a topology needs `Nonce` or whether a queue size fits the counter capacity; those errors still come from the production constructors.
+
+`ConnectionConfig::to_wis()` and `serialize_connection_config()` export a canonical `wis:` string containing all effective parameter values and the parsed scheme layout. Importing that string recreates an equal `ConnectionConfig` and re-exporting it produces the same canonical string.
+
+The `wis:` grammar itself is `wis:name@type_value;...` with scalar value encodings documented in [API.md](API.md) (`wis::deep::t0parsel`). For example, byte fields use `bb_<hex>` and field lists use tokens such as `Counter:7,TrickyByte,HeadCRC:4,Len:2,UserField:8`.
 
 ## 6. Build seeds and identity
 
 `Seeds` supplies deterministic/secure startup material for the selected features:
 
 ```rust
-use wis::t5conn_new::Seeds;
+use wis::Seeds;
 
 let seeds = Seeds {
     nonce: Some(nonce_seed.into()),       // required if topology has Nonce
@@ -252,7 +314,7 @@ Use independent, application-appropriate seeds; in production, derive them from 
 `Identified` must agree with the fields present in the topology:
 
 ```rust
-use wis::w1types::{Identified, Ids, MyRole};
+use wis::{Identified, Ids, MyRole};
 
 let role = MyRole::Initiator;
 let identified = Identified {
@@ -272,8 +334,7 @@ let identified = Identified {
 ## 7. Construct a connection
 
 ```rust
-use wis::t5conn_new::WsConnection;
-use wis::w1types::MyRole;
+use wis::{MyRole, WsConnection};
 
 let mut conn = AppConnection::new(
     &param,
@@ -289,7 +350,7 @@ Construction validates the scheme/identity/seed consistency and returns `WisErr<
 - `WisErr::Warning` is recoverable within the library's larger algorithms, but construction normally returns `Critical` for non-recoverable configuration errors.
 - `WisErr::Critical` means construction failed; do not use a partially built connection.
 
-The initiator starts with its initial handshake file queued internally. Both sides must pump the connection through `send_data`/`send_fback`/`send_resending` and incoming `recv_data`/`get_files` until `conn.handshake_is_end()` becomes true. Before that point, data files are rejected by `paste_file`, and `kill()` is rejected. During the handshake, `default_enc_key` is used; after the final handshake step, the key container installs the symmetric key produced by your `HandMaker` and `EndCryptStuctor`.
+The initiator starts with its initial handshake file queued internally. Both sides must pump the connection through `send_data`/`send_fback`/`send_resending` and incoming `recv_data` until `conn.handshake_is_end()` becomes true. Handshake files are consumed internally and are never returned by `get_files()`. Before key installation, application data files are rejected by `paste_file`, and `kill()` is rejected. During the handshake, `default_enc_key` is used; when the connection reaches `EndOfHandMake`, it calls `get_symmetric_key_byte_vec()` on your `EndCryptStuctor`, constructs the new cipher with `EncWis::new(key_bytes, None)`, and installs it once. The two sides may install the key at different times. See [HANDSHAKE.md](HANDSHAKE.md) for the full state-machine contract and exact call order.
 
 ## 8. Transport adapter and main loop
 
@@ -310,57 +371,47 @@ The callbacks passed to `send_data`, `send_fback`, and `send_resending`:
 For a packet received from the transport:
 
 ```rust
-use wis::t1fields;
-use wis::t5pack_flds::get_all_pub_info_of_package;
-use wis::t5recv::ParsedPacket;
+use wis::prelude::*;
 
 fn receive_one(
     conn: &mut AppConnection,
     bytes: &mut [u8],
-    scheme: &wis::w1types::PackScheme,
-    ttl: Option<&wis::w1types::Ttl>,
+    scheme: &PackScheme,
+    ttl: Option<&Ttl>,
     crc_seed: &[u8],
     local_metall_id: u64,
     now: f32,
-) -> Result<(), wis::w1types::WTypeErr> {
-    use wis::w1types::{WTypeErr, Crcser};
-
-    // 1. Select a topology before parsing.
-    let topology = match scheme {
-        wis::w1types::PackScheme::OnePack(t) => t,
-        wis::w1types::PackScheme::GroupPack(group) => {
-            let pos = group.tricky_position().ok_or_else(|| {
-                WTypeErr::CompileFieldsErr("GroupPack has no tricky_byte".into())
-            })?;
-            let tricky = *bytes.get(pos).ok_or_else(|| {
-                WTypeErr::PackageDamaged("packet shorter than tricky position".into())
-            })?;
-            group
-                .get_from_u8(tricky, wis::w1types::PackTypeGroup::Any)
-                .ok_or_else(|| WTypeErr::PackageDamaged("unknown tricky byte".into()))?
+) -> Result<(), WTypeErr> {
+    // `parse_packet_with_scheme` selects OnePack or GroupPack topology and reads
+    // the group's tricky byte. Pass a CRC generator only when the selected
+    // topology has HeadCRC. For a mixed group (some variants have CRC, some do
+    // not), select the topology and call
+    // `wis::deep::t5pack_flds::get_all_pub_info_of_package` directly.
+    let mut crc = MyCrc::new(crc_seed).map_err(WTypeErr::WorkTimeErr)?;
+    let scheme_has_crc = match scheme {
+        PackScheme::OnePack(topology) => topology.head_crc_slice().is_some(),
+        PackScheme::GroupPack(group) => {
+            matches!(group.all_have_crc_field(), Some((true, _)))
         },
     };
+    let crc_arg = if scheme_has_crc { Some(&mut crc) } else { None };
 
-    // 2. Public parse: untrusted metadata, head CRC check, TTL update, length bound.
-    let mut crc = MyCrc::new(crc_seed).map_err(WTypeErr::WorkTimeErr)?;
-    let crc_arg = if topology.head_crc_slice().is_some() {
-        Some(&mut crc)
-    } else {
-        None
-    };
-    let ttl_arg = ttl.map(|value| (value, true)); // true: decrement/edit TTL once
+    // If the topology has a TTL field, `Some((&ttl, true))` edits it once.
+    // Omitting TTL for such a topology returns CompileFieldsErr; it is ignored
+    // by topologies without TTL.
+    let ttl_arg = ttl.map(|value| (value, true));
 
-    let (identified, len, ttl_value, tricky_byte, pack) =
-        get_all_pub_info_of_package(local_metall_id, bytes, topology, crc_arg, ttl_arg)?;
-
-    // 3. Hand the parsed packet to the connection. recv_data authenticates it
-    // before committing any counter, file, or close state.
-    let parsed = ParsedPacket::from_public_parse(
-        (identified, len, ttl_value, tricky_byte, pack),
-        topology,
+    let parsed = parse_packet_with_scheme(
+        local_metall_id,
+        bytes,
+        scheme,
+        crc_arg,
+        ttl_arg,
         now,
-    );
+    )?;
 
+    // Route `parsed.identified` to this connection before calling recv_data.
+    // recv_data authenticates the packet before committing state.
     match conn.recv_data(parsed) {
         Ok(_outcome) => {
             // Completed files are pulled separately and in stream order.
@@ -370,7 +421,7 @@ fn receive_one(
             }
             Ok(())
         },
-        Err(wis::w1types::WTypeErr::PackageDamaged(_reason)) => {
+        Err(WTypeErr::PackageDamaged(_reason)) => {
             // Normal drop path for damaged, forged, duplicated-after-expiry, or
             // foreign packets. Do not advance application state.
             Ok(())
@@ -382,12 +433,12 @@ fn receive_one(
 
 Important details:
 
-- `get_all_pub_info_of_package` checks `HeadCRC` if a CRC generator is supplied, bounds the packet by the parsed length, reads IDs/TTL/tricky byte, and updates TTL when the boolean flag is `true`. It does **not** authenticate the payload and its returned fields are candidates until `recv_data` succeeds.
-- If the topology contains `TTL`, pass `Some((&ttl, true))`. If the topology has no TTL, pass `None`. A TTL error (`PackageDamaged` with `"TTL pack is 0"` in current behavior) is an expiration/drop, not an application failure.
+- `parse_packet_with_scheme` selects the topology from the packet scheme and calls the raw `wis::deep::t5pack_flds::get_all_pub_info_of_package` parser. The raw parser checks `HeadCRC` only when given a CRC generator, bounds the packet by the parsed length, reads IDs/TTL/tricky byte, and edits TTL when the boolean flag is `true`. It does **not** authenticate the payload, and its returned fields are candidates until `recv_data` succeeds.
+- Supplying `Some(&mut crc)` when the selected topology has no `HeadCRC` returns `CompileFieldsErr`; supply `None` for no-CRC topologies. If the topology contains `TTL`, pass `Some((&ttl, true))`; omitting it returns `CompileFieldsErr`. If the topology has no TTL, pass `None` (the argument is ignored). A TTL error (`PackageDamaged` with `"TTL pack is 0"` in current behavior) is an expiration/drop, not an application failure.
 - `recv_data` reconstructs the full counter and packet kind from the compact public counter and committed peer counters; the caller must not pass those explicitly. It checks authentication first, then performs ordering/deduplication, acknowledgement scheduling, file reassembly, handshake progression, and close state transitions.
 - `recv_data` may complete files during handshake key retries or deferred-packet replay. Always call `get_files()` after receiving/pumping; do not expect `recv_data` to return file bytes directly.
 - A packet rejected with `WTypeErr::PackageDamaged` is normally dropped. On a damaged/corrupted packet, never allow public fields or counters to affect your routing/business state before authentication.
-- For a stream transport (TCP-like), set `tcp_mode = true` and include a `Len` field. Feed the continuous byte stream to `WSTcpLike` (`wis::TcpPackageSplitter`) and pass each complete packet returned by the splitter to the receive path.
+- For a stream transport (TCP-like), set `tcp_mode = true` and include a `Len` field. Feed the continuous byte stream to `WSTcpLike` and pass each complete packet it yields to the receive path.
 
 ### Send and scheduler loop
 
@@ -401,15 +452,13 @@ Important details:
 A scheduler iteration looks like this:
 
 ```rust
-use std::sync::Arc;
-use wis::t5coon_d3_rand::FakeMode;
-use wis::t5connecta::WakeDeadline;
+use wis::{FakeMode, Rcc, WakeDeadline};
 
 fn pump(conn: &mut AppConnection, now: f32, transport: &mut impl Transport) -> Result<(), String> {
     // Queue a new file only after the handshake and only when the splitter is free.
     if conn.handshake_is_end() && conn.check_paste_file() && have_pending_file() {
         let bytes: Box<[u8]> = next_file_bytes().into_boxed_slice();
-        conn.paste_file(Arc::from(bytes)).map_err(|e| format!("paste_file: {e:?}"))?;
+        conn.paste_file(Rcc::new(bytes)).map_err(|e| format!("paste_file: {e:?}"))?;
     }
 
     let wake = conn.next_wake_in(now);
@@ -465,17 +514,17 @@ In the mesh256 harness, a node matches incoming packets using `id_connect`, comp
 
 ## 10. Relay / multi-hop forwarding pattern
 
-Relay nodes do not need (and should not create) a `WsConnection` just to forward a packet. The production relay pattern is:
+Relay nodes do not need (and should not create) a `WsConnection` just to forward a packet. The production relay pattern uses the low-level `wis::deep::t5pack_flds::get_all_pub_info_of_package` (and `wis::deep::t1fields::set_get_head_crc` to repair the header):
 
-1. Select the topology from the packet scheme (as in the receive path).
-2. Call `get_all_pub_info_of_package` with your node's local ID, a `Crcser` when the topology has `HeadCRC`, and `Some((&ttl, true))` when the topology has `TTL`.
+1. Select the topology from the packet scheme (as in the receive path; `parse_packet_with_scheme` can do this for you only if you want to parse and edit TTL in one call, but a relay normally needs the raw mutable packet for forwarding).
+2. Call `get_all_pub_info_of_package` with your node's local ID, a `Crcser` when the topology has `HeadCRC`, and `Some((&ttl, true))` when the topology has `TTL`. Pass `None` for CRC when there is no `HeadCRC`; passing `Some` returns `CompileFieldsErr`.
 3. Inspect the returned `Identified` fields (`my_s_r_id`, `id_conn`) and decide whether this node is the destination or a relay.
 4. If forwarding:
    - require a valid non-zero TTL after decrement;
    - if TTL is exhausted, drop the packet as TTL-expired;
    - if you modified the TTL and the topology has `HeadCRC`, recompute/repair the header CRC. Public parse checks the incoming CRC; changing TTL afterwards requires `set_get_head_crc(true, &mut packet, &topology, |data, out| crc.gen_crc(data, out))` (or equivalent use of production field APIs) so the next node accepts the header. TTL and head CRC are intentionally outside AEAD authentication;
    - forward the packet bytes unchanged apart from permitted header/TTL edits. Do not decrypt or feed relay traffic into `recv_data`.
-5. At the destination, perform the normal public parse and call `recv_data` on the matching connection.
+5. At the destination, perform the normal high-level `parse_packet_with_scheme` (or raw public parse) and call `recv_data` on the matching connection.
 
 The mesh256 suite uses exactly this public parse/TTL/forward split and verifies that every intermediate hop decrements TTL once. Keep one decrement per node per packet and never apply a TTL edit at both source and destination inadvertently.
 
@@ -483,7 +532,7 @@ The mesh256 suite uses exactly this public parse/TTL/forward split and verifies 
 
 ### Files
 
-- Outgoing: `paste_file(Arc<Box<[u8]>>)` requires a completed handshake, a live connection, and no active outgoing file. The file is split into connection payloads as `send_data` is pumped. `check_paste_file()` tells you when a new file can be queued. `max_len_file` caps file size and the splitter has a 10 MiB fallback.
+- Outgoing: `paste_file(Rcc<Box<[u8]>>)` requires a completed handshake, a live connection, and no active outgoing file. `Rcc` is compile-time selected as described in [Compile-time ownership selection](#compile-time-ownership-selection-arc-vs-rc): default/`--features arc` uses `Arc`, `--features rc` uses `Rc`. The file is split into connection payloads as `send_data` is pumped. `check_paste_file()` tells you when a new file can be queued. `max_len_file` caps file size; when it is `None`, the splitter still uses the 10 MiB `DEFAULT_MAX_RECV_FILE_SIZE` fallback.
 - Incoming: completed files are queued internally and returned in stream order by `get_files()` as `Vec<Vec<u8>>`. They are never returned from `send_*`/`recv_data`; call `get_files()` after receive/pump work.
 - The file splitter handles one active outgoing and one active incoming file per connection at a time.
 
@@ -526,8 +575,8 @@ Close is an orderly, reliable protocol exchange, not an immediate drop:
 
 Before shipping an integration:
 
-- [ ] Production implementations of every required trait exist; no `t1dumb_srct` dumps are used.
-- [ ] `EncWis` authenticates AAD/header and payload and rejects tampering; handshake keys are equal on both sides and tested with `hand_maker_tester`.
+- [ ] Production implementations of every required trait exist; no `wis::deep::t1dumb_srct` dumps are used.
+- [ ] `EncWis` authenticates AAD/header and payload and rejects tampering; `wis::validation::validate_encryption` passes, handshake keys are equal on both sides, and `wis::validation::validate_handshake` (plus your own protocol vectors) passes.
 - [ ] Packet scheme, `HeadCRC`, `TTL`, `IdConnect`, sender/receiver IDs, and tricky-byte variants match on all peers and relays.
 - [ ] MTU, queue sizes, counter width, RTO/timing units, file size limit, and TTL values are validated by the builder on your target configuration.
 - [ ] The transport callback copies bytes synchronously and never re-enters the connection.

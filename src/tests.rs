@@ -1,5 +1,6 @@
 mod hardening_test;
 mod harness_test;
+mod t0config_test;
 mod t0grouper_test;
 mod t0parsel_test;
 mod t0pology_test;
@@ -21,6 +22,7 @@ mod t5handshake_init_test;
 mod t5head_flags_test;
 mod t5key_swap_test;
 mod t5pack_flds_test;
+mod t5pack_scheme_parse_test;
 mod t5payload_test;
 mod t5recv_commit_test;
 mod t5recv_data_test;

@@ -1,12 +1,13 @@
 //! Inbound packet processing: authenticate first, then commit state.
 //!
-//! The public caller parses a packet once with `get_all_pub_info_of_package` and passes
-//! the public metadata here as [`ParsedPacket`]. `recv_data` reconstructs the full
-//! counter from the compact public field and the current committed peer counters with
-//! `get_counter`; the caller never supplies or reconstructs that counter itself. All
-//! values in [`ParsedPacket`] are still untrusted candidates. `recv_data` changes
-//! counters, close state, queues, or files only after `crypt` has authenticated the
-//! packet.
+//! The caller normally parses a packet once with [`crate::parse_packet_with_scheme`] or,
+//! for relay/custom topology selection, with
+//! [`crate::deep::t5pack_flds::get_all_pub_info_of_package`], then passes the result here
+//! as [`crate::ParsedPacket`]. `recv_data` reconstructs the full counter from the compact public
+//! field and the current committed peer counters with `get_counter`; the caller never
+//! supplies or reconstructs that counter itself. All values in [`crate::ParsedPacket`] are still
+//! untrusted candidates. `recv_data` changes counters, close state, queues, or files only
+//! after `crypt` has authenticated the packet.
 #![forbid(clippy::indexing_slicing)]
 #![forbid(clippy::unwrap_used)]
 #![forbid(clippy::as_conversions)]
@@ -23,12 +24,12 @@ use crate::t1fields;
 use crate::t1queues::WSFbackQueue;
 use crate::t5conn_new::WsConnection;
 use crate::t5connecta::RecvOutcome;
+use crate::w1rcc::WsRc;
 use crate::w1types::{
     Crcser, Cryptlag, EncWis, EndCryptStuctor, HandMaker, HeadByteStruct, Identified, Noncer,
     PackType, Randomer, Thrasher, TrickyBMaker, WSQueueState, WTypeErr, WisErr,
 };
 use std::borrow::Cow;
-use std::rc::Rc;
 
 /// Storage for one packet's mutable bytes.
 ///
@@ -93,7 +94,8 @@ pub struct ParsedPacket<'pack, 'topo> {
     pub identified: Identified,
     /// Length accepted by public parsing.
     pub len: usize,
-    /// TTL after the public parser's single decrement.
+    /// TTL read by public parsing. When the caller requested an edit, this is the value
+    /// after the single decrement/increment; otherwise it is the unmodified packet value.
     pub ttl: Option<u64>,
     /// Public tricky byte, when configured.
     pub tricky_byte: Option<u8>,
@@ -103,7 +105,8 @@ pub struct ParsedPacket<'pack, 'topo> {
 
 impl<'pack, 'topo> ParsedPacket<'pack, 'topo> {
     /// Builds a receive record from the tuple returned by
-    /// `get_all_pub_info_of_package`.
+    /// [`crate::deep::t5pack_flds::get_all_pub_info_of_package`]. The high-level
+    /// [`crate::parse_packet_with_scheme`] wrapper also constructs this record.
     pub fn from_public_parse(
         (identified, len, ttl, tricky_byte, pack): (
             Identified,
@@ -195,9 +198,9 @@ impl_ws_connection! {
         mut parsed: ParsedPacket<'_, '_>,
     ) -> Result<RecvOutcome, WTypeErr> {
         let len = parsed.len;
-        let (counter, pack_type, deferred_bytes, decrypt_result) = {
-            let pack = parsed.pack.as_mut_slice();
-            let pack = pack.get_mut(..len).ok_or_else(|| {
+        // From here the packet is authentic. Flags may be validated and then applied.
+        let (counter, pack_type, deferred_bytes, decrypt_result,pack) = {
+            let pack = parsed.pack.as_mut_slice().get_mut(..len).ok_or_else(|| {
                 WTypeErr::LenSizeErr(format!(
                     "recv_data: parsed len {len} exceeds packet length"
                 ))
@@ -220,7 +223,7 @@ impl_ws_connection! {
                     .is_some_and(|queue| queue.free_space() > 0);
             let deferred_bytes = can_defer.then(|| pack.to_vec().into_boxed_slice());
             let decrypt_result = self.decrypt_incoming(pack, topology, pack_type, counter);
-            (counter, pack_type, deferred_bytes, decrypt_result)
+            (counter, pack_type, deferred_bytes, decrypt_result,pack)
         };
 
         if let Err(error) = decrypt_result {
@@ -242,8 +245,6 @@ impl_ws_connection! {
         // The packet is authentic; the pre-decryption copy is no longer needed.
         drop(deferred_bytes);
 
-        // From here the packet is authentic. Flags may be validated and then applied.
-        let pack = parsed.pack.as_mut_slice();
         let topology = parsed.topology.as_ref();
         let head = t1fields::get_headbyte(pack, topology)?;
         Self::validate_received_flags(pack_type, head)?;
@@ -448,12 +449,12 @@ impl_ws_connection! {
         //
         // Build the queued payload lazily: `insert_with` calls the closure only when
         // the packet will actually be inserted. Duplicate and out-of-window packets
-        // therefore do not allocate an `Rc<[u8]>` that is immediately discarded.
+        // therefore do not allocate an `WsRc<[u8]>` that is immediately discarded.
         let queue_state = self.udp_queue.insert_with(reorder_counter, || {
             if head.is_fake() {
-                Rc::from(Vec::<u8>::new().into_boxed_slice())
+                WsRc::from(Vec::<u8>::new().into_boxed_slice())
             } else {
-                Rc::from(useful.to_vec().into_boxed_slice())
+                WsRc::from(useful.to_vec().into_boxed_slice())
             }
         });
         if queue_state == WSQueueState::ElemIdIsBig {
@@ -553,6 +554,8 @@ impl_ws_connection! {
     }
 
     /// Abort the connection after an illegal close fback and return the protocol error.
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn abort_close_protocol(&mut self, reason: &'static str) -> WTypeErr {
         self.close.abort();
         self.was_killed = true;
@@ -656,7 +659,7 @@ impl_ws_connection! {
     /// the connection must not be used again.
     fn drain_udp_queue_inner(
         &mut self,
-        drained: &mut Vec<(u64, Rc<[u8]>)>,
+        drained: &mut Vec<(u64, WsRc<[u8]>)>,
         outcome: &mut RecvOutcome,
     ) -> Result<(), WTypeErr> {
         self.udp_queue
@@ -675,7 +678,7 @@ impl_ws_connection! {
     /// back.
     fn process_drained_udp_queue(
         &mut self,
-        drained: &mut [(u64, Rc<[u8]>)],
+        drained: &mut [(u64, WsRc<[u8]>)],
         outcome: &mut RecvOutcome,
     ) -> Result<(), WTypeErr> {
         let mut files: Vec<Vec<u8>> = Vec::new();

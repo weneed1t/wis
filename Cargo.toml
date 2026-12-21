@@ -10,6 +10,11 @@ edition = "2024"
 
 
 [features]
+# Default build uses Arc-backed `Rcc`. Enable `rc` for Rc-backed single-threaded
+# builds (including targets without atomic pointer support).
+default = []
+arc = []
+rc = []
 
 
 

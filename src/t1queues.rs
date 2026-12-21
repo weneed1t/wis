@@ -607,7 +607,7 @@ impl<T: Clone> WSUdpLike<T> {
     ///The element is u64, must always be increasing except when there are gaps
     ///  in the sequence, and must be unique. T is its data.
     ///
-    /// This is a convenience wrapper around [`Self::insert_with`]. It clones `item`
+    /// This is a convenience wrapper around the private `insert_with` helper. It clones `item`
     /// only when the insertion succeeds.
     pub fn insert(&mut self, item_ctr: u64, item: &T) -> WSQueueState {
         self.insert_with(item_ctr, || item.clone())
@@ -1975,6 +1975,7 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn wtcq_sett<'a>(
         tash1: &'a mut bool,
         tash2: &'a mut bool,

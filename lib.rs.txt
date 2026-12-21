@@ -1,0 +1,126 @@
+//! #Wis – Secure P2P Mesh Networking Toolkit
+//!
+//! A pure Rust library for building **protocol‑agnostic**, **highly configurable** secure
+//! communication in unreliable and reliable network environments (TCP, UDP, BLE, or any
+//! byte‑stream / datagram transport).
+//!
+//! ## Core philosophy
+//! - **You control the transport** – this crate does **not** send or receive data over
+//!   physical devices. It implements only the protocol logic, making it fully
+//!   cross‑platform and portable.
+//! - **No external dependencies** – everything is written in safe, platform‑independent
+//!   Rust. No `std::net`, no async runtime, no FFI.
+//! - **Uncompromising safety** – the codebase contains >2× more tests than production
+//!   code. Indexing and unwrapping are strictly forbidden (Clippy lints deny them).
+//!
+//! ## What it does
+//! * **Packet framing & fragmentation** – split arbitrary byte streams into packets and
+//!   reassemble them, even across unreliable channels.
+//! * **Pluggable cryptography** – any stream cipher + authentication tag (AEAD‑like) can
+//!   be integrated via simple traits (`EncWis`, `Noncer`, `Cfcser`, …).
+//! * **Flexible key exchange** – support for arbitrary handshake protocols (`HandMaker`).
+//! * **Intelligent queues** – handle out‑of‑order, duplicate, lost, or concatenated
+//!   packets (UDP / TCP‑like behaviours) with minimal overhead.
+//! * **Traffic obfuscation** – insert randomised “trash” fields, fake packets, and
+//!   variable lengths to resist DPI and traffic analysis.
+//! * **Time‑To‑Live (TTL)** – multi‑hop packet lifetime control.
+//! * **Minimal wire overhead** – as low as 18 bytes (16‑byte authentication tag, 1‑byte
+//!   counter, 1‑byte control flags).
+//!
+//! ## What it does **not** do
+//! - Physical transmission (send/receive over sockets, Bluetooth, etc.).
+//! - Provide a default crypto backend – you must supply your own (or use the provided
+//!   test stubs).
+//! - Handle threading or async I/O – all structures are synchronous and agnostic to
+//!   concurrency models.
+//!
+//! ## Example use cases
+//! - Censorship‑resistant mesh networks
+//! - Low‑latency P2P communication over unreliable links (e.g., LoRa, Wi‑Fi mesh)
+//! - Protocol obfuscation for embedded devices
+//! - Educational / research prototypes for secure transport protocols
+//!
+//! ## Status
+//! ~80% complete – core logic is implemented and heavily tested; remaining work
+//! focuses on API polishing and final integration.
+//!
+//! For detailed API documentation, start with [`WsConnection`] and [`PackTopology`].
+
+#![forbid(unsafe_code)]
+//-----#![deny(clippy::all)]
+#![deny(clippy::unwrap_used)]
+//#![deny(clippy::expect_used)]
+#![allow(clippy::empty_docs)]
+#![allow(clippy::type_complexity)]
+#![allow(clippy::doc_lazy_continuation)]
+#![allow(clippy::empty_line_after_doc_comments)]
+
+/// Packet topology definitions, field layout validation, and topology metadata.
+pub mod t0pology;
+/// Deterministic test doubles for cryptography, randomness, and handshaking; not for production.
+pub mod t1dumb_srct;
+/// Packet field parsing, encryption/decryption, counter reconstruction, TTL, and CRC helpers.
+pub mod t1fields; //(crypt,ttl,len,chc,ctr,head,nonce,id,idc)utils
+//pub mod __t2proc_fields;
+/// Cross-cutting conversion and arithmetic utility macros.
+pub mod wacross;
+
+/// Grouped/permuted packet topology variants selected by a tricky byte.
+pub mod t0grouper;
+pub mod t0parsel;
+/// Reorder, feedback, TCP framing, and unconfirmed-packet queues.
+pub mod t1queues;
+/// File splitting and reassembly for the reliable data stream.
+pub mod t3files_m;
+/// Connection parameter builder and runtime timing/queue configuration.
+pub mod t4param;
+/// Low-level packet field serialization and public header parsing.
+pub mod t5pack_flds;
+/// Shared protocol types, traits, errors, counters, and handshake contracts.
+pub mod w1types;
+/// Checked arithmetic, byte conversion, EMA, and probability helpers.
+pub mod w1utils; //utils //topology
+
+pub(crate) mod t5close_state;
+/// Connection state, construction, algorithm ownership, and scheduling getters.
+pub mod t5conn_new;
+pub mod t5connecta;
+pub(crate) mod t5packets;
+pub mod t5recv;
+
+#[cfg(test)]
+mod tests;
+
+pub use crate::t1queues::{
+    WSFbackQueue, WSTcpLike as TcpPackageSplitter, WSUdpLike,
+    WSWaitQueue as UnconfirmedQueuePackets,
+};
+
+pub mod murmur3;
+/// Fake-packet and payload-length traffic-shaping decisions.
+pub mod t5coon_d3_rand;
+/// Compatibility re-exports for packet fields and processing helpers.
+pub mod private_core {
+    pub use crate::{t0pology as PackageFields, t1fields as PacketsProcessingFields};
+}
+/*
+delete this in prod dapgp
+
+cargo clippy --workspace --all-targets --fix --allow-dirty --allow-staged &&
+cargo fix --workspace --all-targets --allow-dirty --allow-staged &&
+cargo fmt --all &&
+cargo test --workspace &&
+\
+git rm -r --cached --ignore-unmatch t.txt &&
+git add -A &&
+git commit -S -m "ref1" &&
+git push origin main
+
+if a have crush
+rustup component add rust-analyzer
+
+[![Rust](https://img.shields.io/badge/rust-1.70%2B-blue.svg)](https://www.rust-lang.org)
+[![License](https://img.shields.io/badge/license-Apache--2.0%2FMIT-blue.svg)](LICENSE)
+
+
+*/

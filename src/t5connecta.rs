@@ -45,11 +45,11 @@ enum CloseControl {
     Kill,
     Last,
 }
+use crate::w1rcc::{Rcc, WsRc};
 use crate::w1types::{
-    AtomHandFile, Crcser, EncWis, EndCryptStuctor, HandMaker, Noncer, Randomer, Rcc, Thrasher,
+    AtomHandFile, Crcser, EncWis, EndCryptStuctor, HandMaker, Noncer, Randomer, Thrasher,
     TrickyBMaker,
 };
-use std::rc::Rc;
 /// Relative resend/fback deadline reported by [`WakeState`].
 ///
 /// `None` means there is no deadline. `Some(remaining)` is a non-negative remaining
@@ -129,7 +129,13 @@ pub struct RecvOutcome {
 }
 
 #[macro_export]
-///macro to accelerate implementation
+/// Adds inherent methods to [`WsConnection`] for the concrete algorithm type
+/// parameters.
+///
+/// This macro is used internally to define the high-level methods across several
+/// source modules. Applications normally call those methods directly and do not need
+/// to invoke the macro themselves; invoking it requires the crate-private `WsConnection`
+/// internals and is not a supported extension API.
 macro_rules! impl_ws_connection {
     ( $( $item:item )* ) => {
         impl<
@@ -310,7 +316,7 @@ impl_ws_connection! {
         )?;
         let packet = UnconfirmedPacket {
             attempts: 0,
-            payload: Rc::from(Vec::new().into_boxed_slice()),
+            payload: WsRc::from(Vec::new().into_boxed_slice()),
             is_fake: true,
         };
         let applied_p_order = self.transport_reserved_data_packet(
@@ -572,11 +578,15 @@ impl_ws_connection! {
     }
 
     /// Whether a local KILL still needs a reliable fake-data packet.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn close_request_needed(&self) -> bool {
         self.close.close_kill_needed()
     }
 
     /// Whether a local LAST still needs a reliable fake-data packet.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn close_last_needed(&self) -> bool {
         self.close.close_last_needed()
     }
@@ -758,7 +768,7 @@ impl_ws_connection! {
         real_payload_len: usize,
         packet_ctr: u64,
         is_close_request: bool,
-    ) -> Result<(SendOutcome, Rc<[u8]>), WTypeErr> {
+    ) -> Result<(SendOutcome, WsRc<[u8]>), WTypeErr> {
         let staging = WSFileSplitter {
             max_len_of_file: self.file_splitter.max_len_of_file,
             send_file: self.file_splitter.send_file.take(),
@@ -786,7 +796,7 @@ impl_ws_connection! {
                         ));
                     }
                     get_any_payload(&mut source, gate)?;
-                    captured = Some(Rc::from(gate));
+                    captured = Some(WsRc::from(gate));
                     Ok(())
                 },
             )
@@ -799,7 +809,7 @@ impl_ws_connection! {
         self.file_splitter.send_file = staging.send_file.as_ref().map(|xf| (xf.0.get(),Rcc::clone(&xf.1)));
 
         let outcome = result?;
-        let payload = captured.unwrap_or_else(|| Rc::from(Vec::new().into_boxed_slice()));
+        let payload = captured.unwrap_or_else(|| WsRc::from(Vec::new().into_boxed_slice()));
         Ok((outcome, payload))
     }
 
@@ -1069,7 +1079,7 @@ impl_ws_connection! {
     ///
     /// The queue is read-only while the packet is built. It is cleared through
     /// `WSFbackQueue::clear()` only after the transport callback accepts the packet;
-    /// build, length, or callback errors leave the batch untouched. The `Rc` handle is
+    /// build, length, or callback errors leave the batch untouched. The `WsRc` handle is
     /// cloned so the payload closure can borrow the queue without borrowing `self`
     /// while `send_any_pack` holds `&mut self`.
     fn build_fback_packet<F>(
@@ -1083,7 +1093,7 @@ impl_ws_connection! {
     where
         F: FnMut(&[u8]) -> Result<(), String>,
     {
-        let fback_queue = Rc::clone(&self.fback_queue);
+        let fback_queue = WsRc::clone(&self.fback_queue);
         let outcome = self.send_any_pack_with_flags(
             WhatSend::Fback,
             fake_mode,

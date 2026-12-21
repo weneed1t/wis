@@ -16,19 +16,19 @@ use crate::t4param::WsConnectParam;
 use crate::t5close_state::CloseState;
 use crate::t5pack_flds::MutCockSuck;
 use crate::t5recv::ParsedPacket;
+use crate::w1rcc::{Rcc, WsRc};
 use crate::w1types::{
     Crcser, EncWis, EndCryptStuctor, HandMaker, Identified, IntermediatePackets, MyRole, Noncer,
-    PackScheme, Randomer, Rcc, SymmetricKeys, Thrasher, TrickyBMaker, WisErr,
+    PackScheme, Randomer, SymmetricKeys, Thrasher, TrickyBMaker, WisErr,
 };
 use crate::w1utils::Ema;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
-use std::rc::Rc;
 
-///no cm
+/// Initial fback counter value.
 pub const FBACK_START_CTR: u64 = 1;
-///no cm
+/// Initial data-packet counter value.
 pub const DATA_START_CTR: u64 = 0;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,7 +48,7 @@ pub(crate) struct UnconfirmedPacket {
     /// Number of completed retransmission attempts.
     pub(crate) attempts: usize,
     /// Useful payload bytes; empty for fake data.
-    pub(crate) payload: Rc<[u8]>,
+    pub(crate) payload: WsRc<[u8]>,
     /// Whether the packet was sent without useful payload.
     pub(crate) is_fake: bool,
 }
@@ -64,12 +64,13 @@ pub(crate) struct NeedyParam {
     pub(crate) need_tricky: bool,
 }
 
+/// Initial generator seeds and handshake seed material for a connection.
 #[derive(Debug, PartialEq, Clone)]
-///init state for cips in Wsconnect
 pub struct Seeds {
     /// Seed for the nonce generator. Required when the packet topology has a nonce field.
     pub nonce: Option<Box<[u8]>>,
-    /// Seed for the random padding generator. Required when random initialization is enabled.
+    /// Seed for the random generator. Required when fake packets or length trimming are
+    /// enabled.
     pub random: Option<Box<[u8]>>,
     /// Seed for the user-field/trash-content generator. Required when that field is present.
     pub user_field: Option<Box<[u8]>>,
@@ -109,7 +110,11 @@ pub(crate) fn get_needy_pack_param(connect_param: &PackScheme) -> Result<NeedyPa
         },
     })
 }
-/// see method new
+/// A per-connection protocol engine.
+///
+/// See [`WsConnection::new`] for construction and `docs/API.md` for the high-level
+/// method groups. The type is synchronous: the caller owns the transport, clock, and
+/// receive buffer.
 #[derive(Clone, Debug)]
 pub struct WsConnection<
     Tnoncer: Noncer,
@@ -124,8 +129,8 @@ pub struct WsConnection<
 > {
     pub(crate) connect_param: Rcc<WsConnectParam>,
     pub(crate) tricky_byter: Option<Ttricker>,
-    pub(crate) file_splitter: WSFileSplitter,  //-
-    pub(crate) udp_queue: WSUdpLike<Rc<[u8]>>, //-
+    pub(crate) file_splitter: WSFileSplitter,    //-
+    pub(crate) udp_queue: WSUdpLike<WsRc<[u8]>>, //-
     /// Pre-allocated buffer for draining `udp_queue` without heap allocations.
     ///
     /// `WSUdpLike::get_queue` either allocates a new `Vec` (when passed `None`) or fills a
@@ -134,7 +139,7 @@ pub struct WsConnection<
     /// keeps its capacity, so repeated drains reuse the same allocation. Its capacity is
     /// initialized to `udp_queue.capacity()`
     /// (`connect_param.maximum_length_udp_queue_packages()`).
-    pub(crate) prealoc_buf_udp_queue: Vec<(u64, Rc<[u8]>)>,
+    pub(crate) prealoc_buf_udp_queue: Vec<(u64, WsRc<[u8]>)>,
     /// Queue of sent but unacknowledged data packets.
     ///
     /// The queue id is the packet counter. The element stores only retransmission
@@ -152,11 +157,11 @@ pub struct WsConnection<
     pub(crate) prealoc_buf_wait_queue: Vec<(u64, f32, UnconfirmedPacket)>,
     /// Feedback queue.
     ///
-    /// The `Rc<RefCell<_>>` handle lets `build_fback_packet` keep a read-only queue
+    /// The `WsRc<RefCell<_>>` handle lets `build_fback_packet` keep a read-only queue
     /// handle across the mutable `send_any_pack` call without cloning the queue.
     /// Access it only through `try_borrow` / `try_borrow_mut`, and reset a consumed
     /// batch through `WSFbackQueue::clear()`.
-    pub(crate) fback_queue: Rc<RefCell<WSFbackQueue<f32>>>,
+    pub(crate) fback_queue: WsRc<RefCell<WSFbackQueue<f32>>>,
     /// Whether the next fback batch must be sent without waiting for the normal hold
     /// time because a gap was detected with `instant_feedback_on_packet_loss`.
     ///
@@ -244,17 +249,19 @@ pub struct WsConnection<
 }
 
 impl_ws_connection! {
-    ///Create a new connection. `default_enc_key` is the key that will be used at the
-    /// start of the connection before the private key is initialized.
-    ///`my_role` refers to the role of the user who initiated the connection or the user
-    /// who accepted the connection. `handmaker/nonce/crc/random seed` are the initial
-    /// values for the corresponding classes (`random` is used to generate a random
-    /// packet length if this option is enabled). The `identified` field is not
-    /// strictly necessary and should not (at least not yet—perhaps this will change?)
-    /// be used to influence packet identification
-    ///when a packet arrives at the input; however, when a packet is generated within
-    /// this class (structure), the values from `identified` are automatically
-    /// included in the packet if the corresponding fields are specified.
+    /// Creates a connection with the supplied parameters, bootstrap key, role, seeds,
+    /// and identity.
+    ///
+    /// `default_enc_key` protects traffic until the handshake installs the session key.
+    /// `my_role` selects initiator or passive behavior. `seeds` must provide every
+    /// generator required by `connect_param.sheme()` and the enabled random options;
+    /// `handmaker` is always required. `identified` must match the scheme: `my_s_r_id`
+    /// is present exactly when sender/receiver fields exist, `id_conn` exactly when
+    /// `IdConnect` exists, and sender/receiver ids must differ.
+    ///
+    /// For an initiator, construction also initializes and queues the first handshake
+    /// file. Returns [`WisErr::Critical`] when validation or algorithm construction
+    /// fails.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         connect_param: &WsConnectParam,
@@ -379,7 +386,7 @@ impl_ws_connection! {
             end_key: None,
         };
 
-        let fback_queue = Rc::new(RefCell::new(
+        let fback_queue = WsRc::new(RefCell::new(
             WSFbackQueue::new(
                 pack_sheme.counter_slice_any,
                 connect_param.maximum_length_fback_queue_packages(),

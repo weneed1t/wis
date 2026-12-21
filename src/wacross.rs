@@ -20,7 +20,7 @@
 /// 3. Custom Error: Allows attaching a specific message to the error.
 ///
 /// ARGUMENTS:
-/// - $x: The value to convert (e.g., ///key, u8::MAX).
+/// - $x: The value to convert (e.g., `key`, `u8::MAX`).
 /// - $t: The target type (e.g., usize, i64).
 ///
 /// USAGE EXAMPLES:
@@ -77,7 +77,10 @@ macro_rules! checked_cast {
     }};
 }
 #[macro_export]
-///math_safe calls expect on overflow in the release build and in test scenarios
+/// Checked integer arithmetic that panics on overflow or underflow.
+///
+/// Supported operations are `add`, `sub`, and `mul`. This supports internal invariants
+/// and tests; production code should return typed errors with checked operations.
 macro_rules! math_safe {
     ($a:expr, $b:expr, add) => {
         $a.checked_add($b).expect("overflow")
@@ -92,7 +95,10 @@ macro_rules! math_safe {
        //    };
 }
 #[macro_export]
-/// wrapp math
+/// Wrapping integer arithmetic without overflow checks.
+///
+/// Supported operations are `add`, `sub`, and `mul`. This is an internal helper;
+/// production code should use checked arithmetic instead.
 macro_rules! math_wrapp {
     ($a:expr, $b:expr, add) => {
         $a.wrapping_add($b)

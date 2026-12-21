@@ -17,32 +17,32 @@ use crate::w1utils::float_to_u32_scaled;
 
 use crate::{checked_cast, w1utils};
 
-/// for WsConnectParam
+/// Randomization configuration derived from a [`WsConnectParam`].
 #[derive(Debug, PartialEq, Clone)]
 pub struct RandConfig {
-    /// for WsConnectParam
+    /// Scaled fake-packet probability (`0..=u32::MAX`), if configured.
     pub percent_fake_any_packets: Option<u32>,
-    /// for WsConnectParam
+    /// Payload-trimming maximum reduction parameter, if configured.
     pub length_trimming_range: Option<usize>,
 }
 
 impl RandConfig {
-    /// for WsConnectParam
+    /// Returns `true` when fake packets or payload trimming need a random source.
     pub fn need_use_random(&self) -> bool {
         self.percent_fake_any_packets.is_some() || self.length_trimming_range.is_some()
     }
 }
 
+/// Scheme-derived limits used to validate [`WsConnectParam`].
 #[derive(Debug, PartialEq, Clone)]
-///no cm
 pub struct NeedyParam {
-    ///no cm
+    /// Maximum packet overhead across data and fback topologies.
     pub absolute_maximal_overhead: usize,
-    ///no cm
+    /// Maximum fback packet overhead.
     pub absolute_maximal_fback_overhead: usize,
-    ///no cm
+    /// Size in bytes of the topology counter field.
     pub counter_slice_len: usize,
-    ///no cm
+    /// Size in bytes of the TTL field, when the scheme has one.
     pub ttl_slice_len: Option<usize>,
 }
 
@@ -126,12 +126,18 @@ pub struct WsConnectParam {
     ctr_max_capacity_real: u64,
     max_len_file: Option<usize>,
     intermediate_questionable_packages_queue: bool,
-    pub(super) need_use_random: RandConfig,
+    pub(crate) need_use_random: RandConfig,
 }
 
 impl WsConnectParam {
-    ///<h2>Each variable is described in detail at the beginning of this file. Open the
-    /// beginning of the file and read what is written there to avoid mistakes.
+    /// Creates and validates connection parameters.
+    ///
+    /// All timing values use caller-defined relative units and must use the same scale
+    /// as the `now` argument passed to connection methods. Queue sizes must be positive,
+    /// satisfy `fback <= unconfirmed <= udp`, and fit the selected counter field's
+    /// capacity. The fback queue must also fit its MTU-derived receive buffer.
+    /// `max_len_file` rejects `Some(0)`; `None` makes the connection splitter use its
+    /// 10 MiB fallback. See [`WsConnectParamBuilder`] for the recommended owned builder.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         scheme: PackScheme,
@@ -442,13 +448,10 @@ impl WsConnectParam {
     pub fn intermediate_questionable_packages_queue(&self) -> bool {
         self.intermediate_questionable_packages_queue
     }
-    ///  ctr_max_capacity_real shows how many unique values</br> the counter can hold
-    /// without</br>  collisions, needed for the upper limit of size,</br>
-    ///  maximum_length_udp_queue_packages,</br>
-    ///  maximum_length_queue_unconfirmed_packages,</br>
-    ///  maximum_length_fback_queue_packages,</br>
-    ///  max_num_attempts_resend_package,</br>
-    ///  intermediate_questionable_packages_queue</br>
+    /// Number of distinct counter values representable by the selected topology.
+    ///
+    /// This bounds the UDP, unconfirmed, and fback queue lengths, the resend-attempt
+    /// limit, and the optional intermediate queue.
     pub fn ctr_max_capacity_real(&self) -> u64 {
         self.ctr_max_capacity_real
     }
@@ -581,66 +584,54 @@ impl WsConnectParamBuilder {
     }
 
     // --- Setters for fields with defaults ---
-    ///maximum packet size in bytes on the network</br>
+    /// Sets the maximum packet size in bytes on the network.
     pub fn mtu(mut self, value: usize) -> Self {
         self.mtu = value;
         self
     }
-    ///instant_feedback_on_packet_loss is needed so that when packet loss is
-    /// detected,<br> fback is immediately returned with confirmed packets. For
-    /// example,<br> the recipient received packets numbered 11, 12, 13, 15, 16, and
-    /// 17.<br> and sees that packet number 15 is missing,<br>
-    ///sends fback with confirmation of receipt of 11, 12, 13, 15, 16, and 17.<br>
-    ///The sender sees that the recipient<br>
-    ///did not receive packet 15 and sends packet 15 immediately after receiving
-    /// fback.<br> If instant_feedback_on_packet_los == false,<br>
-    ///then if the sender receives confirmation of receipt of packets
-    /// 11,12,13,15,16,17,<br> it will NOT send packet 15, but will wait for the
-    /// packet confirmation timeout<br> (see the latency_increase_coefficient and
-    /// max_ms_latency documentation)<br> and only after the timeout will it resend
-    /// packet 15.<br>
+    /// Enables immediate feedback when the receiver detects a gap in packet numbers.
+    ///
+    /// With `true`, a missing packet is reported as soon as a later packet arrives, so
+    /// the sender can retransmit it without waiting for the normal resend timeout. With
+    /// `false`, the sender waits for the confirmation timeout (see
+    /// `latency_increase_coefficient` and `max_ms_latency`).
     pub fn instant_feedback_on_packet_loss(mut self, value: bool) -> Self {
         self.instant_feedback_on_packet_loss = value;
         self
     }
 
     //
-    ///After sending the packet, the sender waits for a certain amount of time X.</br>
-    ///  If no confirmation is received within the specified time X,</br>
-    ///  the waiting time X is increased by the latency_increase_coefficient coefficient.
-    /// X = X+X*latency_increase_coefficient</br>  The value of X changes dynamically
-    /// during the operation of the algorithm,</br>  and the values of max_ms_latency
-    /// and min_ms_latency</br>  limit its limits so that the sender does not wait
-    /// forever or wait for zero time. Values use caller-defined relative units.</br>
+    /// Sets the upper bound of the adaptive resend timeout.
+    ///
+    /// After sending a packet, the sender waits for an acknowledgement. If none arrives,
+    /// the wait interval grows by `latency_increase_coefficient`; `min_ms_latency` and
+    /// `max_ms_latency` bound that interval. Values use caller-defined relative units.
     pub fn max_ms_latency(mut self, value: f32) -> Self {
         self.max_ms_latency = value;
         self
     }
     //
-    ///After sending the packet, the sender waits for a certain amount of time X.</br>
-    ///  If no confirmation is received within the specified time X,</br>
-    ///  the waiting time X is increased by the latency_increase_coefficient coefficient.
-    /// X = X+X*latency_increase_coefficient</br>  The value of X changes dynamically
-    /// during the operation of the algorithm,</br>  and the values of max_ms_latency
-    /// and min_ms_latency</br>  limit its limits so that the sender does not wait
-    /// forever or wait for zero time. Values use caller-defined relative units.</br>
+    /// Sets the lower bound of the adaptive resend timeout.
+    ///
+    /// See [`Self::max_ms_latency`] for the timeout growth rule. Values use
+    /// caller-defined relative units.
     pub fn min_ms_latency(mut self, value: f32) -> Self {
         self.min_ms_latency = value;
         self
     }
-    ///see description max_ms_latency ^^^ +</br></br>
-    /// initial latency must be between max_ms_latency: f32 and min_ms_latency: f32,</br>
-    /// Values use caller-defined relative units.</br>
+    /// Sets the initial resend timeout.
+    ///
+    /// Must lie between `min_ms_latency` and `max_ms_latency`. Values use
+    /// caller-defined relative units.
     pub fn start_ms_latency(mut self, value: f32) -> Self {
         self.start_ms_latency = value;
         self
     }
     //
-    ///see description max_ms_latency ^^^+</br></br>
-    ///  if confirmation of the packet has not arrived within the waiting time X,</br>
-    ///  the packet is sent again,</br>
-    ///  and the waiting time for confirmation of this packet is set to this value</br>
-    /// 1.0 >= latency_increase_coefficient >0
+    /// Sets the resend-timeout growth multiplier.
+    ///
+    /// The next timeout is `current + current * coefficient`; valid values are in
+    /// `(0.0, 1.0]`. See [`Self::max_ms_latency`].
     pub fn latency_increase_coefficient(mut self, value: f32) -> Self {
         self.latency_increase_coefficient = value;
         self
@@ -669,65 +660,45 @@ impl WsConnectParamBuilder {
 
     // --- Setters for fields without defaults (must be called) ---
 
-    ///The maximum_length_udp_queue_packages value is used in the WSUdpLike class.</br>
-    ///  For more details, see the WSUdpLike API. In short,</br>
-    ///  WSUdpLike is needed to restore the sequence of packets</br>
-    ///  if some packets arrived out of order/were duplicated/or to wait for lost
-    /// packets.</br>  Ideally, maximum_length_udp_queue_packages should be greater
-    /// than or equal to maximum_length_queue_unconfirmed_package.</br>
-    ///  This is because if maximum_length_queue_unconfirmed_package is larger,</br>
-    ///  a situation may arise where the WSUdpLike queue overflows and valid packets are
-    /// rejected.</br>  This will lead to an increase in network load.</br>
-    /// <h4>The maximum value of this field is limited by the maximum capacity of the
-    /// field from the PackTopology structure:  (field counter).</h4>
+    /// Sets the capacity of the UDP-like reordering queue.
+    ///
+    /// `WSUdpLike` restores packet order, detects duplicates, and waits for missing
+    /// packets. The value must be positive, at most the topology's counter capacity,
+    /// and at least `maximum_length_queue_unconfirmed_packages`. A queue that is too
+    /// small rejects valid packets and increases retransmissions.
     pub fn maximum_length_udp_queue_packages(mut self, value: usize) -> Self {
         self.maximum_length_udp_queue_packages = Some(value);
         self
     }
     //
-    ///maximum_length_fback_queue_packages is a value used in WSFbackQueue.</br>
-    ///  For more information, see WSFbackQueue API. Brief information.</br>
-    /// When a node receives a packet, it must send a confirmation, analogous to an ACK
-    /// packet in TCP.</br>  In this algorithm, it is called “fback”.</br>
-    ///  The fback acknowledgment packet contains the numbers of the packet counters that
-    /// were received.</br>  The maximum number of counters is determined by
-    /// maximum_length_fback_queue_packages. However,</br>  the fback packet must fit
-    /// entirely within the network MTU.</br>  If the calculated size in bytes of the
-    /// fback packet does not fit within the MTU,</br>
-    ///  maximum_length_fback_queue_packages will be forcibly reduced when the instance is
-    /// created.  </br> <h4>The maximum value of this field is limited by the maximum
-    /// capacity of the field from the PackTopology structure:  (field counter +
-    /// length field, if such a field exists; if it does not exist, then the packet length
-    /// is limited only by the MTU).</h4>
+    /// Sets the maximum number of counter values carried by one fback packet.
+    ///
+    /// The fback queue stores counters that must be acknowledged. Its length must be
+    /// positive, at most the topology's counter capacity, and no greater than
+    /// `maximum_length_queue_unconfirmed_packages`. It is also limited by the fback
+    /// receive buffer that fits in `mtu`; `build` returns an error when the value is too
+    /// large instead of silently reducing it.
     pub fn maximum_length_fback_queue_packages(mut self, value: usize) -> Self {
         self.maximum_length_fback_queue_packages = Some(value);
         self
     }
-    ///maximum_length_queue_unconfirmed_packages is required for use in WSWaitQueue.
-    /// </br>  For complete information, see the WSWaitQueue API.</br></br>
-    ///  In short, when the sender sends a packet, in addition to sending it,</br>
-    ///  this packet is sent to storage in WSWaitQueue. When the sender receives the fback
-    /// packet,</br>  it deletes all packets from fback that are in WSWaitQueue.</br>
-    ///  Periodically, the sender checks WSWaitQueue for packets with expired confirmation
-    /// times and resends them.</br>  It is recommended that
-    /// maximum_length_queue_unconfirmed_packages be</br>  three times larger than
-    /// maximum_length_fback_queue_packages.</br> This is a recommendation, not a
-    /// mandatory value, and it depends on the parameters and properties of the external
-    /// environment.</br></br>  Logically, packets can be divided into:</br>
-    ///#### 1 those that are still in transit from the sender to the recipient.
-    ///#### 2 those that have been received and are stored in fback.
-    ///#### 3 those that have been sent to fback from the recipient to the sender to confirm receipt.</br></br>
-    /// <h4>The maximum value of this field is limited by the maximum capacit
+    /// Sets the capacity of the unconfirmed-sent-packet queue.
+    ///
+    /// `WSWaitQueue` holds packets awaiting acknowledgement and drives resends. The value
+    /// must be positive, at most the topology's counter capacity, at least
+    /// `maximum_length_fback_queue_packages`, and no greater than
+    /// `maximum_length_udp_queue_packages`. Three times the fback capacity is a common
+    /// starting point, not a hard requirement.
     pub fn maximum_length_queue_unconfirmed_packages(mut self, value: usize) -> Self {
         self.maximum_length_queue_unconfirmed_packages = Some(value);
         self
     }
     //
-    ///If confirmation of the packet has not been received,</br>
-    ///  it is sent again. If confirmation of the packet is not received several</br>
-    ///  times in a row, the connection is terminated. If the number of attempts</br>
-    ///  to send the packet equals max_num_attempts_resend_package,</br>
-    ///  the connection is terminated.</br>
+    /// Sets the maximum number of sends attempted for one packet.
+    ///
+    /// When the attempts limit is reached without acknowledgement, the connection is
+    /// killed and the resend path returns an error. The value must be positive and no
+    /// greater than the topology's counter capacity.
     pub fn max_num_attempts_resend_package(mut self, value: usize) -> Self {
         self.max_num_attempts_resend_package = Some(value);
         self
@@ -735,49 +706,35 @@ impl WsConnectParamBuilder {
 
     // --- Setters for optional fields (default = None) ---
     //
-    ///ttl is a standard field for TTL (Time To Live) Internet protocol algorithms.</br>
-    ///  The first u64 is the maximum number that the counter can accept; if it is
-    /// greater</br>  , the packet is considered incorrect. The second u64 is the
-    /// starting ttl,</br>  which is set for the packet by its sender and must always
-    /// be less than the first usize.</br>  The third i64 is the price of passing the
-    /// packet through the node. In normal networks,</br>  when a packet passes
-    /// through a node, its TTL is reduced by -1.</br>  If the third i64 is negative,
-    /// the TTL counter will be reduced by this number</br>  . If the third i64 is
-    /// positive,</br>  the TTL counter value will be increased by this number.</br>
-    ///  I don't know in what situations you need to increase it,</br>
-    ///  but it may be necessary.</br>
-    ///  Carefully study the basics of Internet networks so you don't do anything stupid
-    /// ;)</br> <h4>The maximum value of this field is limited by the maximum capacity
-    /// of the field from the PackTopology structure:  (ttl).</h4>
+    /// Sets the TTL policy for topologies that contain a TTL field.
+    ///
+    /// [`Ttl::new`] defines the maximum accepted value, the starting value, the per-hop
+    /// edit, and whether values above the maximum are pruned or rejected. TTL must be
+    /// `Some` exactly when the selected topology has a TTL field. The maximum value must
+    /// fit the topology's TTL field.
     pub fn ttl_max_start_cost(mut self, value: Ttl) -> Self {
         self.ttl_max_start_cost = Some(value);
         self
     }
     //
-    ///percent_fake_any_packets can be in  0 > && <= 1.0.
-    ///  It is needed so that the protocol sends fake packets to make it difficult for
-    /// traffic censorship  tools to detect them. When creating a useful packet,
-    /// there is a chance that a packet of  junk  will appear with the
+    /// Sets the probability of emitting a fake packet instead of a useful one.
+    ///
+    /// `None` disables fake packets. `Some(value)` requires `value` in `(0.0, 1.0]`;
+    /// the value is stored internally as a scaled `u32`. Fake packets use the same
+    /// topology and encryption path, but carry no file payload. This option also
+    /// requires a random seed in `Seeds`.
     pub fn percent_fake_any_packets(mut self, value: Option<f32>) -> Self {
         self.percent_fake_any_packets = value;
         self
     }
 
-    /*
-    ///length_trimming_range is needed to randomize the length to which packets
-    /// will be cut,<br><br>  for example, file length = 1000 bytes, your network's
-    /// MTU = 100 bytes,<br>  the packet's working fields occupy 20 bytes, then to
-    /// transfer the file,<br>  you need 12 full packets of 100 bytes (20 bytes of
-    /// service bytes  + 80 useful bytes)<br>  and 1 packet of 60 bytes (20 service
-    /// bytes + 40 useful bytes).<br>  If the value of length_trimming_range
-    /// Some(1.0>= x > 0.0) is,<br>  for example, 0.3, then the packet length will not
-    /// be 100 bytes,<br>  but 100-20 (MTU - minimum packet size) * 0.3 = 24.<br>
-    ///  Each packet will have a length from 20+24 to MTU.<br>
-     */
-    ///Fuck, I'm sick of thinking about how this number will be used,<br>
-    ///since fucking Rust doesn't have normal, fast, safe f32-to-usize conversions.<br><br>
+    /// Sets the maximum random payload-length reduction.
     ///
-    ///### HOW EXACTLY THIS NUMBER WILL WORK, SEE w1utils.rs::fuck_coeff_of_rand_pack_trim
+    /// `None` disables length trimming. `Some(value)` requires `1 <= value <= mtu` and
+    /// requires a random seed in `Seeds`. The serializer derives a per-packet length in
+    /// the range from the topology minimum to `mtu` using the random input and this
+    /// range; see [`crate::deep::w1utils::fuck_coeff_of_rand_pack_trim`] for the exact
+    /// adjustment rule. The final length is clamped to `1..=mtu`.
     pub fn length_trimming_range(mut self, value: Option<usize>) -> Self {
         self.length_trimming_range = value;
         self
@@ -820,7 +777,12 @@ impl WsConnectParamBuilder {
         self.intermediate_questionable_packages_queue = intermediate_questionable_packages_queue;
         self
     }
-    /// Special handling for max_len_file (default is Some(...))
+    /// Sets the maximum incoming and outgoing file size.
+    ///
+    /// The default is `Some(10 * 1024 * 1024)`. `Some(0)` is rejected by `build`.
+    /// `None` stores no explicit parameter limit, but a live connection still applies
+    /// [`crate::deep::t3files_m::WSFileSplitter::DEFAULT_MAX_RECV_FILE_SIZE`] (10 MiB)
+    /// in its splitter, so `None` does not disable the limit for network traffic.
     pub fn max_len_file(mut self, value: Option<usize>) -> Self {
         self.max_len_file = Some(value);
         self

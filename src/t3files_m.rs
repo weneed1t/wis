@@ -8,7 +8,7 @@
 #![forbid(clippy::todo)]
 #![forbid(clippy::float_cmp)]
 #![forbid(unsafe_code)]
-use crate::w1types::Rcc;
+use crate::w1rcc::Rcc;
 use crate::{checked_cast, w1utils};
 
 const FILE_HEAD_LEN: usize = 9;
@@ -143,15 +143,15 @@ pub struct WSFileSplitter {
 }
 
 impl WSFileSplitter {
-    /// Fallback file-size limit used by [`WSFileSplitter::new_for_network`] when
-    /// the connection parameters leave `max_len_file` unset.
+    /// Fallback file-size limit used by [`WSFileSplitter::new`] when the
+    /// connection parameters leave `max_len_file` unset.
     pub const DEFAULT_MAX_RECV_FILE_SIZE: usize = 10 * 1024 * 1024;
 
     /// Creates a splitter for a network connection.
     ///
-    /// Unlike [`WSFileSplitter::new`], `None` does not disable the limit: the
-    /// connection gets [`Self::DEFAULT_MAX_RECV_FILE_SIZE`] instead. This keeps a
-    /// peer from growing reassembly memory without bound.
+    /// `None` does not disable the limit: the splitter uses
+    /// [`Self::DEFAULT_MAX_RECV_FILE_SIZE`] instead. This keeps a peer from growing
+    /// reassembly memory without bound.
     pub fn new(max_len_of_file: Option<usize>) -> Result<Self, String> {
         Self::new_hidden(max_len_of_file.or(Some(Self::DEFAULT_MAX_RECV_FILE_SIZE)))
     }
@@ -279,10 +279,12 @@ impl WSFileSplitter {
         cursor.len_of_head > 0 && !Self::cursor_is_complete(cursor)
     }
 
-    /// Write a new file get a file, Rc<Vec<u8>> Rc is used to minimize the overhead of
-    ///  copying data to a new vector. Only one file can be in the WSFileSplitter
-    /// structure  at a time. To find out if a file is in the structure, call
-    /// remaining_len_of_rc_file(&self).
+    /// Queues one outgoing file for splitting.
+    ///
+    /// `Rcc<Box<[u8]>>` is used to avoid copying the file body. Only one file can be
+    /// active in a `WSFileSplitter` at a time; use `remaining_len_of_send_file` to
+    /// check whether the previous file is still pending. Empty files and files larger
+    /// than the configured limit are rejected.
     pub fn write_new_rc_file(&mut self, rc_file: Rcc<Box<[u8]>>) -> Result<(), String> {
         if self.send_file.is_some() {
             return Err("WSFileSplitter already has an unprocessed file ".to_string());
@@ -348,29 +350,18 @@ impl WSFileSplitter {
         Ok(())
     }
 
-    ///file_to_slices accepts multiple slices of varying lengths and copies file data
-    /// into them.  IMPORTANT: file_to_slices DOES NOT MARK THE SEQUENCE OF SLICES IN
-    /// ANY WAY!  THE ORDER IN WHICH THE SLICES WERE TRANSFERRED
-    ///  IS THE ORDER IN WHICH THEY MUST BE RECEIVED IN slices_to_file!.
+    /// Copies the next bytes of the active outgoing file into `slice`.
     ///
-    ///Note that slices can be of any length.
-    ///  If a slice is shorter than the file or the remaining part of the file,
-    ///  the remaining end of the slice will be filled with zeros.
-    ///  To calculate the slice length more optimally,
-    ///  you can find out the size of the remaining bytes by calling
-    /// remaining_len_of_rc_file($self).
-    ///
-    ///  If the file bytes in the structure have ended, and
-    /// remaining_len_of_rc_file($self) == None,  then the structure can accept the
-    /// next file in write_new_rc_file(). This function returns -> Option<usize>
-    /// because it involves remaining_len_of_rc_file($self) internally, so if
-    /// file_to_slices() == None, it means the file is finished.
+    /// Returns `Ok(Some(remaining))` while file bytes remain, or `Ok(None)` when the
+    /// file has just been completed. If `slice` is longer than the remaining file, the
+    /// unused tail is filled with zeros. Use `remaining_len_of_send_file` to size the
+    /// slice before calling.
     ///
     /// The read is transactional: this method snapshots `Drain::strong` into
-    /// `Drain::weak` and advances only the weak cursor. Call [`Self::commit_send`]
-    /// after the transport accepts a real packet, or [`Self::abort_send`] after a
-    /// fake packet or an error. Calling this method again before commit/abort returns
-    /// an error; this prevents a double read from silently consuming file bytes twice.
+    /// `Drain::weak` and advances only the weak cursor. The connection commits the read
+    /// after the transport accepts a real packet, or aborts it after a fake packet or an
+    /// error. Calling this method again before commit/abort returns an error; this
+    /// prevents a double read from silently consuming file bytes twice.
     ///
     /// An `Err` means the send-side bookkeeping is inconsistent. The splitter
     /// must not be reused after such an error.
@@ -581,9 +572,9 @@ impl WSFileSplitter {
     /// has an explicit resynchronization strategy.
     ///
     /// The read is transactional: this method snapshot-advances `Drain::weak` and
-    /// leaves it pending. Call [`Self::commit_recv`] after a successful return, or
-    /// [`Self::abort_recv`] if the bytes will be replayed. A second call before
-    /// commit/abort returns an error; this prevents a double read.
+    /// leaves it pending. The connection commits the read after a successful return, or
+    /// aborts it if the bytes will be replayed. A second call before commit/abort returns
+    /// an error; this prevents a double read.
     ///
     /// # Error contract
     ///

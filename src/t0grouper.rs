@@ -5,6 +5,7 @@
 #![forbid(clippy::integer_division)]
 #![forbid(clippy::expect_used)]
 #![forbid(clippy::unreachable)]
+#![forbid(clippy::panic)]
 #![forbid(clippy::todo)]
 #![forbid(clippy::float_cmp)]
 #![forbid(unsafe_code)]

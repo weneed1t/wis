@@ -161,29 +161,21 @@ pub fn set_tricky_byte(
     ))
 }
 
-/// computes and validates the header crc checksum using a user-provided crc function
-/// takes mutable packet data, packet topology, and a crc function: (&[u8], &mut [u8]) ->
-/// Result<(), String> the header is defined as bytes from start of packet to
-/// encrypt_start_pos (before encrypted data) returns Ok(true) if checksum matches,
-/// Ok(false) if mismatch, Err if configuration or validation fails if head_crc_slice is
-/// not defined in topology, returns error ensures crc field length does not exceed
-/// MAXIMAL_CRC_LEN (32 bytes), otherwise returns error before computing crc, the crc
-/// field in the header is zeroed to prevent self-inclusion in calculation
-/// uses a temporary buffer (twice MAXIMAL_CRC_LEN) to store:
-/// - current crc value (from packet) in first half
-/// - recalculated crc value in second half
+/// Computes or validates the header CRC checksum using a caller-provided CRC function.
 ///
-/// compares both to determine integrity
-/// warning: calling this function twice on corrupted data may yield false positive on
-/// second call because the first call may overwrite the crc field with correct value —
-/// always validate result on first invocation intended for use in unreliable channels
-/// where header integrity must be verified independently of payload
-/// ---------------------------------------------------------------------------------
-/// #addition, to the previous fart, a new behavior has been added to set_get_head_crc,
-/// #repeated generation of crc only if create_new_crc_summ == true,
-/// #if create_new_crc_summ == false, the crc value does not change and
-/// #repeated checking with incorrect chc will give Ok(false).
-/// #this change was accepted during the discussion about dangerous behavior
+/// The header spans `0..encrypt_start_pos` (the bytes before the encrypted payload).
+/// The CRC field itself is temporarily zeroed so it is not included in its own
+/// calculation. The function returns:
+/// - `Ok(true)` when the stored CRC matches the computed CRC;
+/// - `Ok(false)` when they differ;
+/// - `Err(WTypeErr::CompileFieldsErr)` when the topology has no `HeadCRC` field;
+/// - `Err(WTypeErr::LenSizeErr)` when the packet or CRC field is too short or the CRC
+///   length exceeds [`crate::deep::t0pology::MAXIMAL_CRC_LEN`].
+///
+/// When `create_new_crc_summ` is `true`, the newly computed CRC is written into the
+/// packet. When it is `false`, the stored CRC is left unchanged and only compared.
+/// Validation should use `false`; repeated validation on corrupted data then cannot
+/// overwrite the original value with a newly generated one.
 pub fn set_get_head_crc<F>(
     create_new_crc_summ: bool,
     pack: &mut [u8],

@@ -76,6 +76,7 @@ impl CloseState {
     }
 
     /// Whether the local KILL was demoted to an ordinary reliable packet.
+    #[cfg(test)]
     pub(crate) fn local_kill_demoted(&self) -> bool {
         self.local_kill_demoted
     }
@@ -86,6 +87,7 @@ impl CloseState {
     }
 
     /// Whether the local LAST was acknowledged by an fback.
+    #[cfg(test)]
     pub(crate) fn local_last_acked(&self) -> bool {
         self.local_last_acked
     }
@@ -136,6 +138,7 @@ impl CloseState {
     }
 
     /// Absolute end of the terminal fback window.
+    #[cfg(test)]
     pub(crate) fn terminal_ack_until(&self) -> Option<f32> {
         self.terminal_ack_until
     }

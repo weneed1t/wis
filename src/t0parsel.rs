@@ -1,8 +1,14 @@
-//! wire format codec for "wis:" messages.
+//! Wire-format codec for `wis:` messages.
 //!
-//! supports f64, u64, string, bytes, single byte, and bool.
-//! all numeric types use big-endian hex representation.
-//! all errors are returned as static string slices.
+//! The grammar is `wis:name@type_value;name@type_value;...`. Supported types are
+//! `ff` (f64, exactly 16 hex chars), `uu` (u64, 1-8 bytes of even-length hex),
+//! `ss` (non-empty UTF-8 string as even-length hex), `bb` (non-empty bytes as
+//! even-length hex), `b` (one byte as exactly 2 hex chars), and `t` (`true` or
+//! `false`). Numeric values use big-endian hex representation. Field names must be
+//! unique; empty segments between semicolons are ignored by
+//! [`crate::deep::t0parsel::Codec::parse`].
+//!
+//! All errors are returned as descriptive `String` values.
 #![forbid(clippy::indexing_slicing)]
 #![forbid(clippy::unwrap_used)]
 #![forbid(clippy::as_conversions)]
@@ -35,11 +41,11 @@ pub enum Value {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-/// a named field with its value.
+/// A named field with its decoded value.
 pub struct Field {
-    ///
+    /// Field name; must be non-empty and unique within a message.
     pub name: String,
-    ///
+    /// Decoded field value.
     pub value: Value,
 }
 

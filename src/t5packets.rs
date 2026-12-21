@@ -21,7 +21,7 @@ use crate::t4param::WsConnectParam;
 use crate::t5conn_new::*;
 use crate::t5pack_flds::MutCockSuck;
 use crate::w1types::{
-    Crcser, EncWis, EndCryptStuctor, HandMaker, Identified, Noncer, Randomer, Rcc, Thrasher,
+    Crcser, EncWis, EndCryptStuctor, HandMaker, Identified, Noncer, Randomer, Thrasher,
     TrickyBMaker,
 };
 
@@ -521,6 +521,7 @@ where
 impl_ws_connection! {
 
     /// Return the payload bytes available in one real data packet.
+    #[cfg(test)]
     pub(crate) fn data_free_payload_zone(&self) -> Result<usize, WTypeErr> {
         let cp = self.connect_param();
         free_payload_zone(cp.mtu(), cp.sheme().data_max_minimal_len())
@@ -718,7 +719,7 @@ impl_ws_connection! {
 
     fn get_send_plan(
         &mut self,
-        cp: &Rcc<WsConnectParam>,
+        cp: &WsConnectParam,
         pack_ctr: u64,
         what_should_send: WhatSend,
 

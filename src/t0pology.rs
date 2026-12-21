@@ -146,7 +146,7 @@ impl PackTopology {
     /// processed in order — their position determines layout in the packet    ]
     /// [duplicate fields are rejected; all length validations are enforced (e.g., max 8
     /// bytes for ids, counters)   ] [the final packet layout is: [header fields][head
-    /// byte][encrypted user data][tag]   ] [head byte (1 byte) is fixed and marks
+    /// byte]\[encrypted user data\]\[tag\]   ] [head byte (1 byte) is fixed and marks
     /// transition to encrypted section, not exposed in public fields    ] [validation
     /// ensures consistent configuration: tcp_mode requires Len, missing data_save
     /// requires CRC, etc.   ] [all possible fields are defined in enum PackFields and
@@ -650,8 +650,8 @@ impl PackTopology {
     ///
     /// # examples
     /// ```
-    /// # use wis::t0pology::PackTopology;
-    /// # use wis::t0pology::PackFields;
+    /// # use wis::deep::t0pology::PackTopology;
+    /// # use wis::deep::t0pology::PackFields;
     /// let topo1 = PackTopology::new(16, &[PackFields::Len(4),PackFields::UserField(32),PackFields::Counter(8),PackFields::IdSender(6),PackFields::IdReceiver(6),PackFields::UserField(10),PackFields::HeadCRC(4),PackFields::UserField(1),PackFields::Nonce(8),PackFields::TTL(3),PackFields::UserField(3),PackFields::IdConnect(7)], true, false).unwrap();
     /// let topo2 = PackTopology::new(16, &[PackFields::IdConnect(7),PackFields::Counter(8),PackFields::UserField(100),PackFields::HeadCRC(4),PackFields::IdReceiver(6),PackFields::TTL(3),PackFields::Len(4),PackFields::Nonce(8),PackFields::IdSender(6),], true, false).unwrap();
     /// assert!(topo1.is_proto_equal(&topo2));

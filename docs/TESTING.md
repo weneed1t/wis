@@ -4,7 +4,7 @@ This document explains how to run the Wis test suites, how to verify results, an
 
 ## 1. Test layout
 
-- `src/tests/` contains unit and integration tests for packet topology, field encoding, queues, file splitter, connection construction, send paths, receive/auth commit paths, TTL, close state, timing, key swap, randomness, and handshake validation.
+- `src/tests/` contains unit and integration tests for packet topology, field encoding, queues, file splitter, connection construction, send paths, receive/auth commit paths, TTL, close state, timing, key swap, randomness, handshake validation, `wis:` configuration parsing/serialization (`t0config_test`), and the high-level `parse_packet_with_scheme` wrapper (`t5pack_scheme_parse_test`). The validation helper self-tests live in `src/lib.rs` (`api_layer_tests`).
 - `src/tests_finall/` contains the final black-box matrix:
   - `matrix_*_test.rs` and support modules for public connection contracts and invariants;
   - `mesh256_spec.rs` — full/smoke world specification, paths, handlers, topology variants, identities, seeds, and tricky-byte maker;
@@ -20,11 +20,29 @@ Run commands from the repository root (`/mntssd/langs/_all_rust/wis` in the deve
 ### Normal suite
 
 ```sh
-cargo check --tests
+cargo fmt --all -- --check
+cargo check --all-targets
+cargo clippy --all-targets
 cargo test --lib
+cargo test --doc
+cargo doc --no-deps
 ```
 
-The normal suite includes the mesh256 setup/contract, smoke, reverse-path, and topology-variant tests; the three large mesh256 tests are ignored. On the last verified full run in this repository, `cargo test --lib` reported **798 passed, 0 failed, 3 ignored**. Treat any failure as a regression and inspect it before running the long matrix.
+The normal suite includes the mesh256 setup/contract, smoke, reverse-path, and topology-variant tests; the three large mesh256 tests are ignored. On the last verified full run in this repository, `cargo test --lib` reported **833 passed, 0 failed, 3 ignored**, and `cargo test --doc` reported **4 passed**. Treat any failure as a regression and inspect it before running the long matrix.
+
+### Ownership feature checks (`Arc` vs `Rc`)
+
+Run the suite in both compile-time ownership modes and audit the production source boundary:
+
+```sh
+# Default/--features arc selects WsArc; --features rc selects WsRc.
+cargo check --all-targets --features rc
+cargo clippy --all-targets --features rc
+cargo test --lib --features rc
+scripts/check_no_raw_arc_rc.sh
+```
+
+The last verified `--features rc` run also reported **833 passed, 0 failed, 3 ignored**. The two features are mutually exclusive; enabling both must fail with the `compile_error!` in `src/w1rcc.rs`. The source audit allows raw `Arc`/`Rc` tokens only in `src/w1rcc.rs` and test sources (`src/tests*`). Tests themselves retain their existing raw `Arc`/`Rc` fixtures where needed (for example the threaded mesh harness), so both modes exercise the unchanged test logic.
 
 ### Mesh256 smoke and contract tests
 
@@ -127,7 +145,7 @@ Impairments are applied **only when a packet is created** (source-side network m
 
 The mesh256 harness is deliberately driven through real production APIs, not test replacements:
 
-- `get_all_pub_info_of_package` for public metadata/TTL/CRC parsing;
+- `get_all_pub_info_of_package` (`wis::deep::t5pack_flds`) for public metadata/TTL/CRC parsing. Relays use this raw path because they need the mutable packet for forwarding; the high-level `parse_packet_with_scheme` convenience wrapper is covered separately by `src/tests/t5pack_scheme_parse_test.rs` (one-pack, group-pack selection, CRC/TTL forwarding, no-tricky groups, short packets, and unpopulated selector slots);
 - `PackScheme` / `GroupTopology` selection and `tricky_position` / `get_from_u8`;
 - `WsConnection::recv_data`, `send_data`, `send_resending`, `send_fback`, `next_wake_in`, `get_files`, `kill`, `poll_close`, `is_closed`, and status getters;
 - production TTL and head-CRC field helpers (`Ttl`, `set_ttl`, `set_get_head_crc`);
@@ -224,18 +242,17 @@ Timings are hardware- and toolchain-dependent; use them as a sanity check, not a
 
 After changing protocol code, queues, topology handling, close behavior, or the mesh harness:
 
-1. `cargo check --tests` — compile all test targets.
-2. `cargo test --lib` — no failed tests; only the 3 intentionally ignored full-size mesh tests should be skipped.
-3. `cargo test --lib tests_finall::mesh256_` — all smoke/contract tests pass.
-4. Run `mesh256_full_single_profile -- --ignored --nocapture` — validates the full 800-node harness once.
-5. If the change affects delivery, TTL, corruption, queues, close, topology variants, or network scheduling, run `mesh256_full_256_profiles -- --ignored --nocapture` (or in release mode only if you intentionally want a different performance profile) and verify the progress JSON ends with `state: "finished"`, 256/256 passed, `failed: 0`, and empty `failures`.
-
-Optional quality checks (not substitutes for the matrix):
-
-```sh
-cargo doc --no-deps
-cargo clippy --all-targets
-```
+1. `cargo fmt --all -- --check` — formatting check.
+2. `cargo check --all-targets` — compile all targets.
+3. `cargo clippy --all-targets` — lint check.
+4. `cargo test --lib` — no failed tests; only the 3 intentionally ignored full-size mesh tests should be skipped.
+5. `cargo check --all-targets --features rc`, `cargo clippy --all-targets --features rc`, and `cargo test --lib --features rc` — verify the `Rc`-selected ownership mode.
+6. `scripts/check_no_raw_arc_rc.sh` — verify raw `Arc`/`Rc` use stays confined to `src/w1rcc.rs` and tests.
+7. `cargo test --doc` — all documentation tests pass.
+8. `cargo doc --no-deps` — rustdoc builds without warnings.
+9. `cargo test --lib tests_finall::mesh256_` — all smoke/contract tests pass.
+10. Run `mesh256_full_single_profile -- --ignored --nocapture` — validates the full 800-node harness once.
+11. If the change affects delivery, TTL, corruption, queues, close, topology variants, or network scheduling, run `mesh256_full_256_profiles -- --ignored --nocapture` (or in release mode only if you intentionally want a different performance profile) and verify the progress JSON ends with `state: "finished"`, 256/256 passed, `failed: 0`, and empty `failures`.
 
 Use `cargo test --lib <test_name> -- --nocapture` for a focused failing test and inspect stderr/stdout; the full matrix prints one line per completed profile with worker, seconds, ticks, files, bytes, and stats.
 
@@ -246,6 +263,7 @@ The mesh256 suite is strong protocol coverage, but it is not proof of universal 
 - The network is simulated: no real sockets, packet fragmentation at the IP layer, kernel scheduling, or wall-clock jitter.
 - The clock is virtual and deterministic; real applications must choose monotonic time units and handle stalls/latency spikes.
 - Test crypto/handshake/random implementations are deterministic fixtures, not production algorithms.
+- `hand_maker_tester` / `validate_handshake_contract` checks only the legacy `HandMaker` smoke contract with identical seeds on both sides and has a 100,000-step panic guard. The stronger `wis::validation::validate_handshake` covers independent role seeds, declared lengths, malformed/truncated/modified/replayed files, wrong-side sends, and typed errors, but neither helper is a security proof. See [HANDSHAKE.md](HANDSHAKE.md#8-testing-your-handshake). Other `wis::validation` helpers cover `EndCryptStuctor`, `Noncer`, `Crcser`, `Randomer`, `Thrasher`, `TrickyBMaker`, and `EncWis`.
 - Each profile uses a fixed seed; it is reproducible coverage, not an exhaustive sample over all random networks.
 - Impairments cover `0/1/5/20` values on four axes; they do not cover all possible failure patterns (for example, arbitrary loss rates, adversarial packet crafting, long-running soak memory behavior, or power-cycle/restart scenarios).
 - Full-size runs are intentionally separate (`#[ignore]`) and must be scheduled explicitly after relevant changes.
