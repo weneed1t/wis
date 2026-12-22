@@ -145,7 +145,8 @@ pub struct Ttl {
 impl Ttl {
     /// Creates and validates a TTL policy.
     ///
-    /// Requires `max > start > 0` and `edit != 0`.
+    /// Requires `max > start > 0` and `edit != 0`. Any nonzero `i64` edit is
+    /// supported, including `i64::MIN`.
     pub fn new(max: u64, edit: i64, start: u64, forced_pruning: bool) -> Result<Self, String> {
         if max == 0 {
             return Err("max == 0".to_string());
@@ -493,6 +494,19 @@ impl WTypeErr {
         .clone()
     }
 }
+
+impl std::fmt::Display for WTypeErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LenSizeErr(message) => write!(f, "length/size error: {message}"),
+            Self::CompileFieldsErr(message) => write!(f, "compile fields error: {message}"),
+            Self::PackageDamaged(message) => write!(f, "package damaged: {message}"),
+            Self::WorkTimeErr(message) => write!(f, "work time error: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for WTypeErr {}
 
 impl PartialEq for WTypeErr {
     fn eq(&self, other: &Self) -> bool {

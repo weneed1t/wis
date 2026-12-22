@@ -30,6 +30,7 @@ use crate::w1types::{
     PackType, Randomer, Thrasher, TrickyBMaker, WSQueueState, WTypeErr, WisErr,
 };
 use std::borrow::Cow;
+use std::cell::{RefCell, RefMut};
 
 /// Storage for one packet's mutable bytes.
 ///
@@ -152,6 +153,24 @@ fn map_wis_err(context: &str, error: WisErr<String, String>) -> WTypeErr {
     }
 }
 
+/// Acquire the fback queue before any receive queue commit, preserving the
+/// borrow-failure mapping of the former separate read and write borrows.
+fn try_borrow_fback_for_push<'a>(
+    handle: &'a WsRc<RefCell<WSFbackQueue<f32>>>,
+) -> Result<RefMut<'a, WSFbackQueue<f32>>, WTypeErr> {
+    match handle.try_borrow_mut() {
+        Ok(queue) => Ok(queue),
+        Err(_) => {
+            let message = if handle.try_borrow().is_err() {
+                "unreal state fback_queue.try_borrow().map_err is borrow "
+            } else {
+                "unreal state fback_queue.try_borrow_mut().push is borrow "
+            };
+            Err(WTypeErr::WorkTimeErr(message.to_string()))
+        },
+    }
+}
+
 /// Convert a protocol data counter into a consecutive reorder-queue slot.
 ///
 /// Data counters advance by two because the low bit is carried inside the compact
@@ -161,6 +180,23 @@ fn data_counter_to_reorder_slot(counter: u64) -> Result<u64, WTypeErr> {
     counter
         .checked_shr(1)
         .ok_or_else(|| WTypeErr::WorkTimeErr("data counter shift by one failed".to_string()))
+}
+
+/// Extract the data payload region and apply NEDT trimming when requested.
+fn try_get_useful_data_payload<'a>(
+    pack: &'a [u8],
+    topology: &PackTopology,
+    head: HeadByteStruct,
+) -> Result<&'a [u8], WTypeErr> {
+    let payload = t1fields::payload_sls(pack, topology)?;
+    if head.need_trim() {
+        let len = crate::w1utils::pad_trim(payload);
+        payload
+            .get(..len)
+            .ok_or_else(|| WTypeErr::LenSizeErr("NEDT trim returned an invalid length".to_string()))
+    } else {
+        Ok(payload)
+    }
 }
 
 impl_ws_connection! {
@@ -415,6 +451,10 @@ impl_ws_connection! {
     /// changed. Returns `true` when the packet was accepted into the reorder queue and
     /// the fback queue. The caller updates `frend_data`/`incoming_data_seen` and drains
     /// the reorder queue only after `true`.
+    ///
+    /// Queue validation is atomic: both the reorder insertion and the fback push are
+    /// prepared before either queue is committed. Any fback failure, including a full
+    /// queue, returns without mutating either queue, the close flags, or counters.
     fn recv_data_packet(
         &mut self,
         pack: &[u8],
@@ -431,38 +471,24 @@ impl_ws_connection! {
                     .to_string(),
             ));
         }
-        let payload = t1fields::payload_sls(pack, topology)?;
-        let useful = if head.need_trim() {
-            let len = crate::w1utils::pad_trim(payload);
-            payload.get(..len).ok_or_else(|| {
-                WTypeErr::LenSizeErr("NEDT trim returned an invalid length".to_string())
-            })?
-        } else {
-            payload
-        };
+        let useful = try_get_useful_data_payload(pack, topology, head)?;
 
         let reorder_counter = data_counter_to_reorder_slot(counter)?;
 
         // A packet outside the reorder window cannot be acknowledged yet. It is
         // authentic, but it is not committed, so the peer can retransmit it. Do not
         // touch the fback queue or any counter in this case.
-        //
-        // Build the queued payload lazily: `insert_with` calls the closure only when
-        // the packet will actually be inserted. Duplicate and out-of-window packets
-        // therefore do not allocate an `WsRc<[u8]>` that is immediately discarded.
-        let queue_state = self.udp_queue.insert_with(reorder_counter, || {
-            if head.is_fake() {
-                WsRc::from(Vec::<u8>::new().into_boxed_slice())
-            } else {
-                WsRc::from(useful.to_vec().into_boxed_slice())
-            }
-        });
-        if queue_state == WSQueueState::ElemIdIsBig {
-            return Ok(false);
-        }
+        let prepared_udp = match self.udp_queue.prepare_insert(reorder_counter) {
+            Ok(prepared) => Some(prepared),
+            Err(WSQueueState::ElemIdIsBig) => return Ok(false),
+            Err(_) => None,
+        };
 
-        let free = self
-            .fback_queue.try_borrow().map_err(|_| WTypeErr::WorkTimeErr("unreal state fback_queue.try_borrow().map_err is borrow ".to_string()))?
+        // Acquire the fback queue before committing any reorder insertion. All
+        // fallible fback work is prepared before either queue is mutated.
+        let fback_handle = WsRc::clone(&self.fback_queue);
+        let mut fback = try_borrow_fback_for_push(&fback_handle)?;
+        let free = fback
             .free_space()
             .map_err(|error| map_wis_err("fback_queue.free_space", error))?;
         if free == 0 {
@@ -471,10 +497,31 @@ impl_ws_connection! {
         // Store raw local arrival time. The fback hold time is measured from the
         // first packet in the batch, so adding network_latency here would make the
         // receiver-side wait appear shorter by one one-way latency.
-        self.fback_queue.try_borrow_mut().map_err(|_| WTypeErr::WorkTimeErr("unreal state fback_queue.try_borrow_mut().push is borrow ".to_string()))?
-            .push(counter, current_time)
+        let prepared_fback = fback
+            .prepare_push(counter, current_time)
             .map_err(|error| map_wis_err("fback_queue.push", error))?;
 
+        // Build the queued payload lazily: only a successful reorder insertion needs
+        // an owned payload. Both commits below are infallible after validation.
+        let payload_item = prepared_udp.as_ref().map(|_| {
+            if head.is_fake() {
+                WsRc::from(Vec::<u8>::new().into_boxed_slice())
+            } else {
+                WsRc::from(useful.to_vec().into_boxed_slice())
+            }
+        });
+        fback.commit_push(prepared_fback);
+        if let (Some(prepared), Some(item)) = (prepared_udp, payload_item) {
+            self.udp_queue.commit_insert(prepared, item);
+        }
+
+        self.apply_data_close_flags(counter, head);
+
+        Ok(true)
+    }
+
+    /// Apply close flags after both queues have accepted the data packet.
+    fn apply_data_close_flags(&mut self, counter: u64, head: HeadByteStruct) {
         if head.is_kill() {
             self.close.note_peer_kill(counter, self.my_role);
             self.was_killed = true;
@@ -482,8 +529,6 @@ impl_ws_connection! {
         if head.is_last_packet_before_close() {
             self.close.note_peer_last_seen(counter);
         }
-
-        Ok(true)
     }
 
     /// Apply an authenticated fback or fake-fback packet.

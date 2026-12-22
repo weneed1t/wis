@@ -316,6 +316,107 @@ mod tests {
     }
 
     #[test]
+    fn test_head_crc_mode_scenario_matrix() {
+        let fields = vec![
+            t0pology::PackFields::UserField(3333),
+            t0pology::PackFields::Counter(7),
+            t0pology::PackFields::IdConnect(6),
+            t0pology::PackFields::HeadCRC(8),
+        ];
+        let topology = PackTopology::new(59, &fields, true, false).unwrap();
+        let no_crc_fields = vec![
+            t0pology::PackFields::UserField(3333),
+            t0pology::PackFields::Counter(7),
+            t0pology::PackFields::IdConnect(6),
+        ];
+        let no_crc_topology = PackTopology::new(59, &no_crc_fields, true, false).unwrap();
+        let (crc_start, crc_end, crc_len) = topology.head_crc_slice().unwrap();
+        let fixed_crc = [0xA5, 0x5A, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        assert_eq!(crc_len, fixed_crc.len());
+
+        let make_packet = || -> Vec<u8> {
+            (0..3500usize)
+                .map(|i| u8::try_from(i % 251).unwrap())
+                .collect()
+        };
+
+        for create_new_crc_summ in [false, true] {
+            let mut packet = make_packet();
+            let original = packet.clone();
+            assert!(original[crc_start..crc_end].iter().any(|&b| b != 0));
+            let mut crc_was_zeroed = false;
+            let mut head_crc_was_zeroed = false;
+            let result =
+                set_get_head_crc(create_new_crc_summ, &mut packet, &topology, |head, crc| {
+                    crc_was_zeroed = crc.iter().all(|&b| b == 0);
+                    head_crc_was_zeroed = head
+                        .get(crc_start..crc_end)
+                        .is_some_and(|sl| sl.iter().all(|&b| b == 0));
+                    Err("boom".to_string())
+                });
+            assert_eq!(result, Err(WTypeErr::PackageDamaged("boom".to_string())));
+            assert!(crc_was_zeroed);
+            assert!(head_crc_was_zeroed);
+            assert_eq!(packet, original);
+
+            let mut packet = make_packet();
+            let original = packet.clone();
+            assert_ne!(&original[crc_start..crc_end], &fixed_crc);
+            let mut crc_was_zeroed = false;
+            let result =
+                set_get_head_crc(create_new_crc_summ, &mut packet, &topology, |_head, crc| {
+                    crc_was_zeroed = crc.iter().all(|&b| b == 0);
+                    crc.copy_from_slice(&fixed_crc);
+                    Ok(())
+                });
+            assert_eq!(result, Ok(false));
+            assert!(crc_was_zeroed);
+            let mut expected = original;
+            if create_new_crc_summ {
+                expected[crc_start..crc_end].copy_from_slice(&fixed_crc);
+            }
+            assert_eq!(packet, expected);
+
+            let mut packet = make_packet();
+            packet[crc_start..crc_end].copy_from_slice(&fixed_crc);
+            let original = packet.clone();
+            let result =
+                set_get_head_crc(create_new_crc_summ, &mut packet, &topology, |_head, crc| {
+                    crc.copy_from_slice(&fixed_crc);
+                    Ok(())
+                });
+            assert_eq!(result, Ok(true));
+            assert_eq!(packet, original);
+
+            let mut no_crc_packet = make_packet();
+            assert_eq!(
+                set_get_head_crc(
+                    create_new_crc_summ,
+                    &mut no_crc_packet,
+                    &no_crc_topology,
+                    dummy_crc_gen,
+                ),
+                Err(WTypeErr::CompileFieldsErr(
+                    "head_crc_slice not in PackTopology".to_string()
+                ))
+            );
+
+            for short_len in [crc_end, topology.encrypt_start_pos()] {
+                let mut short_packet = vec![0_u8; short_len];
+                assert_eq!(
+                    set_get_head_crc(
+                        create_new_crc_summ,
+                        &mut short_packet,
+                        &topology,
+                        dummy_crc_gen,
+                    ),
+                    Err(WTypeErr::LenSizeErr("pack len non correct".to_string()))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_crypt_dump() {
         let fields = vec![
             //t2page::PackFields::HeadByte,
@@ -1856,6 +1957,47 @@ mod tests_ttl {
         let res2 = set_ttl(&mut pack, &topo, &ttl, false);
         // add_u64_i64 with negative i64::MIN will underflow (since 100 + (-9223372036854775808) < 0)
         assert!(matches!(res2, Err(WTypeErr::PackageDamaged(_))));
+    }
+
+    #[test]
+    fn set_ttl_i64_min_edit_read_mode_p() {
+        struct Case {
+            raw: u64,
+            expected: Result<u64, WTypeErr>,
+        }
+
+        let topo = make_topology(8);
+        let ttl = Ttl::new(u64::MAX, i64::MIN, 1, false).unwrap();
+        let cases = [
+            Case {
+                raw: (1_u64 << 63) + 5,
+                expected: Ok(5),
+            },
+            Case {
+                raw: 100,
+                expected: Err(WTypeErr::PackageDamaged("TTL pack is 0".to_string())),
+            },
+        ];
+
+        for case in cases {
+            let Case { raw, expected } = case;
+            let mut pack = make_packet(&topo);
+            write_ttl(&mut pack, &topo, raw);
+            let before = pack.clone();
+
+            let res = set_ttl(&mut pack, &topo, &ttl, false);
+
+            match expected {
+                Ok(expected_val) => {
+                    assert_eq!(res, Ok(expected_val), "raw={raw}");
+                    assert_eq!(read_ttl(&pack, &topo), expected_val, "raw={raw}");
+                },
+                Err(expected_err) => {
+                    assert_eq!(res, Err(expected_err), "raw={raw}");
+                    assert_eq!(pack, before, "packet changed on error for raw={raw}");
+                },
+            }
+        }
     }
 
     // Edge: forced_pruning=true and value > max in read mode

@@ -1897,6 +1897,7 @@ mod tests_max_len {
             absolute_maximal_fback_overhead: topo.overhead_len(),
             counter_slice_len: topo.counter_slice().unwrap().2, // always Some
             ttl_slice_len: topo.ttl_slice().map(|(_, _, len)| len),
+            all_have_ttl: topo.ttl_slice().is_some(),
         }
     }
 
@@ -1913,6 +1914,7 @@ mod tests_max_len {
             absolute_maximal_fback_overhead: group.fback_max_minimal_len(),
             counter_slice_len: counter.1,
             ttl_slice_len: group.all_have_ttl_field().map(|(_, len)| len),
+            all_have_ttl: matches!(group.all_have_ttl_field(), Some((true, _))),
         }
     }
 
@@ -1926,6 +1928,7 @@ mod tests_max_len {
         let expected = expected_one(&topo);
         assert_eq!(result, expected);
         assert_eq!(result.ttl_slice_len, None);
+        assert!(!result.all_have_ttl);
     }
 
     #[test]
@@ -1937,6 +1940,7 @@ mod tests_max_len {
         let expected = expected_one(&topo);
         assert_eq!(result, expected);
         assert_eq!(result.ttl_slice_len, Some(1));
+        assert!(result.all_have_ttl);
     }
 
     #[test]
@@ -1952,6 +1956,7 @@ mod tests_max_len {
         let expected = expected_one(&topo);
         assert_eq!(result, expected);
         assert_eq!(result.ttl_slice_len, None);
+        assert!(!result.all_have_ttl);
     }
 
     // === GroupPack tests ===
@@ -1973,6 +1978,7 @@ mod tests_max_len {
         assert_eq!(result.absolute_maximal_fback_overhead, topo.overhead_len());
         assert_eq!(result.counter_slice_len, 8);
         assert_eq!(result.ttl_slice_len, Some(2));
+        assert!(result.all_have_ttl);
     }
 
     #[test]
@@ -2015,6 +2021,7 @@ mod tests_max_len {
         );
         assert_eq!(result.counter_slice_len, 1);
         assert_eq!(result.ttl_slice_len, Some(1)); // TTL exists in at least one topology -> map yields Some(1)
+        assert!(!result.all_have_ttl); // mixed TTL variants are not all-TTL
     }
 
     #[test]
@@ -2034,6 +2041,7 @@ mod tests_max_len {
         let result = get_max_len_ctr_len_ttl_len_opt(scheme).unwrap();
         // Expect ttl_slice_len = Some(2) because all_have_ttl_field returns Some((false, 2)) and map yields Some(2).
         assert_eq!(result.ttl_slice_len, Some(2));
+        assert!(!result.all_have_ttl);
     }
 
     #[test]
@@ -2049,6 +2057,7 @@ mod tests_max_len {
         let scheme = PackScheme::GroupPack(topo);
         let result = get_max_len_ctr_len_ttl_len_opt(scheme).unwrap();
         assert_eq!(result.ttl_slice_len, None);
+        assert!(!result.all_have_ttl);
     }
 
     #[test]
@@ -2113,6 +2122,180 @@ mod tests_need_p {
             length_trimming_range: Some(64),
         };
         assert!(config_both.need_use_random());
+    }
+}
+
+mod tests_safe_mesh {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::t0grouper::GroupTopology;
+    use crate::t0pology::{PackFields, PackTopology};
+    use crate::w1types::PackTypeGroup;
+
+    const SAFE_MESH_ERROR: &str = "safe_mesh = true requires every topology variant to contain \
+        a TTL field; mixed or missing TTL fields are rejected because packets in variants \
+        without TTL have no hop-lifetime protection and may live forever. Add a TTL field to \
+        every topology variant or set safe_mesh(false) to accept this scheme.";
+
+    fn make_topo(fields: &[PackFields]) -> PackTopology {
+        PackTopology::new(16, fields, true, false).unwrap()
+    }
+
+    fn make_group(variants: &[(Vec<PackFields>, PackTypeGroup, u8)]) -> GroupTopology {
+        let input: Vec<_> = variants
+            .iter()
+            .map(|(fields, pack_type, key)| (fields.clone().into_boxed_slice(), *pack_type, *key))
+            .collect();
+        GroupTopology::new(&input, 16, true, false).unwrap()
+    }
+
+    fn direct_new(
+        scheme: PackScheme,
+        ttl: Option<Ttl>,
+        safe_mesh: bool,
+    ) -> Result<WsConnectParam, String> {
+        WsConnectParam::new(
+            scheme, 1400, false, 100, 20, 60, 3, 100.0, 10.0, 50.0, 0.5, 0.0, 0.0, ttl, None, None,
+            None, false, safe_mesh,
+        )
+    }
+
+    fn one_scheme(fields: &[PackFields]) -> PackScheme {
+        PackScheme::OnePack(make_topo(fields))
+    }
+
+    fn group_scheme(variants: &[(Vec<PackFields>, PackTypeGroup, u8)]) -> PackScheme {
+        PackScheme::GroupPack(make_group(variants))
+    }
+
+    fn scenario_cases(ttl: Ttl) -> [(&'static str, PackScheme, Option<Ttl>, bool); 5] {
+        let ttl_fields = vec![
+            PackFields::TrickyByte,
+            PackFields::Counter(2),
+            PackFields::TTL(1),
+        ];
+        let plain_fields = vec![PackFields::TrickyByte, PackFields::Counter(2)];
+        [
+            (
+                "one_with_ttl",
+                one_scheme(&[PackFields::Counter(2), PackFields::TTL(1)]),
+                Some(ttl),
+                true,
+            ),
+            (
+                "one_without_ttl",
+                one_scheme(&[PackFields::Counter(2)]),
+                None,
+                false,
+            ),
+            (
+                "group_all_ttl",
+                group_scheme(&[
+                    (ttl_fields.clone(), PackTypeGroup::Any, 0),
+                    (ttl_fields.clone(), PackTypeGroup::Any, 1),
+                ]),
+                Some(ttl),
+                true,
+            ),
+            (
+                "group_mixed_ttl",
+                group_scheme(&[
+                    (ttl_fields.clone(), PackTypeGroup::Any, 0),
+                    (plain_fields.clone(), PackTypeGroup::Any, 1),
+                ]),
+                Some(ttl),
+                false,
+            ),
+            (
+                "group_no_ttl",
+                group_scheme(&[
+                    (plain_fields.clone(), PackTypeGroup::Any, 0),
+                    (plain_fields, PackTypeGroup::Any, 1),
+                ]),
+                None,
+                false,
+            ),
+        ]
+    }
+
+    #[test]
+    fn safe_mesh_matrix_builder_and_direct_new_parity() {
+        let ttl = Ttl::new(200, -1, 100, false).unwrap();
+        for (name, scheme, ttl, all_have_ttl) in scenario_cases(ttl) {
+            let needy = get_max_len_ctr_len_ttl_len_opt(scheme.clone()).unwrap();
+            assert_eq!(needy.all_have_ttl, all_have_ttl, "{name}");
+            assert_eq!(
+                needy.ttl_slice_len.is_some(),
+                ttl.is_some(),
+                "{name} ttl slice presence"
+            );
+
+            for safe_mesh in [false, true] {
+                let mut builder = base_builder_pub_with_scheme(scheme.clone()).safe_mesh(safe_mesh);
+                if let Some(ttl) = ttl {
+                    builder = builder.ttl_max_start_cost(ttl);
+                }
+                let builder_result = builder.build();
+                let direct_result = direct_new(scheme.clone(), ttl, safe_mesh);
+                let expect_ok = !safe_mesh || all_have_ttl;
+
+                assert_eq!(
+                    builder_result.is_ok(),
+                    expect_ok,
+                    "{name} safe_mesh={safe_mesh} builder outcome"
+                );
+                assert_eq!(
+                    direct_result.is_ok(),
+                    expect_ok,
+                    "{name} safe_mesh={safe_mesh} direct new outcome"
+                );
+
+                if expect_ok {
+                    let builder_param = builder_result.unwrap();
+                    let direct_param = direct_result.unwrap();
+                    assert_eq!(builder_param, direct_param, "{name} parity");
+                    assert_eq!(builder_param.safe_mesh(), safe_mesh, "{name} getter");
+                } else {
+                    assert_eq!(
+                        builder_result.unwrap_err(),
+                        SAFE_MESH_ERROR,
+                        "{name} builder error"
+                    );
+                    assert_eq!(
+                        direct_result.unwrap_err(),
+                        SAFE_MESH_ERROR,
+                        "{name} direct error"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn safe_mesh_defaults_to_false_and_preserves_mixed_ttl() {
+        let ttl = Ttl::new(200, -1, 100, false).unwrap();
+        let scheme = group_scheme(&[
+            (
+                vec![
+                    PackFields::TrickyByte,
+                    PackFields::Counter(2),
+                    PackFields::TTL(1),
+                ],
+                PackTypeGroup::Any,
+                0,
+            ),
+            (
+                vec![PackFields::TrickyByte, PackFields::Counter(2)],
+                PackTypeGroup::Any,
+                1,
+            ),
+        ]);
+        let param = base_builder_pub_with_scheme(scheme)
+            .ttl_max_start_cost(ttl)
+            .build()
+            .unwrap();
+        assert!(!param.safe_mesh());
+        assert_eq!(param.ttl_max_start_cost(), Some(ttl));
     }
 }
 

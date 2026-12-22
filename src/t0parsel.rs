@@ -4,8 +4,12 @@
 //! `ff` (f64, exactly 16 hex chars), `uu` (u64, 1-8 bytes of even-length hex),
 //! `ss` (non-empty UTF-8 string as even-length hex), `bb` (non-empty bytes as
 //! even-length hex), `b` (one byte as exactly 2 hex chars), and `t` (`true` or
-//! `false`). Numeric values use big-endian hex representation. Field names must be
-//! unique; empty segments between semicolons are ignored by
+//! `false`). Numeric values use big-endian hex representation. Field names must
+//! be unique and non-empty, and may contain only ASCII letters, digits, `_`,
+//! `.`, and `-` (`[A-Za-z0-9_.-]+`). This strict whitelist rejects the `@` and
+//! `;` delimiters, whitespace, control characters, and non-ASCII text so that
+//! field names cannot inject extra fields or break the wire grammar. Empty
+//! segments between semicolons are ignored by
 //! [`crate::deep::t0parsel::Codec::parse`].
 //!
 //! All errors are returned as descriptive `String` values.
@@ -43,7 +47,8 @@ pub enum Value {
 #[derive(Debug, Clone, PartialEq)]
 /// A named field with its decoded value.
 pub struct Field {
-    /// Field name; must be non-empty and unique within a message.
+    /// Field name; must be non-empty, unique within a message, and contain only
+    /// ASCII letters, digits, `_`, `.`, and `-`.
     pub name: String,
     /// Decoded field value.
     pub value: Value,
@@ -53,9 +58,33 @@ pub struct Field {
 pub struct Codec;
 
 impl Codec {
+    /// Validates a field name against the `[A-Za-z0-9_.-]+` whitelist.
+    ///
+    /// Empty names keep their dedicated empty-name error; all other disallowed
+    /// names (delimiters, whitespace, control characters, or non-ASCII text)
+    /// return an invalid field-name error.
+    fn validate_field_name(name: &str) -> Result<(), String> {
+        if name.is_empty() {
+            return Err("field name cannot be empty".to_string());
+        }
+        let is_allowed = name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
+        if !is_allowed {
+            return Err(
+                "invalid field name: only ASCII letters, digits, '_', '.', and '-' are allowed"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     // ---------- parsing ----------
 
-    /// parses a string into a vector of fields.
+    /// Parses a `wis:` message into fields.
+    ///
+    /// Field names must match `[A-Za-z0-9_.-]+`; duplicate names and invalid
+    /// field names are rejected.
     pub fn parse(input: &str) -> Result<Box<[Field]>, String> {
         if !input.starts_with("wis:") {
             return Err("message must start with 'wis:' prefix".to_string());
@@ -86,14 +115,12 @@ impl Codec {
         Ok(fields.into_boxed_slice())
     }
 
-    /// parses a single "name@type_hexvalue" segment.
+    /// Parses a single `name@type_hexvalue` segment.
     fn parse_field(segment: &str) -> Result<Field, String> {
         let (name, rest) = segment
             .split_once('@')
             .ok_or("invalid field format: missing '@'")?;
-        if name.is_empty() {
-            return Err("field name cannot be empty".to_string());
-        }
+        Self::validate_field_name(name)?;
         let (type_tag, hex_val) = rest
             .split_once('_')
             .ok_or("invalid field format: missing '_'")?;
@@ -219,7 +246,10 @@ impl Codec {
 
     // ---------- serialisation ----------
 
-    /// converts a slice of fields into a wire string.
+    /// Converts a slice of fields into a wire string.
+    ///
+    /// Every field name must match `[A-Za-z0-9_.-]+`; invalid or duplicate
+    /// names are rejected before any serialized output is returned.
     pub fn serialize(fields: &[Field]) -> Result<String, String> {
         if fields.is_empty() {
             return Err("empty fields list".to_string());
@@ -227,9 +257,7 @@ impl Codec {
         let mut used_names = HashSet::new();
         let mut parts = Vec::with_capacity(fields.len());
         for field in fields {
-            if field.name.is_empty() {
-                return Err("field name cannot be empty".to_string());
-            }
+            Self::validate_field_name(&field.name)?;
             if !used_names.insert(&field.name) {
                 return Err("duplicate field name".to_string());
             }

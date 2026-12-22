@@ -569,6 +569,14 @@ impl<Tcrcser: Crcser> WSTcpLike<Tcrcser> {
 }
 
 #[derive(Clone, Debug)]
+///Validated state of one reorder-queue insertion, ready to commit without failure.
+pub(crate) struct PreparedUdpInsert {
+    item_ctr: u64,
+    idx: usize,
+    new_in_queue: usize,
+}
+
+#[derive(Clone, Debug)]
 ///See the description of the `new` method
 pub struct WSUdpLike<T> {
     pub(crate) in_queue: usize,
@@ -625,16 +633,17 @@ impl<T: Clone> WSUdpLike<T> {
         F: FnOnce() -> T,
     {
         match self.prepare_insert(item_ctr) {
-            Ok((idx, new_in_queue)) => {
+            Ok(prepared) => {
                 let item = make_item();
-                self.commit_insert(item_ctr, idx, new_in_queue, item)
+                self.commit_insert(prepared, item);
+                WSQueueState::SuccessfulInsertion
             },
             Err(state) => state,
         }
     }
 
     /// Validate an insertion and resolve its storage slot without mutating the queue.
-    fn prepare_insert(&self, item_ctr: u64) -> Result<(usize, usize), WSQueueState> {
+    pub(crate) fn prepare_insert(&self, item_ctr: u64) -> Result<PreparedUdpInsert, WSQueueState> {
         if item_ctr == u64::MAX {
             return Err(WSQueueState::ElemIdIsBig);
         }
@@ -673,33 +682,29 @@ impl<T: Clone> WSUdpLike<T> {
             .checked_add(1)
             .ok_or(WSQueueState::ElemIdIsBig)?;
 
-        Ok((idx, new_in_queue))
+        Ok(PreparedUdpInsert {
+            item_ctr,
+            idx,
+            new_in_queue,
+        })
     }
 
-    /// Commit a previously validated insertion.
-    fn commit_insert(
-        &mut self,
-        item_ctr: u64,
-        idx: usize,
-        new_in_queue: usize,
-        item: T,
-    ) -> WSQueueState {
-        let Some(elem_url) = self.data.get_mut(idx) else {
-            return WSQueueState::ElemIdIsBig;
+    /// Commit a previously validated insertion without any fallible step.
+    pub(crate) fn commit_insert(&mut self, prepared: PreparedUdpInsert, item: T) {
+        let Some(elem_url) = self.data.get_mut(prepared.idx) else {
+            return;
         };
 
         if let Some(ref mut lar) = self.largest_ctr {
-            if item_ctr > *lar {
-                *lar = item_ctr;
+            if prepared.item_ctr > *lar {
+                *lar = prepared.item_ctr;
             }
         } else {
-            self.largest_ctr = Some(item_ctr);
+            self.largest_ctr = Some(prepared.item_ctr);
         }
 
-        *elem_url = Some((item_ctr, item));
-        self.in_queue = new_in_queue;
-
-        WSQueueState::SuccessfulInsertion
+        *elem_url = Some((prepared.item_ctr, item));
+        self.in_queue = prepared.new_in_queue;
     }
     ///k_mod + addin
     pub fn k_add(&mut self, addin: usize) -> Result<(), WisErr<String, String>> {
@@ -1364,6 +1369,23 @@ impl<T: Clone, P: PartialEq + PartialOrd + Clone> WSWaitQueue<T, P> {
 }
 
 //
+///Validated fback-queue push state, ready to commit without failure.
+#[derive(Clone, Debug)]
+pub(crate) enum PreparedFbackPush<P> {
+    /// Duplicate of the current minimum or maximum; commit changes nothing.
+    NoOp,
+    /// A new counter slot whose validated values can be applied directly.
+    Insert {
+        ctr_elem: u64,
+        slot_idx: usize,
+        new_max: u64,
+        new_min: u64,
+        new_ptr_of_min: usize,
+        new_ptr: usize,
+        arrival_time: P,
+    },
+}
+
 ///WSFbackQueue structure for creating and receiving accepted counters from the
 /// protocol packet field
 #[derive(Clone, Debug)]
@@ -1462,6 +1484,17 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
     /// built. A push that is ignored as a duplicate does not create or move the first
     /// timestamp.
     pub fn push(&mut self, ctr_elem: u64, arrival_time: P) -> Result<(), WisErr<String, String>> {
+        let prepared = self.prepare_push(ctr_elem, arrival_time)?;
+        self.commit_push(prepared);
+        Ok(())
+    }
+
+    /// Validate a push against a read-only queue state without mutating anything.
+    pub(crate) fn prepare_push(
+        &self,
+        ctr_elem: u64,
+        arrival_time: P,
+    ) -> Result<PreparedFbackPush<P>, WisErr<String, String>> {
         if self.ptr >= self.data.len() {
             return Err(WisErr::warning("the queue is full"));
         }
@@ -1469,7 +1502,7 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
         // from the tail in copy_ctrs_pack_to_slice,
         //it is necessary that the maximum (or minimum, I have not yet decided) is only one in this structure
         if self.ptr > 0 && (self.max == ctr_elem || self.min == ctr_elem) {
-            return Ok(());
+            return Ok(PreparedFbackPush::NoOp);
         }
 
         let new_max = if self.max > ctr_elem && 0 < self.ptr {
@@ -1497,17 +1530,44 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
             ));
         }
 
-        let slot = self
-            .data
-            .get_mut(self.ptr)
+        self.data
+            .get(self.ptr)
             .ok_or_else(|| WisErr::critical("queue index out of bounds after free-space check"))?;
-        *slot = ctr_elem;
 
         let new_ptr = self
             .ptr
             .checked_add(1)
             .ok_or_else(|| WisErr::critical("counter overflow"))?;
 
+        Ok(PreparedFbackPush::Insert {
+            ctr_elem,
+            slot_idx: self.ptr,
+            new_max,
+            new_min,
+            new_ptr_of_min,
+            new_ptr,
+            arrival_time,
+        })
+    }
+
+    /// Apply a previously validated push without any fallible operation.
+    pub(crate) fn commit_push(&mut self, prepared: PreparedFbackPush<P>) {
+        let PreparedFbackPush::Insert {
+            ctr_elem,
+            slot_idx,
+            new_max,
+            new_min,
+            new_ptr_of_min,
+            new_ptr,
+            arrival_time,
+        } = prepared
+        else {
+            return;
+        };
+        let Some(slot) = self.data.get_mut(slot_idx) else {
+            return;
+        };
+        *slot = ctr_elem;
         self.max = new_max;
         self.min = new_min;
         self.ptr_of_min = new_ptr_of_min;
@@ -1515,8 +1575,6 @@ impl<P: PartialEq + PartialOrd + Clone + Default + Debug + NumericBytes> WSFback
         if self.first_p_in_queue.is_none() {
             self.first_p_in_queue = Some(arrival_time);
         }
-
-        Ok(())
     }
     /// Returns the raw arrival time of the first counter in the current clean batch.
     ///

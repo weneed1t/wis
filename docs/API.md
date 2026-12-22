@@ -142,7 +142,7 @@ replayed.
     `latency_increase_coefficient = 0.2`;
   - `sleep_time_fback = 20.0`, `rto_noise_filtering = 0.0`;
   - `max_len_file = Some(10 * 1024 * 1024)`;
-  - `intermediate_questionable_packages_queue = false`;
+  - `intermediate_questionable_packages_queue = false`, `safe_mesh = false`;
   - `percent_fake_any_packets = None`, `length_trimming_range = None`, `ttl = None`;
   - queue sizes and `max_num_attempts_resend_package` have no default and must be set.
   Setters: `mtu`, `instant_feedback_on_packet_loss`, `max_ms_latency`, `min_ms_latency`,
@@ -151,8 +151,10 @@ replayed.
   `maximum_length_fback_queue_packages`, `maximum_length_queue_unconfirmed_packages`,
   `max_num_attempts_resend_package`, `ttl_max_start_cost(Ttl)`,
   `percent_fake_any_packets(Option<f32>)`, `length_trimming_range(Option<usize>)`,
-  `intermediate_questionable_packages_queue(bool)`, `max_len_file(Option<usize>)`.
-  `build(self) -> Result<WsConnectParam, String>` validates all constraints.
+  `intermediate_questionable_packages_queue(bool)`, `safe_mesh(bool)`,
+  `max_len_file(Option<usize>)`.
+  `build(self) -> Result<WsConnectParam, String>` validates required fields and the
+  structural/protocol constraints below; it does not enforce a memory cap.
 - `WsConnectParam` — validated static parameters; `WsConnectParam::new(...)` is the
   low-level constructor with the same arguments as the builder. Getters: `sheme()`,
   `mtu()`, `max_ms_latency()`, `min_ms_latency()`, `start_ms_latency()`,
@@ -162,15 +164,29 @@ replayed.
   `maximum_length_queue_unconfirmed_packages()`, `percent_fake_any_packets() -> Option<u32>`
   (scaled), `length_trimming_range() -> Option<usize>`,
   `instant_feedback_on_packet_loss()`, `intermediate_questionable_packages_queue()`,
-  `max_len_file() -> Option<usize>`, `ctr_max_capacity_real()`, `need_init_random()`.
+  `safe_mesh() -> bool`, `max_len_file() -> Option<usize>`, `ctr_max_capacity_real()`,
+  `need_init_random()`.
   Validation rules include: positive queue sizes with
   `fback <= unconfirmed <= udp`, queue/attempt limits within the topology counter capacity,
   fback batch fitting the fback receive buffer at `mtu`, `ttl` present iff the topology has
-  `TTL`, `percent_fake_any_packets` in `(0.0, 1.0]`, `length_trimming_range` in `1..=mtu`,
+  `TTL`, `safe_mesh = true` only when every topology variant has `TTL`,
+  `percent_fake_any_packets` in `(0.0, 1.0]`, `length_trimming_range` in `1..=mtu`,
   `max_len_file != Some(0)`, and `min_ms_latency <= start_ms_latency <= max_ms_latency`
   with `latency_increase_coefficient` in `(0.0, 1.0]`.
+  **Mixed-TTL warning:** `safe_mesh` defaults to `false`. In that mode a scheme where
+  only some topology variants contain `TTL` is still accepted (with `ttl` set because
+  at least one variant has `TTL`). Packets on variants without `TTL` have no
+  hop-lifetime protection and may live forever or loop in a mesh network; the caller
+  must ensure their lifetime, use only TTL-enabled variants, or set `safe_mesh(true)`,
+  which hard-rejects any scheme where not every topology variant has a `TTL` field
+  (including schemes with no TTL field at all).
   `max_len_file = None` does not disable the limit in a live connection: its splitter uses
   `WSFileSplitter::DEFAULT_MAX_RECV_FILE_SIZE` (10 MiB).
+  Validation is structural/protocol only and does not enforce a hard memory cap or
+  reserve a memory budget. `mtu` and the queue sizes drive connection buffer
+  preallocation (for example `vec![0; mtu]` and queue arrays), so choose them for the
+  target memory budget; values that pass validation can still cause huge allocations,
+  OOM, or process abort when a connection is constructed.
 - `RandConfig { percent_fake_any_packets: Option<u32>, length_trimming_range: Option<usize> }`
   with `need_use_random() -> bool` — derived randomization configuration.
 - `FakeMode` — `Random` (use configured probability), `Real` (force real), or `Fake`
@@ -203,7 +219,9 @@ The `wis:` format is `wis:name@type_value;name@type_value;...`. Supported scalar
 `scheme.*`, `param.*`, `connection.*`, and `seeds.*`; unknown keys are rejected. Scheme
 keys include `scheme.mode` (`one`/`group`), `scheme.tag_len`, `scheme.data_save`,
 `scheme.tcp_mode`, `scheme.one.fields`, and `scheme.group.count`,
-`scheme.group.<i>.key`, `scheme.group.<i>.type`, `scheme.group.<i>.fields`. Field lists
+`scheme.group.<i>.key`, `scheme.group.<i>.type`, `scheme.group.<i>.fields`. Optional
+parameter key `param.safe_mesh` (`t`, default `false`) enables the strict
+all-variants-have-TTL check; canonical serialization always emits it. Field lists
 are comma-separated tokens `TrickyByte`, `Counter:<n>`, `IdSender:<n>`,
 `IdReceiver:<n>`, `IdConnect:<n>`, `Len:<n>`, `HeadCRC:<n>`, `TTL:<n>`, `Nonce:<n>`, and
 `UserField:<n>` (order and repeated user fields preserved). Identity values
@@ -451,11 +469,20 @@ noted.
 - Outbound reads are transactional: `file_to_slices` advances a weak cursor; the caller
   commits after the transport accepts a real packet or aborts on fake/error. `Drain` is
   private; the connection owns the commit/abort protocol.
+- Inbound reads are transactional too. Reassembly advances a tentative cursor and working
+  body; `commit_recv` moves both into the committed state, while `abort_recv` discards the
+  tentative suffix and restores the last committed cursor/body without cloning the file
+  buffer. `slices_to_files` commits automatically; `slices_to_files_as_iter` is used by
+  the connection, which commits after each accepted packet chunk. A second read before
+  commit/abort is rejected. If a callback consumes completed-file bytes (for example with
+  `mem::take`), rollback cannot restore a previously committed prefix; connection callers
+  must treat callback/commit errors as terminal.
 
 ### 2.9 `deep::t4param`
 
 - `RandConfig`, `NeedyParam` (maximum overheads, counter slice length, optional TTL slice
-  length), `get_max_len_ctr_len_ttl_len_opt(scheme) -> Result<NeedyParam, String>` —
+  length, and `all_have_ttl` indicating whether every topology variant has a TTL field),
+  `get_max_len_ctr_len_ttl_len_opt(scheme) -> Result<NeedyParam, String>` —
   scheme-derived limits used by `WsConnectParam::new`.
 - `WsConnectParam`, `WsConnectParamBuilder` — all getters/setters in §1.4.
 - Test-only `base_builder_pub(topo)` and `base_builder_pub_with_scheme(scheme)` (available

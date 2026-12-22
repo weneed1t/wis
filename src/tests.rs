@@ -8,6 +8,7 @@ mod t1dumb_srct_test;
 mod t1fields_test;
 mod t1queues_test;
 mod t3files_m_test;
+mod t3files_recv_test;
 mod w1symmetric_keys_test;
 mod w1types_test;
 mod w1utils_test;

@@ -1283,6 +1283,80 @@ mod tests_new {
             "internal invariant violated: min not initialized"
         );
     }
+
+    // ========================================================================
+    // section 16: required Data/Fback topology groups
+    // ========================================================================
+
+    #[test]
+    fn t42_required_data_and_fback_topology_groups() {
+        struct Case {
+            name: &'static str,
+            types: &'static [PackTypeGroup],
+            expected_err: &'static str,
+            required_terms: &'static [&'static str],
+        }
+
+        let missing_fback = "input_topoler must contain at least one Fback or Any topology to \
+                             establish feedback packet size limits";
+        let missing_data = "input_topoler must contain at least one Data or Any topology to \
+                            establish data packet size limits";
+
+        let cases = [
+            Case {
+                name: "empty input",
+                types: &[],
+                expected_err: "input_topoler cannot be empty: at least one topology required",
+                required_terms: &["at least one topology"],
+            },
+            Case {
+                name: "single Data topology",
+                types: &[PackTypeGroup::Data],
+                expected_err: missing_fback,
+                required_terms: &["Fback"],
+            },
+            Case {
+                name: "multiple Data topologies",
+                types: &[PackTypeGroup::Data, PackTypeGroup::Data],
+                expected_err: missing_fback,
+                required_terms: &["Fback"],
+            },
+            Case {
+                name: "single Fback topology",
+                types: &[PackTypeGroup::Fback],
+                expected_err: missing_data,
+                required_terms: &["Data", "Any"],
+            },
+            Case {
+                name: "multiple Fback topologies",
+                types: &[PackTypeGroup::Fback, PackTypeGroup::Fback],
+                expected_err: missing_data,
+                required_terms: &["Data", "Any"],
+            },
+        ];
+
+        for case in cases {
+            let entries: Vec<(Box<[PF]>, PackTypeGroup, u8)> = case
+                .types
+                .iter()
+                .enumerate()
+                .map(|(index, pack_type)| (minimal_with_tricky(), *pack_type, index as u8))
+                .collect();
+
+            let err = GroupTopology::new(&entries, 16, true, false).unwrap_err();
+
+            assert_eq!(err, case.expected_err, "case: {}", case.name);
+            for term in case.required_terms {
+                assert!(
+                    err.contains(term),
+                    "case {}: error {:?} must mention {:?}",
+                    case.name,
+                    err,
+                    term
+                );
+            }
+        }
+    }
 }
 
 mod test_get {

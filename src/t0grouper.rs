@@ -52,6 +52,8 @@ impl GroupTopology {
     ///
     /// this function validates that all provided topologies are compatible for grouping:
     /// - empty input is rejected with an error
+    /// - input must include at least one Data (or Any) topology and at least one Fback
+    ///   (or Any) topology so both packet size ranges are defined
     /// - all topologies must share the same tag_len, data_save, and tcp_mode settings
     /// - if more than one topology is provided, each must contain a tricky_byte at the
     ///   same position
@@ -69,14 +71,17 @@ impl GroupTopology {
     ///
     /// # returns
     /// * `Ok(Self)` - successfully created group topology
-    /// * `Err(&'static str)` - validation failed with descriptive error message
+    /// * `Err(String)` - validation failed with descriptive error message
     ///
-    /// # errors
+    /// # Errors
     /// returns error if:
     /// - input is empty
+    /// - input contains no topology with `PackTypeGroup::Data` or `PackTypeGroup::Any`
+    /// - input contains no topology with `PackTypeGroup::Fback` or `PackTypeGroup::Any`
     /// - tricky_byte position mismatches (when multiple topologies)
     /// - field lengths are inconsistent across topologies
     /// - any individual PackTopology::new call fails
+    /// - an internal grouping invariant is violated (returned as an error instead of panicking)
     pub fn new(
         input_topoler: &[(Box<[PF]>, PackTypeGroup, u8)],
         tag_len: usize,
@@ -123,28 +128,18 @@ impl GroupTopology {
             let idx = checked_cast!(*key => usize, err "Key out of range for usize")?
                 .checked_rem(topologs.len())
                 .ok_or("Modulo operation failed: divisor is zero")?;
-            let temp = topologs
-                .get_mut(idx)
-                .ok_or_else(|| "An impossible condition due to modulo division".to_string())?;
-
-            let topology = if temp.is_some() {
-                panic!(
-                    "This is an impossible situation. Create a ticket for the developers so they \
-                     can fix it, as there should be a check beforehand to ensure there won't be \
-                     2any issues."
-                )
-            } else {
-                *temp = Some((
-                    PackTopology::new(tag_len, fields, data_save, tcp_mode)?,
-                    *my_type,
+            if topologs
+                .get(idx)
+                .ok_or_else(|| "An impossible condition due to modulo division".to_string())?
+                .is_some()
+            {
+                return Err(format!(
+                    "internal invariant violation: topology table slot {idx} is already occupied \
+                     for key {key}; find_minimal_table_size must return a collision-free size"
                 ));
-                temp.as_ref().ok_or_else(|| {
-                    "this is an impossible state since the assignment of this element was on the \
-                     line above"
-                        .to_string()
-                })?
-            };
-            let topology = &topology.0;
+            }
+
+            let topology = PackTopology::new(tag_len, fields, data_save, tcp_mode)?;
 
             // update universal presence flags
             all_have_crc &= topology.head_crc_slice().is_some();
@@ -319,12 +314,20 @@ impl GroupTopology {
                 },
             }
 
+            let slot = topologs
+                .get_mut(idx)
+                .ok_or_else(|| "An impossible condition due to modulo division".to_string())?;
+            *slot = Some((topology, *my_type));
             //end for
         }
 
-        // sanity check: min_min_len should have been updated (empty input already rejected)
+        // Data and Fback size ranges are required by consumers of GroupTopology.
         if data_min_min_len == usize::MAX {
-            return Err("internal error: data_min_min_len not properly initialized".to_string());
+            return Err(
+                "input_topoler must contain at least one Data or Any topology to establish data \
+                 packet size limits"
+                    .to_string(),
+            );
         }
         // additional sanity: min should not exceed max
         if data_min_min_len > data_max_min_len {
@@ -334,9 +337,12 @@ impl GroupTopology {
             );
         }
 
-        // sanity check: min_min_len should have been updated (empty input already rejected)
         if fback_min_min_len == usize::MAX {
-            return Err("internal error: fback_min_min_len not properly initialized".to_string());
+            return Err(
+                "input_topoler must contain at least one Fback or Any topology to establish \
+                 feedback packet size limits"
+                    .to_string(),
+            );
         }
         // additional sanity: min should not exceed max
         if fback_min_min_len > fback_max_min_len {
@@ -459,9 +465,7 @@ impl GroupTopology {
     ///   list) or if every prime candidate leads to at least one collision.
     ///
     /// # panics
-    /// this function does not panic (unless the `partition_point` or indexing is out of
-    /// bounds, which cannot happen because the prime list is non‑empty and the input
-    /// length is bounded).
+    /// this function does not panic; all conversions and lookups are checked.
     pub(crate) fn find_minimal_table_size(
         input_topoler: &[(Box<[PF]>, PackTypeGroup, u8)],
     ) -> Result<usize, String> {
@@ -471,22 +475,26 @@ impl GroupTopology {
             return Err("input length exceeds maximum supported prime (255)".to_string());
         }
 
-        let start_idx = PRIMES.partition_point(|&p| {
-            checked_cast!(p => usize, expect "Prime conversion to usize failed") < target_len
-        });
+        let mut start_idx = PRIMES.len();
+        for (prime_idx, &prime) in PRIMES.iter().enumerate() {
+            let prime_usize =
+                checked_cast!(prime => usize, err "Prime conversion to usize failed")?;
+            if prime_usize >= target_len {
+                start_idx = prime_idx;
+                break;
+            }
+        }
 
         for &size in PRIMES
             .get(start_idx..)
             .ok_or("no collision‑free prime size found (all have conflicts)")?
         {
-            let mut seen =
-                vec![false; checked_cast!(size => usize, err "Size conversion to usize failed")?];
+            let denominator = checked_cast!(size => usize, err "Size conversion to usize failed")?;
+            let mut seen = vec![false; denominator];
             let mut ok = true;
             for (_, _, val) in input_topoler {
                 let numerator =
                     checked_cast!(*val => usize, err "Value conversion to usize failed")?;
-                let denominator =
-                    checked_cast!(size => usize, err "Size conversion to usize failed")?;
 
                 let h = numerator
                     .checked_rem(denominator)
@@ -503,7 +511,7 @@ impl GroupTopology {
                 }
             }
             if ok {
-                return Ok(checked_cast!(size => usize, err "Size conversion to usize failed")?);
+                return Ok(denominator);
             }
         }
         Err("no collision‑free prime size found (all have conflicts)".to_string())

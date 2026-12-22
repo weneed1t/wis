@@ -250,6 +250,7 @@ mod tests {
                 .connect_param
                 .intermediate_questionable_packages_queue()
         );
+        assert!(!config.connect_param.safe_mesh());
         assert_eq!(config.connect_param.percent_fake_any_packets(), None);
         assert_eq!(config.connect_param.length_trimming_range(), None);
         assert_eq!(config.connect_param.ttl_max_start_cost(), None);
@@ -649,6 +650,78 @@ mod tests {
             values.get("param.max_len_file"),
             Some(&Value::String((10 * 1024 * 1024).to_string()))
         );
+    }
+
+    #[test]
+    fn safe_mesh_boolean_parses_serializes_and_roundtrips() {
+        let ttl_fields = "Counter:7,TrickyByte,HeadCRC:4,Len:2,TTL:2,UserField:3";
+        for (safe_mesh, wire_bool) in [(true, "t_true"), (false, "t_false")] {
+            let mut fields = one_fields(ttl_fields, 16, true, true);
+            fields.push(uu("param.ttl.max", 255));
+            fields.push(ss("param.ttl.edit", "-1"));
+            fields.push(uu("param.ttl.start", 128));
+            fields.push(t("param.ttl.forced_pruning", true));
+            fields.push(t("param.safe_mesh", safe_mesh));
+            let input = wire(fields);
+            assert!(
+                input.contains(&format!("param.safe_mesh@{wire_bool}")),
+                "input should encode param.safe_mesh as {wire_bool}: {input}"
+            );
+            let config = parse_connection_config(&input).unwrap();
+            assert_eq!(config.connect_param.safe_mesh(), safe_mesh);
+
+            let exported = config.to_wis().unwrap();
+            let values = codec_fields(&exported);
+            assert_eq!(
+                values.get("param.safe_mesh"),
+                Some(&Value::Bool(safe_mesh)),
+                "exported safe_mesh for {wire_bool}"
+            );
+            let imported = parse_connection_config(&exported).unwrap();
+            assert_eq!(config, imported);
+            assert_eq!(exported, imported.to_wis().unwrap());
+        }
+    }
+
+    #[test]
+    fn safe_mesh_true_rejects_schemes_with_missing_or_mixed_ttl() {
+        let expected = "safe_mesh = true requires every topology variant to contain a TTL field";
+
+        let mut fields = one_fields(BASE_FIELDS, 16, true, true);
+        fields.push(t("param.safe_mesh", true));
+        assert_parse_error_contains(&wire(fields), expected);
+
+        let variants = vec![
+            (
+                0,
+                PackTypeGroup::Any,
+                "Counter:7,TrickyByte,HeadCRC:4,Len:2,TTL:2,UserField:3".to_string(),
+            ),
+            (
+                1,
+                PackTypeGroup::Any,
+                "Counter:7,TrickyByte,HeadCRC:4,Len:2,UserField:3".to_string(),
+            ),
+        ];
+        let group_input = group_wire(&variants, 16, true, true);
+        let mut group_fields = Codec::parse(&group_input).unwrap().to_vec();
+        group_fields.push(uu("param.ttl.max", 255));
+        group_fields.push(ss("param.ttl.edit", "-1"));
+        group_fields.push(uu("param.ttl.start", 128));
+        group_fields.push(t("param.ttl.forced_pruning", true));
+        group_fields.push(t("param.safe_mesh", true));
+        assert_parse_error_contains(&wire(group_fields), expected);
+
+        let mut mixed_allowed = Codec::parse(&group_input).unwrap().to_vec();
+        mixed_allowed.push(uu("param.ttl.max", 255));
+        mixed_allowed.push(ss("param.ttl.edit", "-1"));
+        mixed_allowed.push(uu("param.ttl.start", 128));
+        mixed_allowed.push(t("param.ttl.forced_pruning", true));
+        let config = parse_connection_config(&wire(mixed_allowed)).unwrap();
+        assert!(!config.connect_param.safe_mesh());
+        let exported = config.to_wis().unwrap();
+        let imported = parse_connection_config(&exported).unwrap();
+        assert_eq!(config, imported);
     }
 
     #[test]
@@ -1094,6 +1167,7 @@ mod tests {
             values.get("param.intermediate_questionable_packages_queue"),
             Some(&Value::Bool(false))
         );
+        assert_eq!(values.get("param.safe_mesh"), Some(&Value::Bool(false)));
         assert_eq!(
             values.get("connection.default_enc_key"),
             Some(&Value::Bytes(KEY.to_vec().into_boxed_slice()))
@@ -1361,7 +1435,7 @@ mod tests {
         ];
         assert_parse_error_contains(
             &group_wire(&all_data, 16, true, true),
-            "fback_min_min_len not properly initialized",
+            "input_topoler must contain at least one Fback or Any topology",
         );
 
         let all_fback = vec![
@@ -1378,7 +1452,7 @@ mod tests {
         ];
         assert_parse_error_contains(
             &group_wire(&all_fback, 16, true, true),
-            "data_min_min_len not properly initialized",
+            "input_topoler must contain at least one Data or Any topology",
         );
 
         let mut missing_type = vec![

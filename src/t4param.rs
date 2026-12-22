@@ -44,6 +44,12 @@ pub struct NeedyParam {
     pub counter_slice_len: usize,
     /// Size in bytes of the TTL field, when the scheme has one.
     pub ttl_slice_len: Option<usize>,
+    /// `true` only when every topology variant in the scheme has a TTL field.
+    ///
+    /// For a single topology this is `ttl_slice().is_some()`. For a group this is
+    /// `true` only when `all_have_ttl_field()` returns `Some((true, _))`; mixed
+    /// variants (`Some((false, _))`) and groups without TTL (`None`) are `false`.
+    pub all_have_ttl: bool,
 }
 
 /// Build the scheme-derived limits used by [`WsConnectParam::new`].
@@ -53,7 +59,8 @@ pub struct NeedyParam {
 ///   used by the scheme;
 /// - `absolute_maximal_fback_overhead` — maximum fback packet overhead;
 /// - `counter_slice_len` — size of the counter field;
-/// - `ttl_slice_len` — optional size of the TTL field.
+/// - `ttl_slice_len` — optional size of the TTL field;
+/// - `all_have_ttl` — whether every topology variant has a TTL field.
 pub fn get_max_len_ctr_len_ttl_len_opt(scheme: PackScheme) -> Result<NeedyParam, String> {
     Ok(match scheme {
         PackScheme::GroupPack(x) => {
@@ -65,6 +72,7 @@ pub fn get_max_len_ctr_len_ttl_len_opt(scheme: PackScheme) -> Result<NeedyParam,
                 );
             }
 
+            let ttl_field = x.all_have_ttl_field();
             NeedyParam {
                 absolute_maximal_overhead: cmp::max(
                     x.data_max_minimal_len(),
@@ -72,21 +80,26 @@ pub fn get_max_len_ctr_len_ttl_len_opt(scheme: PackScheme) -> Result<NeedyParam,
                 ),
                 absolute_maximal_fback_overhead: x.fback_max_minimal_len(),
                 counter_slice_len: counter_slice_len.1,
-                ttl_slice_len: x.all_have_ttl_field().map(|(_, third)| third),
+                ttl_slice_len: ttl_field.map(|(_, third)| third),
+                all_have_ttl: matches!(ttl_field, Some((true, _))),
             }
         },
-        PackScheme::OnePack(x) => NeedyParam {
-            absolute_maximal_overhead: x.overhead_len(),
-            // OnePack uses the same topology for data and fback, so both overheads match.
-            absolute_maximal_fback_overhead: x.overhead_len(),
-            counter_slice_len: x
-                .counter_slice()
-                .ok_or(
-                    "The counter_slice() field in pack_topology is None, but it must be \
-                         specified!",
-                )?
-                .2,
-            ttl_slice_len: x.ttl_slice().map(|(_, _, third)| third),
+        PackScheme::OnePack(x) => {
+            let ttl_slice = x.ttl_slice();
+            NeedyParam {
+                absolute_maximal_overhead: x.overhead_len(),
+                // OnePack uses the same topology for data and fback, so both overheads match.
+                absolute_maximal_fback_overhead: x.overhead_len(),
+                counter_slice_len: x
+                    .counter_slice()
+                    .ok_or(
+                        "The counter_slice() field in pack_topology is None, but it must be \
+                             specified!",
+                    )?
+                    .2,
+                ttl_slice_len: ttl_slice.map(|(_, _, third)| third),
+                all_have_ttl: ttl_slice.is_some(),
+            }
         },
     })
 }
@@ -126,6 +139,7 @@ pub struct WsConnectParam {
     ctr_max_capacity_real: u64,
     max_len_file: Option<usize>,
     intermediate_questionable_packages_queue: bool,
+    safe_mesh: bool,
     pub(crate) need_use_random: RandConfig,
 }
 
@@ -133,11 +147,32 @@ impl WsConnectParam {
     /// Creates and validates connection parameters.
     ///
     /// All timing values use caller-defined relative units and must use the same scale
-    /// as the `now` argument passed to connection methods. Queue sizes must be positive,
-    /// satisfy `fback <= unconfirmed <= udp`, and fit the selected counter field's
-    /// capacity. The fback queue must also fit its MTU-derived receive buffer.
-    /// `max_len_file` rejects `Some(0)`; `None` makes the connection splitter use its
-    /// 10 MiB fallback. See [`WsConnectParamBuilder`] for the recommended owned builder.
+    /// as the `now` argument passed to connection methods. Validation is structural
+    /// and protocol-level only: queue sizes must be positive, satisfy
+    /// `fback <= unconfirmed <= udp`, and fit the selected counter field's capacity.
+    /// The fback queue must also fit its MTU-derived receive buffer. `max_len_file`
+    /// rejects `Some(0)`; `None` makes the connection splitter use its 10 MiB fallback.
+    ///
+    /// Validation does not enforce a hard memory cap or reserve a memory budget.
+    /// Choosing `mtu` and queue sizes for the target memory budget is the caller's
+    /// responsibility: values that pass validation may still request huge allocations
+    /// when a connection is constructed (such as `vec![0; mtu]` and queue arrays sized
+    /// from the queue lengths), which can exhaust memory or abort the process.
+    ///
+    /// When `safe_mesh` is `true`, every topology variant in `scheme` must contain a
+    /// `TTL` field; mixed groups (some variants with `TTL`, some without) and schemes
+    /// without any `TTL` field are rejected. When `safe_mesh` is `false`, the existing
+    /// mixed-TTL behavior is preserved: a `TTL` policy is required exactly when at
+    /// least one variant has a `TTL` field, and variants without `TTL` receive no
+    /// hop-lifetime protection. For mesh networks, ensure packets cannot live forever
+    /// on those variants yourself, use only TTL-enabled variants, or set
+    /// `safe_mesh(true)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when structural/protocol parameters are invalid, including
+    /// `safe_mesh = true` for a scheme where any topology variant lacks a TTL field.
+    /// See [`WsConnectParamBuilder`] for the recommended owned builder.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         scheme: PackScheme,
@@ -167,8 +202,19 @@ impl WsConnectParam {
         //rands
         max_len_file: Option<usize>,
         intermediate_questionable_packages_queue: bool,
+        safe_mesh: bool,
     ) -> Result<Self, String> {
         let needy_param = get_max_len_ctr_len_ttl_len_opt(scheme.clone())?;
+
+        if safe_mesh && !needy_param.all_have_ttl {
+            return Err(
+                "safe_mesh = true requires every topology variant to contain a TTL field; \
+                 mixed or missing TTL fields are rejected because packets in variants without \
+                 TTL have no hop-lifetime protection and may live forever. Add a TTL field to \
+                 every topology variant or set safe_mesh(false) to accept this scheme."
+                    .to_string(),
+            );
+        }
 
         if needy_param.absolute_maximal_overhead >= mtu {
             return Err(
@@ -422,6 +468,7 @@ impl WsConnectParam {
             instant_feedback_on_packet_loss,
             max_len_file,
             intermediate_questionable_packages_queue,
+            safe_mesh,
             need_use_random: RandConfig {
                 percent_fake_any_packets: none_or_some_f32_as_u32(percent_fake_any_packets)?,
                 length_trimming_range,
@@ -519,9 +566,21 @@ impl WsConnectParam {
     pub fn max_len_file(&self) -> Option<usize> {
         self.max_len_file
     }
+    /// Returns whether `safe_mesh` validation was enabled for this configuration.
+    ///
+    /// When `true`, construction rejected any scheme where not every topology variant
+    /// had a TTL field. When `false`, mixed-TTL schemes remain valid and the caller is
+    /// responsible for ensuring packets on variants without TTL cannot live forever.
+    pub fn safe_mesh(&self) -> bool {
+        self.safe_mesh
+    }
 }
 
 /// A builder for `WsConnectParam` that follows the consuming (owned) pattern.
+///
+/// The builder performs the same structural/protocol validation as
+/// [`WsConnectParam::new`]; it does not enforce a hard memory cap or reserve a
+/// memory budget. Choose `mtu` and queue sizes for the target memory budget.
 
 #[derive(Debug, Clone)]
 pub struct WsConnectParamBuilder {
@@ -551,6 +610,7 @@ pub struct WsConnectParamBuilder {
     percent_fake_any_packets: Option<f32>,
     length_trimming_range: Option<usize>,
     intermediate_questionable_packages_queue: bool,
+    safe_mesh: bool,
     max_len_file: Option<Option<usize>>, // default is Some(10*1024*1024)
 }
 
@@ -580,11 +640,16 @@ impl WsConnectParamBuilder {
             length_trimming_range: None,
             max_len_file: Some(Some(10 * 1024 * 1024)), // default Some(...)
             intermediate_questionable_packages_queue: false,
+            safe_mesh: false,
         }
     }
 
     // --- Setters for fields with defaults ---
     /// Sets the maximum packet size in bytes on the network.
+    ///
+    /// Validation only checks that the topology's protocol overhead fits within `mtu`.
+    /// It does not enforce a memory cap. `mtu` also sizes connection receive buffers
+    /// (for example `vec![0; mtu]`), so choose it for the target memory budget.
     pub fn mtu(mut self, value: usize) -> Self {
         self.mtu = value;
         self
@@ -666,6 +731,9 @@ impl WsConnectParamBuilder {
     /// packets. The value must be positive, at most the topology's counter capacity,
     /// and at least `maximum_length_queue_unconfirmed_packages`. A queue that is too
     /// small rejects valid packets and increases retransmissions.
+    ///
+    /// Validation does not enforce a memory cap; the connection allocates queue
+    /// storage sized from this value, so choose it for the target memory budget.
     pub fn maximum_length_udp_queue_packages(mut self, value: usize) -> Self {
         self.maximum_length_udp_queue_packages = Some(value);
         self
@@ -678,6 +746,9 @@ impl WsConnectParamBuilder {
     /// `maximum_length_queue_unconfirmed_packages`. It is also limited by the fback
     /// receive buffer that fits in `mtu`; `build` returns an error when the value is too
     /// large instead of silently reducing it.
+    ///
+    /// Validation does not enforce a memory cap; the connection allocates queue
+    /// storage sized from this value, so choose it for the target memory budget.
     pub fn maximum_length_fback_queue_packages(mut self, value: usize) -> Self {
         self.maximum_length_fback_queue_packages = Some(value);
         self
@@ -689,6 +760,9 @@ impl WsConnectParamBuilder {
     /// `maximum_length_fback_queue_packages`, and no greater than
     /// `maximum_length_udp_queue_packages`. Three times the fback capacity is a common
     /// starting point, not a hard requirement.
+    ///
+    /// Validation does not enforce a memory cap; the connection allocates queue
+    /// storage sized from this value, so choose it for the target memory budget.
     pub fn maximum_length_queue_unconfirmed_packages(mut self, value: usize) -> Self {
         self.maximum_length_queue_unconfirmed_packages = Some(value);
         self
@@ -777,6 +851,18 @@ impl WsConnectParamBuilder {
         self.intermediate_questionable_packages_queue = intermediate_questionable_packages_queue;
         self
     }
+    /// Requires every topology variant in the scheme to contain a TTL field.
+    ///
+    /// The default is `false`. When `true`, `build` rejects any scheme where at least
+    /// one topology variant lacks a TTL field, including groups mixing TTL and non-TTL
+    /// variants and schemes with no TTL field at all. This prevents packets on
+    /// variants without TTL from having no hop-lifetime protection and potentially
+    /// living forever in a mesh network. Setting `false` preserves the existing
+    /// mixed-TTL behavior and leaves that lifetime responsibility to the caller.
+    pub fn safe_mesh(mut self, value: bool) -> Self {
+        self.safe_mesh = value;
+        self
+    }
     /// Sets the maximum incoming and outgoing file size.
     ///
     /// The default is `Some(10 * 1024 * 1024)`. `Some(0)` is rejected by `build`.
@@ -789,7 +875,9 @@ impl WsConnectParamBuilder {
     }
 
     /// Consumes the builder and creates a `WsConnectParam` after validating that all
-    /// required fields have been set.
+    /// required fields have been set and satisfy the structural/protocol constraints
+    /// described by [`WsConnectParam::new`]. Validation does not enforce a hard memory
+    /// cap or reserve a memory budget.
     pub fn build(self) -> Result<WsConnectParam, String> {
         // Check that fields without defaults have been provided
         let maximum_length_udp_queue_packages = self
@@ -837,6 +925,7 @@ impl WsConnectParamBuilder {
             self.length_trimming_range,
             max_len_file,
             intermediate_questionable_packages_queue,
+            self.safe_mesh,
         )
     }
 }

@@ -1827,3 +1827,69 @@ mod tests_vec_padd {
         }
     }
 }
+
+mod tests_add_u64_i64 {
+    #![allow(clippy::arithmetic_side_effects)]
+    use super::*;
+
+    const UNDERFLOW_ERR: &str = "underflow occurred subtracting absolute";
+    const OVERFLOW_ERR: &str = "overflow occurred adding positive";
+
+    #[test]
+    fn test_add_u64_i64_matrix() {
+        let cases: &[(u64, i64, bool, Result<u64, &str>)] = &[
+            (0, 0, false, Ok(0)),
+            (5, 0, false, Ok(5)),
+            (5, 0, true, Ok(5)),
+            (0, 1, false, Ok(1)),
+            (10, 10, false, Ok(20)),
+            (10, 10, true, Ok(20)),
+            (u64::MAX, 1, false, Err(OVERFLOW_ERR)),
+            (u64::MAX, 1, true, Err(OVERFLOW_ERR)),
+            (1 << 63, i64::MAX, false, Ok(u64::MAX)),
+            ((1 << 63) + 1, i64::MAX, false, Err(OVERFLOW_ERR)),
+            (u64::MAX, -1, false, Ok(u64::MAX - 1)),
+            (u64::MAX, -1, true, Ok(u64::MAX - 1)),
+            (5, -5, false, Ok(0)),
+            (5, -5, true, Ok(0)),
+            (4, -5, false, Err(UNDERFLOW_ERR)),
+            (4, -5, true, Ok(0)),
+            (0, -1, false, Err(UNDERFLOW_ERR)),
+            (0, -1, true, Ok(0)),
+        ];
+
+        for &(a, b, zero_if, expected) in cases {
+            let expected = expected.map_err(|msg| msg.to_string());
+            assert_eq!(
+                add_u64_i64(a, b, zero_if),
+                expected,
+                "a={a}, b={b}, zero_if_in_sub_a_less_than_b={zero_if}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_add_u64_i64_i64_min_boundary_matrix() {
+        let two_to_63: u64 = 1 << 63;
+        let cases: &[(u64, i64, bool, Result<u64, &str>)] = &[
+            (0, i64::MIN, true, Ok(0)),
+            (0, i64::MIN, false, Err(UNDERFLOW_ERR)),
+            (two_to_63 - 1, i64::MIN, false, Err(UNDERFLOW_ERR)),
+            (two_to_63 - 1, i64::MIN, true, Ok(0)),
+            (two_to_63, i64::MIN, false, Ok(0)),
+            (two_to_63, i64::MIN, true, Ok(0)),
+            (two_to_63 + 1, i64::MIN, false, Ok(1)),
+            (u64::MAX, i64::MIN, false, Ok(two_to_63 - 1)),
+            (u64::MAX, i64::MIN, true, Ok(two_to_63 - 1)),
+        ];
+
+        for &(a, b, zero_if, expected) in cases {
+            let expected = expected.map_err(|msg| msg.to_string());
+            assert_eq!(
+                add_u64_i64(a, b, zero_if),
+                expected,
+                "a={a}, b={b}, zero_if_in_sub_a_less_than_b={zero_if}"
+            );
+        }
+    }
+}

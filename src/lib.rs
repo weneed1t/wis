@@ -49,6 +49,7 @@ pub(crate) use deep::{
     t0config, t0grouper, t0parsel, t0pology, t1fields, t1queues, t3files_m, t4param, t5conn_new,
     t5connecta, t5coon_d3_rand, t5pack_flds, t5recv, w1rcc, w1types, w1utils,
 };
+pub(crate) mod t3files_recv;
 pub(crate) mod t5close_state;
 pub(crate) mod t5packets;
 

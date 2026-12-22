@@ -124,21 +124,28 @@ pub fn u64_to_1_8bytes(num: u64, bytes: &mut [u8]) -> Result<(), String> {
     bytes.copy_from_slice(src);
     Ok(())
 }
-/// a (+ or -) b  = u64
+/// Adds a signed `i64` edit to a `u64` value.
+///
+/// Non-negative `b` is added with checked arithmetic. Negative `b` subtracts
+/// `b.unsigned_abs()`, so `i64::MIN` is supported and subtracts `1 << 63`.
+/// If that subtraction underflows, returns `Ok(0)` when
+/// `zero_if_in_sub_a_less_than_b` is true, otherwise an error.
+///
+/// # Errors
+/// Returns an error on positive overflow, on conversion failure of non-negative
+/// `b`, or on negative underflow when `zero_if_in_sub_a_less_than_b` is false.
 pub fn add_u64_i64(a: u64, b: i64, zero_if_in_sub_a_less_than_b: bool) -> Result<u64, String> {
     if b >= 0 {
-        a.checked_add(checked_cast!(b.wrapping_abs() => u64, err "b.wrapping_abs() conversion to u64 failed")?)
-            .ok_or("overflow occurred adding positive".to_string())
+        let delta = checked_cast!(b => u64, err "b conversion to u64 failed")?;
+        a.checked_add(delta)
+            .ok_or_else(|| "overflow occurred adding positive".to_string())
     } else {
-        a.checked_sub(checked_cast!(b.wrapping_abs() => u64, err "b.wrapping_abs() conversion to u64 failed")?).map_or(
-            if zero_if_in_sub_a_less_than_b {
-                Ok(0)
-            } else {
-                Err("underflow occurred subtracting absolute".to_string())
-            },
-            Ok,
-        )
-        //.ok_or("anderflow occurred  subtracting absolute")
+        let magnitude = b.unsigned_abs();
+        match a.checked_sub(magnitude) {
+            Some(result) => Ok(result),
+            None if zero_if_in_sub_a_less_than_b => Ok(0),
+            None => Err("underflow occurred subtracting absolute".to_string()),
+        }
     }
 }
 ///insert_bits

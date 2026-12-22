@@ -2143,8 +2143,118 @@ mod test_collab {
 
 mod test_result_errors {
     #![allow(clippy::unwrap_used)]
+    #![allow(clippy::arithmetic_side_effects)]
+    #![allow(clippy::float_cmp)]
 
     use crate::t1queues::*;
+    use crate::w1types::WisErr;
+
+    fn fback_snapshot(
+        queue: &WSFbackQueue<f32>,
+    ) -> (Box<[u64]>, usize, (u64, u64, Option<f32>), usize) {
+        (
+            queue.test_get_state(),
+            queue.elems_in_me(),
+            queue.get_min_max_and_first_p(),
+            queue.capacity(),
+        )
+    }
+
+    #[test]
+    fn fback_prepare_failure_leaves_queue_unchanged() {
+        let full_message = "the queue is full".to_string();
+        let diff_message = "The difference between the maximum and minimum counters is greater \
+                            than the counter_slice field can hold."
+            .to_string();
+        let cases: [(&str, &[u64], u64, WisErr<String, String>); 5] = [
+            (
+                "full",
+                &[0, 1, 2, 3],
+                4,
+                WisErr::Warning(full_message.clone()),
+            ),
+            (
+                "full_duplicate",
+                &[0, 1, 2, 3],
+                0,
+                WisErr::Warning(full_message),
+            ),
+            (
+                "diff_capacity",
+                &[0],
+                256,
+                WisErr::Warning(diff_message.clone()),
+            ),
+            (
+                "counter_overflow_upper",
+                &[0],
+                u64::MAX,
+                WisErr::Warning(diff_message.clone()),
+            ),
+            (
+                "counter_overflow_lower",
+                &[u64::MAX],
+                0,
+                WisErr::Warning(diff_message),
+            ),
+        ];
+
+        for (name, initial, candidate, expected) in cases {
+            let mut queue = WSFbackQueue::<f32>::new(1, 4, 256).unwrap();
+            for counter in initial {
+                queue.push(*counter, 1.0).unwrap();
+            }
+            let before = fback_snapshot(&queue);
+            let error = queue.prepare_push(candidate, 99.0).unwrap_err();
+            assert_eq!(error, expected, "{name}: exact failure");
+            assert_eq!(
+                fback_snapshot(&queue),
+                before,
+                "{name}: prepare is read-only"
+            );
+        }
+    }
+
+    #[test]
+    fn fback_prepare_commit_duplicate_is_noop_and_preserves_timestamp() {
+        let cases: [(&str, &[u64], u64); 3] = [
+            ("min_duplicate", &[5, 10], 5),
+            ("max_duplicate", &[5, 10], 10),
+            ("single_duplicate", &[5], 5),
+        ];
+
+        for (name, initial, duplicate) in cases {
+            let mut queue = WSFbackQueue::<f32>::new(1, 8, 256).unwrap();
+            for (index, counter) in initial.iter().enumerate() {
+                queue.push(*counter, 1.0 + index as f32).unwrap();
+            }
+            let before = fback_snapshot(&queue);
+            let prepared = queue.prepare_push(duplicate, 99.0).unwrap();
+            assert_eq!(
+                fback_snapshot(&queue),
+                before,
+                "{name}: prepare is read-only"
+            );
+            queue.commit_push(prepared);
+            assert_eq!(fback_snapshot(&queue), before, "{name}: commit is no-op");
+            assert_eq!(queue.first_p_in_queue(), Some(1.0), "{name}: timestamp");
+        }
+    }
+
+    #[test]
+    fn fback_prepare_success_commits_once() {
+        let mut queue = WSFbackQueue::<f32>::new(1, 8, 256).unwrap();
+        queue.push(5, 1.0).unwrap();
+        let before = fback_snapshot(&queue);
+
+        let prepared = queue.prepare_push(7, 2.0).unwrap();
+        assert_eq!(fback_snapshot(&queue), before);
+        queue.commit_push(prepared);
+
+        assert_eq!(queue.elems_in_me(), 2);
+        assert_eq!(queue.test_get_state().get(..2), Some(&[5, 7][..]));
+        assert_eq!(queue.get_min_max_and_first_p(), (5, 7, Some(1.0)));
+    }
 
     #[test]
     fn remove_unknown_id_returns_ok_none() {

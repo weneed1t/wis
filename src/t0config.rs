@@ -24,7 +24,9 @@
 //! `param.maximum_length_fback_queue_packages`,
 //! `param.maximum_length_queue_unconfirmed_packages`, and
 //! `param.max_num_attempts_resend_package`. Other parameter keys are optional and
-//! fall back to [`crate::t4param::WsConnectParamBuilder`] defaults.
+//! fall back to [`crate::t4param::WsConnectParamBuilder`] defaults. The optional
+//! boolean `param.safe_mesh` (default `false`) requires every topology variant to
+//! contain a TTL field; [`ConnectionConfig::to_wis`] always serializes it.
 //!
 //! Connection keys:
 //!
@@ -419,6 +421,7 @@ impl ConfigSpec {
             max_num_attempts_resend_package,
             max_len_file,
             intermediate_questionable_packages_queue,
+            safe_mesh,
             percent_fake_any_packets,
             length_trimming_range,
             ttl,
@@ -485,6 +488,7 @@ impl ConfigSpec {
             intermediate_questionable_packages_queue,
             intermediate_questionable_packages_queue
         );
+        apply_optional!(builder, safe_mesh, safe_mesh);
         if let Some(value) = percent_fake_any_packets {
             builder = builder.percent_fake_any_packets(Some(value));
         }
@@ -554,6 +558,7 @@ struct ParamSpec {
     max_num_attempts_resend_package: Option<usize>,
     max_len_file: Option<MaxLenFileSpec>,
     intermediate_questionable_packages_queue: Option<bool>,
+    safe_mesh: Option<bool>,
     percent_fake_any_packets: Option<f32>,
     length_trimming_range: Option<usize>,
     ttl: Option<TtlSpec>,
@@ -670,6 +675,7 @@ fn parse_params(values: &mut BTreeMap<String, Value>) -> Result<ParamSpec, Strin
             values,
             "param.intermediate_questionable_packages_queue",
         )?,
+        safe_mesh: take_optional_bool(values, "param.safe_mesh")?,
         percent_fake_any_packets: take_optional_f32(values, "param.percent_fake_any_packets")?,
         length_trimming_range: take_optional_usize(values, "param.length_trimming_range")?,
         ttl,
@@ -1113,6 +1119,7 @@ fn push_param_fields(
         "param.intermediate_questionable_packages_queue",
         param.intermediate_questionable_packages_queue(),
     );
+    push_bool(fields, "param.safe_mesh", param.safe_mesh());
     if let Some(value) = percent_fake_any_packets {
         push_f32(fields, "param.percent_fake_any_packets", value);
     }

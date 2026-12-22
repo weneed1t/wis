@@ -415,4 +415,136 @@ mod tests {
         let err = Codec::parse(input).unwrap_err();
         assert_eq!(err, "invalid hex digit");
     }
+
+    const INVALID_FIELD_NAME_ERROR: &str =
+        "invalid field name: only ASCII letters, digits, '_', '.', and '-' are allowed";
+
+    #[test]
+    fn valid_field_names_roundtrip_all_value_variants() {
+        let names = [
+            "a",
+            "A0",
+            "_",
+            ".",
+            "-",
+            "param.ttl.max",
+            "seeds.user_field",
+            "field-1",
+        ];
+        let values = [
+            Value::Float(3.5),
+            Value::Float(-0.0),
+            Value::Unsigned(0),
+            Value::Unsigned(1),
+            Value::Unsigned(u64::MAX),
+            Value::String("hello 🦀".to_string()),
+            Value::Bytes(vec![0x00, 0xff].into_boxed_slice()),
+            Value::Byte(0),
+            Value::Byte(0xff),
+            Value::Bool(true),
+            Value::Bool(false),
+        ];
+        for name in names {
+            for expected in &values {
+                let fields = [Field {
+                    name: name.to_string(),
+                    value: expected.clone(),
+                }];
+                let serialized = Codec::serialize(&fields).unwrap();
+                let parsed = Codec::parse(&serialized).unwrap();
+                assert_eq!(
+                    parsed.as_ref(),
+                    &fields[..],
+                    "round-trip failed for name {name:?} value {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn serialize_rejects_invalid_field_names() {
+        let invalid_names = [
+            "",
+            "@",
+            ";",
+            "a@b",
+            "a;b",
+            "a@uu_01;b",
+            " ",
+            "a b",
+            "\0",
+            "\r",
+            "\n",
+            "\t",
+            "\u{7f}",
+            "\u{85}",
+            "имя",
+        ];
+        for name in invalid_names {
+            let fields = [Field {
+                name: name.to_string(),
+                value: Value::Byte(0),
+            }];
+            let err = Codec::serialize(&fields).unwrap_err();
+            if name.is_empty() {
+                assert_eq!(err, "field name cannot be empty");
+            } else {
+                assert_eq!(err, INVALID_FIELD_NAME_ERROR, "name {name:?}");
+            }
+        }
+
+        let multi_field = [
+            Field {
+                name: "valid".to_string(),
+                value: Value::Bool(true),
+            },
+            Field {
+                name: "bad name".to_string(),
+                value: Value::Bool(false),
+            },
+        ];
+        assert_eq!(
+            Codec::serialize(&multi_field).unwrap_err(),
+            INVALID_FIELD_NAME_ERROR
+        );
+    }
+
+    #[test]
+    fn parse_rejects_invalid_field_names() {
+        let cases = [
+            ("", "field name cannot be empty"),
+            (" ", INVALID_FIELD_NAME_ERROR),
+            ("a b", INVALID_FIELD_NAME_ERROR),
+            ("\0", INVALID_FIELD_NAME_ERROR),
+            ("\r", INVALID_FIELD_NAME_ERROR),
+            ("\n", INVALID_FIELD_NAME_ERROR),
+            ("\t", INVALID_FIELD_NAME_ERROR),
+            ("\u{7f}", INVALID_FIELD_NAME_ERROR),
+            ("\u{85}", INVALID_FIELD_NAME_ERROR),
+            ("имя", INVALID_FIELD_NAME_ERROR),
+        ];
+        for (name, expected_error) in cases {
+            let input = format!("wis:{name}@b_01");
+            let err = Codec::parse(&input).unwrap_err();
+            assert_eq!(err, expected_error, "name {name:?}");
+        }
+    }
+
+    #[test]
+    fn parse_rejects_delimiter_field_name_injections() {
+        let cases = [
+            ("@", "wis:@@b_01", "field name cannot be empty"),
+            (";", "wis:;@b_01", "field name cannot be empty"),
+            ("a@b", "wis:a@b@b_01", "invalid type specifier"),
+            ("a;b", "wis:a;b@b_01", "invalid field format: missing '@'"),
+            ("a@uu_01;b", "wis:a@uu_01;b@x_01", "invalid type specifier"),
+        ];
+        for (name, input, expected_fragment) in cases {
+            let err = Codec::parse(input).unwrap_err();
+            assert!(
+                err.contains(expected_fragment),
+                "name {name:?} produced unexpected error {err:?}"
+            );
+        }
+    }
 }

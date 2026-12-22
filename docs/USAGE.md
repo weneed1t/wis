@@ -136,6 +136,8 @@ let scheme = PackScheme::GroupPack(group);
 Keep the variants compatible with your `TrickyBMaker` implementation: it selects the byte that `PackScheme::get_topol` / `GroupTopology::get_from_u8` uses to choose a topology. The high-level `parse_packet_with_scheme` wrapper performs topology selection before public parsing. If you call the raw `wis::deep::t5pack_flds::get_all_pub_info_of_package` function, select the topology first: for a `GroupPack`, read the byte at `group.tricky_position()` from the raw packet (or `0` when the group has no tricky position) and call `group.get_from_u8(byte, PackTypeGroup::Any)`; for `OnePack`, the one topology applies to every packet.
 
 > The production `GroupTopology` API is deliberately validated and rejects incompatible field lengths or missing tricky-byte positions. The mesh256 test matrix constructs 255 variants and verifies that all are usable.
+>
+> **Mixed-TTL mesh warning:** if some topology variants lack a `TTL` field, packets using those variants have no TTL/hop-limit protection and may live forever or loop. You must ensure packet lifetime yourself (for example by another protocol mechanism), use only TTL-enabled variants, or enable `safe_mesh(true)`, which rejects any scheme where not every variant has a `TTL` field.
 
 ## 4. Implement the algorithms
 
@@ -234,6 +236,7 @@ let param = WsConnectParamBuilder::new(scheme)
     .instant_feedback_on_packet_loss(false)
     .max_len_file(Some(10 * 1024 * 1024))
     .intermediate_questionable_packages_queue(true)
+    .safe_mesh(true)                // reject schemes where any variant lacks TTL
     .ttl_max_start_cost(ttl)
     .percent_fake_any_packets(None) // Some(0.1) means 10% fake traffic
     .length_trimming_range(None)    // Some(n) randomizes payload length
@@ -248,9 +251,11 @@ Notes that prevent common configuration mistakes:
 - `sleep_time_fback` is `>= 0` and `<= max_ms_latency`.
 - `rto_noise_filtering` is `>= 0` and `<= max_ms_latency / 2`.
 - Queue constraints: `maximum_length_fback_queue_packages <= maximum_length_queue_unconfirmed_packages <= maximum_length_udp_queue_packages`; equality is accepted. All must be positive and fit within the topology's counter capacity. The fback queue must also fit in one fback packet at the configured MTU; `build()` returns an error if it is too large rather than silently reducing it. Start with conservative values and use the builder's validation errors to adjust them.
+- Validation is structural/protocol only: it does not enforce a hard memory cap or reserve a memory budget. Connection construction preallocates buffers sized from `mtu` and the queue lengths (for example `vec![0; mtu]` and queue arrays), so choosing `mtu` and queue sizes for your target memory budget is the caller's responsibility; values that pass validation can still cause huge allocations, OOM, or process abort when a connection is constructed.
 - `percent_fake_any_packets` accepts a fraction in `(0.0, 1.0]`, despite its name. Use `FakeMode::Random` when sending to honor it; `FakeMode::Real` / `FakeMode::Fake` force a behavior.
 - `length_trimming_range` is 1..=mtu and requires a `Randomer` and `Seeds::random`.
-- `ttl_max_start_cost(ttl)` is required if and only if the topology has a `TTL` field.
+- `ttl_max_start_cost(ttl)` is required if and only if the scheme has at least one `TTL` field.
+- `safe_mesh(true)` hard-requires every topology variant in the scheme to contain a `TTL` field; `build()` rejects schemes with mixed TTL/no-TTL variants or no TTL field at all. The default `safe_mesh(false)` preserves mixed-TTL acceptance. **If you build a mesh network and some topology variants lack a `TTL` field, you must ensure packets cannot live forever yourself:** those variants have no TTL/hop-limit protection, so packets may live forever or loop. Use only TTL-enabled variants or set `safe_mesh(true)` to reject any such scheme.
 - `max_len_file` defaults to 10 MiB. `Some(0)` is rejected, and `None` does not disable the limit for a live connection: `WSFileSplitter::new(None)` applies the 10 MiB `DEFAULT_MAX_RECV_FILE_SIZE` fallback. Use a positive explicit limit for bounded memory.
 - `intermediate_questionable_packages_queue(true)` keeps packets that failed authentication during an unfinished handshake so they can be retried after a key switch. It is useful on reordering links; it is optional.
 - `WsConnectParam` is cheap to clone/share as a configuration object; each connection copies the parameter into an internal `Rcc` (compile-time selected `WsArc` or `WsRc`).
@@ -280,7 +285,7 @@ Supported keys are flat and indexed:
 - `scheme.one.fields` for a single topology
 - `scheme.group.count`, `scheme.group.<i>.key`, `scheme.group.<i>.type` (`data`, `fback`, `any`), and `scheme.group.<i>.fields` for grouped topologies (up to 255 variants)
 - required parameter keys: `param.maximum_length_udp_queue_packages`, `param.maximum_length_fback_queue_packages`, `param.maximum_length_queue_unconfirmed_packages`, `param.max_num_attempts_resend_package`
-- optional parameter keys: `param.mtu`, `param.instant_feedback_on_packet_loss`, `param.max_ms_latency`, `param.min_ms_latency`, `param.start_ms_latency`, `param.latency_increase_coefficient`, `param.sleep_time_fback`, `param.rto_noise_filtering`, `param.max_len_file` (`default`, `none`, or a positive integer), `param.intermediate_questionable_packages_queue`, `param.percent_fake_any_packets`, `param.length_trimming_range`
+- optional parameter keys: `param.mtu`, `param.instant_feedback_on_packet_loss`, `param.max_ms_latency`, `param.min_ms_latency`, `param.start_ms_latency`, `param.latency_increase_coefficient`, `param.sleep_time_fback`, `param.rto_noise_filtering`, `param.max_len_file` (`default`, `none`, or a positive integer), `param.intermediate_questionable_packages_queue`, `param.safe_mesh`, `param.percent_fake_any_packets`, `param.length_trimming_range`
 - TTL keys (all four if any): `param.ttl.max`, `param.ttl.edit`, `param.ttl.start`, `param.ttl.forced_pruning`
 - connection keys: `connection.default_enc_key` (required by `parse_connection_config`), `seeds.handmaker` (required by `parse_connection_config`), and optional `seeds.nonce`, `seeds.random`, `seeds.user_field`, `seeds.crc`, `seeds.tricky`
 
@@ -541,6 +546,7 @@ The mesh256 suite uses exactly this public parse/TTL/forward split and verifies 
 - Add `PackFields::TTL(n)` and pass `Ttl::new(max, edit, start, forced_pruning)` to `WsConnectParamBuilder::ttl_max_start_cost`.
 - `edit` is normally negative (for example `-1`) for hop decrement. TTL width and max must fit the selected field size.
 - Public parse applies one TTL edit per call. Relays must check the decremented value before forwarding and drop expired packets.
+- For mesh networks, set `safe_mesh(true)` to require a `TTL` field in every topology variant. With the default `safe_mesh(false)`, schemes where only some variants have `TTL` are still accepted if `ttl_max_start_cost` is set; variants without `TTL` have no hop-lifetime protection and packets may live forever or loop, so the caller must ensure packet lifetime or restrict traffic to TTL-enabled variants.
 
 ### HeadCRC
 

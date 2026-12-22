@@ -571,6 +571,58 @@ mod tests_wis_err {
     }
 }
 
+mod tests_wtype_err {
+    use super::*;
+
+    fn assert_error_traits<T: std::error::Error + std::fmt::Display + Send + Sync>() {}
+
+    #[test]
+    fn wtype_err_implements_standard_error_traits() {
+        assert_error_traits::<WTypeErr>();
+    }
+
+    #[test]
+    fn display_formats_every_variant_and_preserves_message() {
+        let message = "specific context";
+        let cases = [
+            (
+                WTypeErr::LenSizeErr(message.to_string()),
+                format!("length/size error: {message}"),
+            ),
+            (
+                WTypeErr::CompileFieldsErr(message.to_string()),
+                format!("compile fields error: {message}"),
+            ),
+            (
+                WTypeErr::PackageDamaged(message.to_string()),
+                format!("package damaged: {message}"),
+            ),
+            (
+                WTypeErr::WorkTimeErr(message.to_string()),
+                format!("work time error: {message}"),
+            ),
+        ];
+
+        for (err, expected) in cases {
+            assert_eq!(expected, err.to_string());
+            assert_eq!(expected, format!("{err}"));
+            assert_eq!(message, err.err_to_str());
+            assert!(err.to_string().contains(&err.err_to_str()));
+        }
+    }
+
+    #[test]
+    fn wtype_err_converts_to_boxed_error_trait_object() {
+        let err = WTypeErr::PackageDamaged("corrupted payload".to_string());
+        let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(err.clone());
+        assert_eq!("package damaged: corrupted payload", boxed.to_string());
+        assert!(boxed.source().is_none());
+
+        let plain: Box<dyn std::error::Error> = Box::new(err);
+        assert_eq!("package damaged: corrupted payload", plain.to_string());
+    }
+}
+
 mod test_ttl {
     use super::*;
 

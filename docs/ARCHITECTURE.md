@@ -32,7 +32,7 @@ All low-level modules are declared under `src/deep.rs` and accessed as `wis::dee
 | `t1fields` | field getters/setters, `payload_sls_mut`, `crypt`, counter/TTL/CRC/user-field helpers | Low-level wire-field encoding/decoding, head CRC, TTL edits, payload views, and in-place encryption/decryption. |
 | `t1queues` | `WSUdpLike`, `WSWaitQueue`, `WSFbackQueue`, `WSTcpLike` | Reorder/deduplicate queue, unconfirmed send queue, acknowledgement queue, and stream-to-packet splitter. |
 | `t1dumb_srct` | `DumpNonser`, `DumpTricker`, `DumpCrcser`, `DumpThrasher`, `DumpRandomer`, `DumpEnc`, `DumpEndCrypt`, `DumpHandMaker` | Deterministic test-only trait stubs. Not secure; most methods panic outside `cfg(test)`. |
-| `t3files_m` | `WSFileSplitter`, `DEFAULT_MAX_RECV_FILE_SIZE` | One-file-at-a-time chunking and reassembly with transactional cursors and size limits. |
+| `t3files_m` | `WSFileSplitter`, `DEFAULT_MAX_RECV_FILE_SIZE` | One-file-at-a-time chunking and reassembly with transactional cursors/bodies and size limits. |
 | `t4param` | `WsConnectParam`, `WsConnectParamBuilder`, `RandConfig`, `NeedyParam`, `get_max_len_ctr_len_ttl_len_opt` | Static per-connection configuration, validation, and derived limits. |
 | `t5conn_new` | `WsConnection`, `Seeds`, `DATA_START_CTR`, `FBACK_START_CTR`, connection getters | Connection state, construction, generic algorithm owners, and state accessors. |
 | `t5connecta` | `send_data`, `send_fback`, `send_resending`, `next_wake_in`, `next_close_in`, `poll_close`, `WakeState`, `WakeDeadline`, `RecvOutcome`, re-exported `SendResult`/`SendOutcome`/`SendKind`/`PayloadErr`, `kill`, `paste_file`, `check_paste_file` | Outbound packet paths, close control, scheduler snapshot, file enqueue, and close requests. |
@@ -184,10 +184,10 @@ The application drives close by continuing the same pump loop (`send_data`, `sen
 
 - `WSUdpLike` tracks reorder/dedup state over a bounded window; windows are derived from the topology counter width and configured queue capacities.
 - `WSWaitQueue` stores unacknowledged reliable packets and their RTO/attempt metadata; `WSFbackQueue` batches acknowledged counters within the overhead budget of one fback packet.
-- `WSFileSplitter` keeps at most one active outgoing and one active incoming file; the builder/splitter limits file size (10 MiB fallback) to bound reassembly memory.
-- Connection construction preallocates packet and queue buffers sized from MTU/queue settings. Choose them for your target memory budget; the builder rejects inconsistent/oversized combinations.
+- `WSFileSplitter` keeps at most one active outgoing and one active incoming file; incoming reassembly keeps committed and tentative body state in one transactional slot and moves buffers instead of cloning them. The builder/splitter limits file size (10 MiB fallback) to bound reassembly memory.
+- Connection construction preallocates packet and queue buffers sized from MTU/queue settings (for example `vec![0; mtu]` and queue arrays). `WsConnectParam` validation is structural/protocol only and does not enforce a memory cap or reserve a memory budget. Choose `mtu` and queue sizes for your target memory budget: values that pass validation can still cause huge allocations, OOM, or process abort when a connection is constructed.
 - Packet fields are checked for arithmetic overflow and bounds; public APIs avoid indexing/unwrap paths in library code.
-- `PackTopology`/`WsConnectParam` validation rejects invalid combinations at construction rather than deferring errors to packet time.
+- `PackTopology`/`WsConnectParam` validation rejects structurally/protocol-invalid combinations at construction rather than deferring errors to packet time; it does not enforce a memory cap.
 
 ## 10. Trust and security notes
 

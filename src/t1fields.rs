@@ -176,6 +176,8 @@ pub fn set_tricky_byte(
 /// packet. When it is `false`, the stored CRC is left unchanged and only compared.
 /// Validation should use `false`; repeated validation on corrupted data then cannot
 /// overwrite the original value with a newly generated one.
+/// If `crcfn` returns an error, the original CRC bytes are restored before returning
+/// `Err(WTypeErr::PackageDamaged(_))`.
 pub fn set_get_head_crc<F>(
     create_new_crc_summ: bool,
     pack: &mut [u8],
@@ -185,71 +187,111 @@ pub fn set_get_head_crc<F>(
 where
     F: FnMut(&[u8], &mut [u8]) -> Result<(), String>,
 {
-    if let Some((start, end, len)) = topology.head_crc_slice() {
-        if len > t0pology::MAXIMAL_CRC_LEN {
-            return Err(WTypeErr::LenSizeErr(
-                "len >  t2page::MAXIMAL_CRC_LEN".to_string(),
-            ));
-        }
-
-        let encrypt_start_pos = topology.encrypt_start_pos();
-        if pack.len() <= encrypt_start_pos || pack.len() <= end {
-            return Err(WTypeErr::LenSizeErr("pack len non correct".to_string()));
-        }
-
-        let head_end = encrypt_start_pos;
-        let head = pack
-            .get_mut(..head_end)
-            .ok_or(WTypeErr::LenSizeErr("pack len non correct".to_string()))?;
-
-        let mut temp_old = [0_u8; t0pology::MAXIMAL_CRC_LEN];
-        let mut temp_new = [0_u8; t0pology::MAXIMAL_CRC_LEN];
-
-        {
-            let head_sl = head
-                .get_mut(start..end)
-                .ok_or(WTypeErr::LenSizeErr("invalid crc slice range".to_string()))?;
-            let temp_old_slice = temp_old
-                .get_mut(..len)
-                .ok_or(WTypeErr::LenSizeErr("temp_old slice error".to_string()))?;
-            temp_old_slice.copy_from_slice(head_sl);
-            head_sl.fill(0);
-        }
-
-        let temp_new_slice = temp_new
-            .get_mut(..len)
-            .ok_or(WTypeErr::LenSizeErr("temp_new slice error".to_string()))?;
-        //
-        crcfn(head, temp_new_slice).map_err(WTypeErr::PackageDamaged)?;
-        //
-        let target_slice = head
-            .get_mut(start..end)
-            .ok_or(WTypeErr::LenSizeErr("invalid crc slice range".to_string()))?;
-        let source_slice = if create_new_crc_summ {
-            temp_new
-                .get(..len)
-                .ok_or(WTypeErr::LenSizeErr("temp_new get error".to_string()))?
-        } else {
-            temp_old
-                .get(..len)
-                .ok_or(WTypeErr::LenSizeErr("temp_old get error".to_string()))?
-        };
-
-        target_slice.copy_from_slice(source_slice);
-
-        let new_slice = temp_new
-            .get(..len)
-            .ok_or(WTypeErr::LenSizeErr("temp_new compare error".to_string()))?;
-        let old_slice = temp_old
-            .get(..len)
-            .ok_or(WTypeErr::LenSizeErr("temp_old compare error".to_string()))?;
-
-        return Ok(new_slice == old_slice);
+    let Some((start, end, len)) = topology.head_crc_slice() else {
+        return Err(WTypeErr::CompileFieldsErr(
+            "head_crc_slice not in PackTopology".to_string(),
+        ));
+    };
+    if len > t0pology::MAXIMAL_CRC_LEN {
+        return Err(WTypeErr::LenSizeErr(
+            "len >  t2page::MAXIMAL_CRC_LEN".to_string(),
+        ));
     }
 
-    Err(WTypeErr::CompileFieldsErr(
-        "head_crc_slice not in PackTopology".to_string(),
-    ))
+    let encrypt_start_pos = topology.encrypt_start_pos();
+    if pack.len() <= encrypt_start_pos || pack.len() <= end {
+        return Err(WTypeErr::LenSizeErr("pack len non correct".to_string()));
+    }
+
+    let head = pack
+        .get_mut(..encrypt_start_pos)
+        .ok_or(WTypeErr::LenSizeErr("pack len non correct".to_string()))?;
+
+    let mut temp_old = [0_u8; t0pology::MAXIMAL_CRC_LEN];
+    let mut temp_new = [0_u8; t0pology::MAXIMAL_CRC_LEN];
+    let temp_new_slice = temp_new
+        .get_mut(..len)
+        .ok_or_else(|| WTypeErr::LenSizeErr("temp_new slice error".to_string()))?;
+    zero_head_crc(head, start, end, &mut temp_old, len)?;
+
+    if let Err(err) = crcfn(head, temp_new_slice).map_err(WTypeErr::PackageDamaged) {
+        restore_crc_bytes(head, start, end, &temp_old, len)?;
+        return Err(err);
+    }
+
+    let source_slice = if create_new_crc_summ {
+        temp_new
+            .get(..len)
+            .ok_or_else(|| WTypeErr::LenSizeErr("temp_new get error".to_string()))?
+    } else {
+        temp_old
+            .get(..len)
+            .ok_or_else(|| WTypeErr::LenSizeErr("temp_old get error".to_string()))?
+    };
+
+    if let Err(err) = write_crc_bytes(head, start, end, source_slice) {
+        restore_crc_bytes(head, start, end, &temp_old, len)?;
+        return Err(err);
+    }
+
+    let new_slice = temp_new
+        .get(..len)
+        .ok_or_else(|| WTypeErr::LenSizeErr("temp_new compare error".to_string()))?;
+    let old_slice = temp_old
+        .get(..len)
+        .ok_or_else(|| WTypeErr::LenSizeErr("temp_old compare error".to_string()))?;
+
+    Ok(new_slice == old_slice)
+}
+
+fn zero_head_crc(
+    head: &mut [u8],
+    start: usize,
+    end: usize,
+    saved: &mut [u8],
+    len: usize,
+) -> Result<(), WTypeErr> {
+    let head_sl = head
+        .get_mut(start..end)
+        .ok_or_else(|| WTypeErr::LenSizeErr("invalid crc slice range".to_string()))?;
+    let saved_sl = saved
+        .get_mut(..len)
+        .ok_or_else(|| WTypeErr::LenSizeErr("temp_old slice error".to_string()))?;
+    if saved_sl.len() != head_sl.len() {
+        return Err(WTypeErr::LenSizeErr("crc slice len mismatch".to_string()));
+    }
+    saved_sl.copy_from_slice(head_sl);
+    head_sl.fill(0);
+    Ok(())
+}
+
+fn write_crc_bytes(
+    head: &mut [u8],
+    start: usize,
+    end: usize,
+    source: &[u8],
+) -> Result<(), WTypeErr> {
+    let target = head
+        .get_mut(start..end)
+        .ok_or_else(|| WTypeErr::LenSizeErr("invalid crc slice range".to_string()))?;
+    if target.len() != source.len() {
+        return Err(WTypeErr::LenSizeErr("crc slice len mismatch".to_string()));
+    }
+    target.copy_from_slice(source);
+    Ok(())
+}
+
+fn restore_crc_bytes(
+    head: &mut [u8],
+    start: usize,
+    end: usize,
+    saved: &[u8],
+    len: usize,
+) -> Result<(), WTypeErr> {
+    let source = saved
+        .get(..len)
+        .ok_or_else(|| WTypeErr::LenSizeErr("temp_old get error".to_string()))?;
+    write_crc_bytes(head, start, end, source)
 }
 
 pub(crate) fn ttl_corr(ttl: &Ttl, ttl_t: &mut u64) -> Result<(), WTypeErr> {
