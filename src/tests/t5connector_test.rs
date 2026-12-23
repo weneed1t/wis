@@ -28,6 +28,22 @@ type Dumdwcn = WsConnection<
 use crate::t1dumb_srct::*;
 #[cfg(test)]
 use crate::{t0pology, t4param};
+
+#[cfg(test)]
+fn dum_validated<'a>(
+    param: &'a crate::t4param::WsConnectParam,
+    key: &'a [u8],
+    seeds: &'a Seeds,
+) -> crate::t5validation::ValidatedAlgorithms<
+    'a,
+    DumpHandMaker<DumpEndCrypt>,
+    DumpCrcser,
+    DumpEnc,
+    DumpEndCrypt,
+> {
+    crate::t5validation::validated_for_tests(param, key, seeds)
+}
+
 #[cfg(test)]
 ///for test only
 ///
@@ -65,11 +81,10 @@ pub fn fast_wconn_maker() -> Dumdwcn {
         tricky: Some(Box::new([7, 7, 7, 7u8])),
     };
 
+    let validated = dum_validated(&result, &[1, 1, 1, 1], &seeds);
     let ret = <Dumdwcn>::new(
-        &result,
-        &[1, 1, 1, 1],
+        &validated,
         MyRole::Initiator,
-        &seeds,
         &Identified {
             my_metall_id: 999,
             my_s_r_id: None,
@@ -116,11 +131,10 @@ mod test_new {
             handmaker: Box::new([9, 9, 9, 9u8]),
             tricky: Some(Box::new([7, 7, 7, 7u8])),
         };
+        let validated = dum_validated(&result, &[1, 1, 1, 1], &seeds);
         let te1: Result<Dumdwcn, WisErr<String, String>> = WsConnection::new(
-            &result,
-            &[1, 1, 1, 1],
+            &validated,
             MyRole::Initiator,
-            &seeds,
             &Identified {
                 my_metall_id: 999,
                 my_s_r_id: None,
@@ -165,11 +179,10 @@ mod test_new {
             tricky: Some(Box::new([7, 7, 7, 7u8])),
         };
 
+        let validated = dum_validated(&result, &[1, 1, 1, 1], &seeds);
         let te1: Dumdwcn = <Dumdwcn>::new(
-            &result,
-            &[1, 1, 1, 1],
+            &validated,
             MyRole::Initiator,
-            &seeds,
             &Identified {
                 my_metall_id: 999,
                 my_s_r_id: None,
@@ -231,11 +244,10 @@ mod test_new {
             tricky: Some(Box::new([7, 7, 7, 7u8])),
         };
 
+        let validated = dum_validated(&result, &[1, 1, 1, 1], &seeds);
         let te1: Result<Dumdwcn, WisErr<String, String>> = WsConnection::new(
-            &result,
-            &[1, 1, 1, 1],
+            &validated,
             MyRole::Initiator,
-            &seeds,
             &Identified {
                 my_metall_id: 999,
                 my_s_r_id: None,
@@ -279,11 +291,10 @@ mod test_new {
             tricky: Some(Box::new([7, 7, 7, 7u8])),
         };
 
+        let validated = dum_validated(&result, &[1, 1, 1, 1], &seeds);
         let te1: Result<Dumdwcn, WisErr<String, String>> = WsConnection::new(
-            &result,
-            &[1, 1, 1, 1],
+            &validated,
             MyRole::Initiator,
-            &seeds,
             &Identified {
                 my_metall_id: 999,
                 my_s_r_id: Some(Ids {
@@ -331,11 +342,10 @@ mod test_new {
             handmaker: Box::new([9, 9, 9, 9u8]),
             tricky: Some(Box::new([7, 7, 7, 7u8])),
         };
+        let validated = dum_validated(&result, &[1, 1, 1, 1], &seeds);
         let te1: Result<Dumdwcn, WisErr<String, String>> = WsConnection::new(
-            &result,
-            &[1, 1, 1, 1],
+            &validated,
             MyRole::Initiator,
-            &seeds,
             &Identified {
                 my_metall_id: 999,
                 my_s_r_id: Some(Ids {
@@ -379,11 +389,10 @@ mod test_new {
             tricky: Some(Box::new([7, 7, 7, 7u8])),
         };
 
+        let validated = dum_validated(&result, &[1, 1, 1, 1], &seeds);
         let te1: Result<Dumdwcn, WisErr<String, String>> = WsConnection::new(
-            &result,
-            &[1, 1, 1, 1],
+            &validated,
             MyRole::Initiator,
-            &seeds,
             &Identified {
                 my_metall_id: 999,
                 my_s_r_id: Some(Ids {
@@ -433,11 +442,10 @@ mod test_new {
             tricky: Some(Box::new([7, 7, 7, 7u8])),
         };
 
+        let validated = dum_validated(&result, &[1, 1, 1, 1], &seeds);
         let te1: Result<Dumdwcn, WisErr<String, String>> = WsConnection::new(
-            &result,
-            &[1, 1, 1, 1],
+            &validated,
             MyRole::Initiator,
-            &seeds,
             &Identified {
                 my_metall_id: 999,
                 my_s_r_id: Some(Ids {
@@ -513,11 +521,10 @@ mod test_new {
             tricky: Some(Box::new([7, 7, 7, 7u8])),
         };
 
+        let validated = dum_validated(&result, &[1, 1, 1, 1], &seeds);
         let te1: Result<Dumdwcn, WisErr<String, String>> = WsConnection::new(
-            &result,
-            &[1, 1, 1, 1],
+            &validated,
             MyRole::Initiator,
-            &seeds,
             &Identified {
                 my_metall_id: 999,
                 my_s_r_id: Some(Ids {
@@ -568,11 +575,10 @@ mod test_new {
             tricky: Some(Box::new([7, 7, 7, 7u8])),
         };
 
+        let validated = dum_validated(&result, &[1, 1, 1, 1], &seeds);
         let te1: Result<Dumdwcn, WisErr<String, String>> = WsConnection::new(
-            &result,
-            &[1, 1, 1, 1],
+            &validated,
             MyRole::Initiator,
-            &seeds,
             &Identified {
                 my_metall_id: 999,
                 my_s_r_id: Some(Ids {
@@ -634,11 +640,10 @@ mod test_new {
             tricky: Some(Box::new([7, 7, 7, 7u8])),
         };
 
+        let validated = dum_validated(&result, &[1, 1, 1, 1], &seeds);
         let te1: Result<Dumdwcn, WisErr<String, String>> = WsConnection::new(
-            &result,
-            &[1, 1, 1, 1],
+            &validated,
             MyRole::Initiator,
-            &seeds,
             &Identified {
                 my_metall_id: 999,
                 my_s_r_id: Some(Ids {
@@ -691,11 +696,10 @@ mod test_new {
             tricky: Some(Box::new([7, 7, 7, 7u8])),
         };
 
+        let validated = dum_validated(&result, &[1, 1, 1, 1], &seeds);
         let te1: Result<Dumdwcn, WisErr<String, String>> = WsConnection::new(
-            &result,
-            &[1, 1, 1, 1],
+            &validated,
             MyRole::Initiator,
-            &seeds,
             &Identified {
                 my_metall_id: 999,
                 my_s_r_id: Some(Ids {
@@ -742,11 +746,10 @@ mod test_new {
             tricky: Some(Box::new([7, 7, 7, 7u8])),
         };
 
+        let validated = dum_validated(&result, &[1, 1, 1, 1], &seeds);
         let te1: Result<Dumdwcn, WisErr<String, String>> = WsConnection::new(
-            &result,
-            &[1, 1, 1, 1],
+            &validated,
             MyRole::Initiator,
-            &seeds,
             &Identified {
                 my_metall_id: 999,
                 my_s_r_id: Some(Ids {
@@ -793,11 +796,10 @@ mod test_new {
             tricky: Some(Box::new([7, 7, 7, 7u8])),
         };
 
+        let validated = dum_validated(&result, &[1, 1, 1, 1], &seeds);
         let te1: Result<Dumdwcn, WisErr<String, String>> = WsConnection::new(
-            &result,
-            &[1, 1, 1, 1],
+            &validated,
             MyRole::Initiator,
-            &seeds,
             &Identified {
                 my_metall_id: 999,
                 my_s_r_id: Some(Ids {
@@ -851,11 +853,10 @@ mod test_new {
             tricky: Some(Box::new([7, 7, 7, 7u8])),
         };
 
+        let validated = dum_validated(&result, &[1, 1, 1, 1], &seeds);
         let te1: Result<Dumdwcn, WisErr<String, String>> = WsConnection::new(
-            &result,
-            &[1, 1, 1, 1],
+            &validated,
             MyRole::Initiator,
-            &seeds,
             &Identified {
                 my_metall_id: 999,
                 my_s_r_id: Some(Ids {
@@ -911,11 +912,10 @@ mod test_new {
             tricky: Some(Box::new([7, 7, 7, 7u8])),
         };
 
+        let validated = dum_validated(&result, &[1, 1, 1, 1], &seeds);
         let te1: Result<Dumdwcn, WisErr<String, String>> = WsConnection::new(
-            &result,
-            &[1, 1, 1, 1],
+            &validated,
             MyRole::Initiator,
-            &seeds,
             &Identified {
                 my_metall_id: 999,
                 my_s_r_id: Some(Ids {
@@ -990,11 +990,10 @@ mod test_api {
             tricky: Some(Box::new([7, 7, 7, 7u8])),
         };
 
+        let validated = dum_validated(&result, &[1, 1, 1, 1], &seeds);
         let mut te1: Dumdwcn = <Dumdwcn>::new(
-            &result,
-            &[1, 1, 1, 1],
+            &validated,
             MyRole::Initiator,
-            &seeds,
             &Identified {
                 my_metall_id: 999,
                 my_s_r_id: None,
@@ -1377,11 +1376,10 @@ mod tests {
             tricky: Some(Box::new([7, 7, 7, 7u8])),
         };
 
+        let validated = dum_validated(&connect_param, &[1, 1, 1, 1], &seeds);
         <Dumdwcn>::new(
-            &connect_param,
-            &[1, 1, 1, 1],
+            &validated,
             MyRole::Initiator,
-            &seeds,
             &Identified {
                 my_metall_id: 999,
                 my_s_r_id: None,

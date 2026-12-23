@@ -16,6 +16,7 @@ use crate::t4param::WsConnectParam;
 use crate::t5close_state::CloseState;
 use crate::t5pack_flds::MutCockSuck;
 use crate::t5recv::ParsedPacket;
+use crate::t5validation::ValidatedAlgorithms;
 use crate::w1rcc::{Rcc, WsRc};
 use crate::w1types::{
     Crcser, EncWis, EndCryptStuctor, HandMaker, Identified, IntermediatePackets, MyRole, Noncer,
@@ -249,27 +250,30 @@ pub struct WsConnection<
 }
 
 impl_ws_connection! {
-    /// Creates a connection with the supplied parameters, bootstrap key, role, seeds,
-    /// and identity.
+    /// Creates a connection from a validated algorithm proof token and identity.
     ///
-    /// `default_enc_key` protects traffic until the handshake installs the session key.
-    /// `my_role` selects initiator or passive behavior. `seeds` must provide every
-    /// generator required by `connect_param.sheme()` and the enabled random options;
-    /// `handmaker` is always required. `identified` must match the scheme: `my_s_r_id`
+    /// `validated` binds the one-time contract checks to the exact `WsConnectParam`,
+    /// bootstrap key, seeds, and algorithm implementation types. Its `default_enc_key`
+    /// protects traffic until the handshake installs the session key. `my_role` selects
+    /// initiator or passive behavior. `identified` must match the scheme: `my_s_r_id`
     /// is present exactly when sender/receiver fields exist, `id_conn` exactly when
     /// `IdConnect` exists, and sender/receiver ids must differ.
     ///
-    /// For an initiator, construction also initializes and queues the first handshake
-    /// file. Returns [`WisErr::Critical`] when validation or algorithm construction
-    /// fails.
-    #[allow(clippy::too_many_arguments)]
+    /// `new` still performs per-connection structural and seed checks and constructs
+    /// algorithm state, but it does not repeat the contract self-tests already covered
+    /// by the token. For an initiator, construction also initializes and queues the
+    /// first handshake file. Returns [`WisErr::Critical`] when construction fails.
     pub fn new(
-        connect_param: &WsConnectParam,
-        default_enc_key: &[u8],
+        validated: &ValidatedAlgorithms<'_, Thmaker, Tcrcser, Tencrer, EndCpt>,
         my_role: MyRole,
-        seeds: &Seeds,
         identified: &Identified,
-    ) -> Result<Self, WisErr<String, String>> {
+    ) -> Result<Self, WisErr<String, String>>
+    where
+        Thmaker: Clone,
+    {
+        let connect_param = validated.connect_param();
+        let default_enc_key = validated.default_enc_key();
+        let seeds = validated.seeds();
         let pack_sheme = get_needy_pack_param(connect_param.sheme()).map_err(WisErr::Critical)?;
 
         if pack_sheme.idconn_slice_any == identified.id_conn.is_none() {

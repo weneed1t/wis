@@ -19,6 +19,7 @@ use crate::t5connecta::{RecvOutcome, WakeDeadline};
 use crate::t5coon_d3_rand::FakeMode;
 use crate::t5pack_flds::get_all_pub_info_of_package;
 use crate::t5recv::{PacketBytes, ParsedPacket};
+use crate::t5validation::validated_for_tests;
 use crate::w1types::{Crcser, Identified, Ids, MyRole, PackScheme, PackTypeGroup, Ttl, WTypeErr};
 
 use crate::tests::harness_test::{ConnectionSnapshot, NodeId, test_seeds};
@@ -171,8 +172,8 @@ pub fn matrix_connection(
 ) -> KeyedConn {
     let seeds = test_seeds();
     let identified = matrix_identity(metal_id, peer_id, role, MATRIX_CONN_ID);
-    <KeyedConn>::new(param, &OLD_KEY, role, &seeds, &identified)
-        .expect("matrix connection must build")
+    let validated = validated_for_tests(param, &OLD_KEY, &seeds);
+    <KeyedConn>::new(&validated, role, &identified).expect("matrix connection must build")
 }
 
 /// Select one deterministic group variant. The same helper is used by both

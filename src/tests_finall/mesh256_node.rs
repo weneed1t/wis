@@ -19,6 +19,7 @@ use crate::t5connecta::WakeDeadline;
 use crate::t5coon_d3_rand::FakeMode;
 use crate::t5pack_flds::get_all_pub_info_of_package;
 use crate::t5recv::ParsedPacket;
+use crate::t5validation::validated_for_tests;
 use crate::tests::tests_finall::matrix_support::TestRng;
 use crate::tests::tests_finall::mesh256_network::{
     CopyKind, DropReason, Mesh256Network, PacketMeta, PacketTrace, QueuedPacket, file_digest,
@@ -79,7 +80,8 @@ impl Mesh256Handler {
     ) -> Result<Self, String> {
         let seeds = mesh256_seeds(node_id, handler_index);
         let identified = mesh256_identity(node_id, node_send_id, peer.recv_id, role, id_connect);
-        let conn = <Mesh256Conn>::new(param, &[1, 1, 1, 1], role, &seeds, &identified)
+        let validated = validated_for_tests(param, &[1, 1, 1, 1], &seeds);
+        let conn = <Mesh256Conn>::new(&validated, role, &identified)
             .map_err(|error| format!("build mesh256 connection: {error:?}"))?;
         Ok(Self {
             conn,

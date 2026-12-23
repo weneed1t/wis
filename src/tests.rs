@@ -34,6 +34,7 @@ mod t5send_fback_test;
 mod t5send_resending_test;
 mod t5thread_boundary_test;
 mod t5timing_test;
+mod t5validation_test;
 mod t5watchdog_hard_test;
 
 #[path = "tests_finall/mod.rs"]

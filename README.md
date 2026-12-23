@@ -34,7 +34,7 @@ cargo doc --no-deps --open
 - **Reliable delivery over unreliable links** — reorder and duplicate suppression (`WSUdpLike`), unacknowledged-packet tracking (`WSWaitQueue`), resend scheduling, and batched acknowledgements (`WSFbackQueue`).
 - **Stream transport support** — `WSTcpLike` reconstructs packet boundaries from a continuous byte stream when the topology includes a `Len` field.
 - **Authentication boundary** — `WsConnection::recv_data` authenticates a packet before committing counters, queues, files, or close state. The high-level `parse_packet_with_scheme` wrapper selects the topology and returns a `ParsedPacket` for routing; raw `get_all_pub_info_of_package` (`wis::deep::t5pack_flds`) is available for relays and custom topology selection. Parsed metadata is untrusted until authentication.
-- **Pluggable cryptography and handshake** — implement `EncWis`, `EndCryptStuctor`, `Noncer`, `Crcser`, `Randomer`, `Thrasher`, `TrickyBMaker`, and `HandMaker` through traits. No production crypto backend is bundled. `wis::validation` provides contract/security self-test helpers for them.
+- **Pluggable cryptography and handshake** — implement `EncWis`, `EndCryptStuctor`, `Noncer`, `Crcser`, `Randomer`, `Thrasher`, `TrickyBMaker`, and `HandMaker` through traits. No production crypto backend is bundled. `ValidatedAlgorithms::validate` runs the applicable `wis::validation` contract checks once and returns a non-forgeable proof token required by `WsConnection::new`; the same token can be reused for connections with the same configuration, seeds, key, and types.
 - **Traffic and topology options** — optional fake packets, payload-length trimming, user/trash fields, head CRC, nonce fields, sender/receiver IDs, connection IDs, TTL, and grouped/permuted packet layouts.
 - **Multi-hop support** — TTL updates, header-CRC repair, and public header parsing are available for relays. Only the destination feeds a packet into `recv_data`.
 - **Close protocol** — `kill()`, reliable KILL/LAST control packets, retransmission, and `poll_close()` / `is_closed()` lifecycle handling.
@@ -94,9 +94,9 @@ The full matrix test is intentionally fixed at four worker threads. See [Testing
 The short version for an integrator:
 
 1. Choose a `PackTopology` (or a `GroupTopology` / `PackScheme`) and build `WsConnectParam` with `WsConnectParamBuilder`, or load a `ConnectionConfig` from the `wis:` text format.
-2. Implement the cryptographic, random, traffic-shaping, handshake, and tricky-byte traits for your application, and run the `wis::validation` helpers in your tests. The `HandMaker` step machine has a precise call contract; read [Handshake implementation](docs/HANDSHAKE.md) before writing it.
+2. Implement the cryptographic, random, traffic-shaping, handshake, and tricky-byte traits for your application. The `HandMaker` step machine has a precise call contract; read [Handshake implementation](docs/HANDSHAKE.md) before writing it.
 3. Build `Seeds` and an `Identified` value whose optional fields match the chosen topology.
-4. Construct a `WsConnection` with your role (`MyRole::Initiator` or `MyRole::Passive`).
+4. Create the mandatory one-time `ValidatedAlgorithms::validate(&param, &default_enc_key, &seeds)?` proof token; reuse it for all connections with those same inputs. Then construct a `WsConnection` with `WsConnection::new(&validated, role, &identified)` (`MyRole::Initiator` or `MyRole::Passive`). The token runs the applicable `wis::validation` self-tests once; `new` does not rerun them, but still performs per-connection checks.
 5. Drive the connection synchronously:
    - receive transport bytes, parse them with `parse_packet_with_scheme` (or `wis::deep::t5pack_flds::get_all_pub_info_of_package` when selecting topologies manually), and pass the resulting `ParsedPacket` to `recv_data`;
    - use `next_wake_in(now)` to decide when to call `send_data`, `send_resending`, and `send_fback`;
@@ -112,7 +112,7 @@ Wis is a **v0.1.0 implementation under active development**. The core connection
 
 Important limitations to plan for:
 
-- You must supply and validate the production crypto, RNG, handshake, CRC, and tricky-byte implementations. The `wis::validation` helpers check common contract/security failures, but passing them does not prove cryptographic strength.
+- You must supply and validate the production crypto, RNG, handshake, CRC, and tricky-byte implementations. `WsConnection::new` requires a `ValidatedAlgorithms` token produced by `ValidatedAlgorithms::validate`; the underlying `wis::validation` checks cover common contract/security failures for the documented traits, but passing them does not prove cryptographic strength.
 - The mesh256 tests use a deterministic simulated network and virtual clock; they do not replace integration or soak tests over real sockets, OS scheduling, and your actual crypto backend.
 - The full matrix covers four impairment axes with values `0/1/5/20` (percent-like levels) and fixed profile seeds. It is not an exhaustive search of every possible network failure or time distribution.
 - `WsConnection` is single-owner, synchronous state using `WsRc`/`RefCell` internally; it is not designed for concurrent shared access across threads.

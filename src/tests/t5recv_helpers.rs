@@ -29,6 +29,7 @@ pub(crate) use crate::t5pack_flds::{
     MutCockSuck, get_all_pub_info_of_package, init_all_pack_to_send,
 };
 pub(crate) use crate::t5recv::{PacketBytes, ParsedPacket};
+pub(crate) use crate::t5validation::validated_for_tests;
 pub(crate) use crate::tests::harness_test::{
     TestConn, dummy_deferred_packet, test_connection, test_connection_with_fresh_handshake,
     test_param, test_seeds,
@@ -396,7 +397,8 @@ pub(crate) fn keyed_connection(role: MyRole, metal_id: u64) -> KeyedConn {
         my_s_r_id: None,
         id_conn: Some((999, role)),
     };
-    <KeyedConn>::new(&connect_param, &OLD_KEY, role, &seeds, &identified).unwrap()
+    let validated = validated_for_tests(&connect_param, &OLD_KEY, &seeds);
+    <KeyedConn>::new(&validated, role, &identified).unwrap()
 }
 
 pub(crate) fn keyed_install_new_key(

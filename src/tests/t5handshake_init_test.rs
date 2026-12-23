@@ -19,6 +19,7 @@ use crate::t1dumb_srct::{
 use crate::t3files_m::WSFileSplitter;
 use crate::t5conn_new::WsConnection;
 use crate::t5recv::{PacketBytes, ParsedPacket};
+use crate::t5validation::validated_for_tests;
 use crate::tests::harness_test::{clear_send_file, test_connection, test_param, test_seeds};
 use crate::w1types::{
     AtomHandFile, EndCryptStuctor, HandMaker, Identified, IntermediatePackets, MyRole, PackScheme,
@@ -254,8 +255,8 @@ fn scripted_connection(role: MyRole, metal_id: u64) -> ScriptConn {
         my_s_r_id: None,
         id_conn: Some((999, role)),
     };
-    <ScriptConn>::new(&param, &[1, 1, 1, 1], role, &seeds, &identified)
-        .expect("scripted connection must build")
+    let validated = validated_for_tests(&param, &[1, 1, 1, 1], &seeds);
+    <ScriptConn>::new(&validated, role, &identified).expect("scripted connection must build")
 }
 
 fn clear_script_send_file(conn: &mut ScriptConn) {
@@ -747,14 +748,8 @@ fn initiator_construction_rejects_a_non_initiator_first_step() {
         id_conn: Some((999, MyRole::Initiator)),
     };
 
-    let error = <BadInitConn>::new(
-        &param,
-        &[1, 1, 1, 1],
-        MyRole::Initiator,
-        &seeds,
-        &identified,
-    )
-    .unwrap_err();
+    let validated = validated_for_tests(&param, &[1, 1, 1, 1], &seeds);
+    let error = <BadInitConn>::new(&validated, MyRole::Initiator, &identified).unwrap_err();
 
     assert_eq!(
         error,
@@ -775,8 +770,8 @@ fn passive_construction_does_not_inspect_the_first_step() {
         id_conn: Some((999, MyRole::Passive)),
     };
 
-    let conn =
-        <BadInitConn>::new(&param, &[1, 1, 1, 1], MyRole::Passive, &seeds, &identified).unwrap();
+    let validated = validated_for_tests(&param, &[1, 1, 1, 1], &seeds);
+    let conn = <BadInitConn>::new(&validated, MyRole::Passive, &identified).unwrap();
 
     assert!(!conn.file_splitter.i_have_some_send());
     assert!(!conn.handshake_is_end());

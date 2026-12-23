@@ -16,8 +16,9 @@
 //!   [`deep::t0config`], [`deep::t0parsel`], [`deep::t1fields`], [`deep::t1queues`],
 //!   [`deep::t3files_m`], [`deep::w1rcc`], [`deep::w1types`], and [`deep::w1utils`]);
 //!   they are not re-exported as top-level modules.
-//! - [`validation`] contains self-tests for user-provided algorithm traits. Passing
-//!   them is necessary but not sufficient for cryptographic strength.
+//! - [`validation`] contains self-tests for user-provided algorithm traits and the
+//!   [`ValidatedAlgorithms`] proof token required by [`WsConnection::new`]. Passing the
+//!   checks is necessary but not sufficient for cryptographic strength.
 //! - [`deep::t1dumb_srct`] contains deterministic test doubles. They are not production
 //!   cryptography, and most trait methods panic when compiled outside `cfg(test)`.
 //!
@@ -52,6 +53,7 @@ pub(crate) use deep::{
 pub(crate) mod t3files_recv;
 pub(crate) mod t5close_state;
 pub(crate) mod t5packets;
+pub(crate) mod t5validation;
 
 // High-level, ready-to-use API.
 pub use crate::t0config::{
@@ -109,6 +111,8 @@ pub mod validation {
         AtomHandFile, Crcser, EncWis, EndCryptStuctor, HandMaker, MyRole, Noncer, PackScheme,
         PackType, PackTypeGroup, Randomer, StatusDecrypt, Thrasher, TrickyBMaker,
     };
+
+    pub use crate::t5validation::ValidatedAlgorithms;
 
     /// Human-readable failure description with the algorithm context.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -488,6 +492,21 @@ pub mod validation {
         Ok(())
     }
 
+    fn validate_first_handshake_step<TEnd: EndCryptStuctor + Clone>(
+        initiator_step: &Option<AtomHandFile<TEnd>>,
+        passive_step: &Option<AtomHandFile<TEnd>>,
+    ) -> Result<(), ValidationError> {
+        match (initiator_step, passive_step) {
+            (
+                Some(AtomHandFile::InitiatorFileSize(initiator_len)),
+                Some(AtomHandFile::InitiatorFileSize(passive_len)),
+            ) if initiator_len == passive_len && *initiator_len != 0 => Ok(()),
+            _ => Err(fail(
+                "HandMaker: first step must be InitiatorFileSize with equal non-zero sizes",
+            )),
+        }
+    }
+
     fn run_handshake<Thm, TEnd>(
         initiator: &mut Thm,
         passive: &mut Thm,
@@ -501,10 +520,16 @@ pub mod validation {
             if steps >= 100_000 {
                 return Err(fail("HandMaker: handshake exceeded 100000 steps"));
             }
+            let is_first_step = steps == 0;
             steps = steps
                 .checked_add(1)
                 .ok_or_else(|| fail("HandMaker: step counter overflow"))?;
-            match (initiator.next(), passive.next()) {
+            let initiator_step = initiator.next();
+            let passive_step = passive.next();
+            if is_first_step {
+                validate_first_handshake_step(&initiator_step, &passive_step)?;
+            }
+            match (initiator_step, passive_step) {
                 (None, None) => {
                     return Err(fail("HandMaker: ended without EndOfHandMake"));
                 },

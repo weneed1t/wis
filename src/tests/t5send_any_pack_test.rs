@@ -16,6 +16,7 @@ use crate::t1fields::{crypt, get_counter, get_headbyte};
 use crate::t4param::{self, WsConnectParam};
 use crate::t5connecta::{PayloadErr, SendKind, WhatSend};
 use crate::t5coon_d3_rand::FakeMode;
+use crate::t5validation::validated_for_tests;
 use crate::tests::harness_test::{TestConn, test_seeds};
 use crate::w1types::{
     Cryptlag, HeadByteStruct, Identified, MyRole, PackType, PackTypeGroup, Randomer, Ttl, WTypeErr,
@@ -96,7 +97,8 @@ fn new_conn(param: &WsConnectParam) -> TestConn {
         id_conn: Some((999, MyRole::Initiator)),
     };
 
-    <TestConn>::new(param, &[1, 1, 1, 1], MyRole::Initiator, &seeds, &identified).unwrap()
+    let validated = validated_for_tests(param, &[1, 1, 1, 1], &seeds);
+    <TestConn>::new(&validated, MyRole::Initiator, &identified).unwrap()
 }
 
 fn decrypt(

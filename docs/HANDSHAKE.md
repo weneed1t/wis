@@ -8,6 +8,9 @@ The Rust fragments below are schematic and are not compiled doctests. Replace th
 
 Wis provides:
 
+- a mandatory one-time `ValidatedAlgorithms::validate` gate that runs `validate_handshake`
+  and the applicable CRC/encryption/key-container contract checks before any connection
+  can be constructed;
 - a per-connection `Thmaker: HandMaker<EndCpt>` instance created by `WsConnection::new`;
 - file fragmentation/reassembly for handshake messages through the normal reliable data stream;
 - retransmission, reordering, duplicate suppression, and acknowledgement using the bootstrap key;
@@ -78,9 +81,9 @@ A single connection owns one maker instance. The library calls the methods; your
 
 ### `new(my_role, seed)`
 
-- Called once during `WsConnection::new` with the connection's `MyRole` and `Seeds::handmaker`.
-- `seed` is opaque seed material supplied by the caller. It is not transmitted automatically and is not required to be identical on both peers. Use `wis::validation::validate_handshake` to exercise independent initiator/passive seeds; the legacy `validate_handshake_contract` / `hand_maker_tester` helper only exercises identical seeds.
-- Initialize the current step to the first `InitiatorFileSize` step, even on the passive side. The passive connection does not call `next()` at construction before its first receive.
+- Called once during `WsConnection::new` with the connection's `MyRole` and the `Seeds::handmaker` borrowed through the validated token.
+- `seed` is opaque seed material supplied by the caller. It is not transmitted automatically and is not required to be identical on both peers. `ValidatedAlgorithms::validate` calls `validate_handshake` once with independent initiator/passive seeds; the legacy `validate_handshake_contract` / `hand_maker_tester` helper only exercises identical seeds.
+- Initialize the current step to the first `InitiatorFileSize` step, even on the passive side. The passive connection does not call `next()` at construction before its first receive; its implementation type and first-step contract were already checked when the validation token was created.
 - Return `Err(String)` only for unrecoverable initialization failures; construction then fails with `WisErr::Critical`.
 
 ### `next()`
@@ -122,10 +125,11 @@ The connection's behavior is fixed and should be understood before implementing 
 
 ### Construction
 
-1. `WsConnection::new` constructs `Thmaker::new(my_role, &seeds.handmaker)`, initializes the cipher with `default_enc_key`, and creates the key container with that bootstrap key active.
-2. For an **initiator**, construction calls `next()`, requires `InitiatorFileSize(_)`, validates the declared length (`> 0` and `<= max_len_file`), calls `send()`, and queues the returned file in the file splitter. It does not put any packet on the wire yet; `send_data` must be pumped to fragment and send the file.
-3. For a **passive**, construction does not call `next()` or `send()`. The passive connection waits for the initiator's first file.
-4. Any error during initiator handshake initialization makes `WsConnection::new` return `WisErr::Critical`; no usable connection is returned. Passive construction does not validate the first step until the first receive/advance interaction.
+1. Before construction, the application calls `ValidatedAlgorithms::validate(&connect_param, &default_enc_key, &seeds)`. For the handshake it runs `validate_handshake::<Thmaker, EndCpt>()`, which requires the first step on both sides to be `InitiatorFileSize(n)` with equal non-zero sizes. The returned token binds the exact parameters, seeds, key, and generic algorithm types.
+2. `WsConnection::new(&validated, my_role, &identified)` takes `connect_param`, `default_enc_key`, and `seeds` only from the token. It constructs `Thmaker::new(my_role, &seeds.handmaker)`, initializes the cipher with `default_enc_key`, and creates the key container with that bootstrap key active. It does not repeat the self-tests in `validate_handshake`.
+3. For an **initiator**, construction calls `next()`, requires `InitiatorFileSize(_)`, validates the declared length (`> 0` and `<= max_len_file`), calls `send()`, and queues the returned file in the file splitter. It does not put any packet on the wire yet; `send_data` must be pumped to fragment and send the file.
+4. For a **passive**, construction does not call `next()` or `send()`. The passive connection waits for the initiator's first file.
+5. Any error during initiator handshake initialization makes `WsConnection::new` return `WisErr::Critical`; no usable connection is returned. Passive construction still performs per-connection checks before the first receive/advance interaction, while the handshake contract and first-step requirement were already validated once by the token.
 
 ### Outgoing handshake files
 
@@ -263,6 +267,27 @@ wis::validation::validate_handshake_contract::<MyHandshake<MyEndKey>, MyEndKey>(
 ```
 
 Both require `MyHandshake<MyEndKey>: HandMaker<MyEndKey> + Clone`; the legacy helper additionally requires `MyEndKey: EndCryptStuctor + Clone + Debug`.
+
+The mandatory production path is:
+
+```rust
+use wis::ValidatedAlgorithms;
+
+let validated = ValidatedAlgorithms::<MyHandshake<MyEndKey>, MyCrc, MyCipher, MyEndKey>::validate(
+    &param,
+    &default_enc_key,
+    &seeds,
+)?;
+let mut conn = AppConnection::new(&validated, MyRole::Initiator, &identified)?;
+```
+
+`ValidatedAlgorithms::validate` runs `validate_handshake` once together with the applicable
+CRC and encryption/key-container checks for every scheme variant. It returns a token only if
+all checks pass. The token cannot be forged or moved to different parameters, seeds, key, or
+implementation types; one token can build multiple connections. `WsConnection::new` does not
+run these self-tests again, but can still fail per-connection structural checks. These checks
+verify the documented contract and common tampering failures; they do not prove cryptographic
+strength.
 
 `validate_handshake` checks, across seed lengths `0`, `17`, and `80` and independent initiator/passive seeds (different seed bytes per role):
 

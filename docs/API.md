@@ -54,13 +54,22 @@ Every item below is re-exported at `wis::` and in `wis::prelude` unless noted ot
   - `tricky: Option<Box<[u8]>>` — required when tricky-byte selection is needed.
 - `DATA_START_CTR: u64 = 0` — initial data counter.
 - `FBACK_START_CTR: u64 = 1` — initial feedback counter.
+- `ValidatedAlgorithms<'a, Thm, Tcrc, Tenc, End>` — opaque proof token that the
+  `HandMaker`, `Crcser` (when the scheme has `HeadCRC`), `EncWis`, and
+  `EndCryptStuctor` contracts were validated once for the exact `WsConnectParam`,
+  bootstrap key, `Seeds`, and implementation types. It is created only by
+  `ValidatedAlgorithms::validate(&param, &default_enc_key, &seeds)` and is required by
+  `WsConnection::new`. Its private fields and references prevent using it with other
+  parameters, seeds, keys, or algorithm types; one token may be reused for multiple
+  connections. There is no global validation cache or `OnceLock`. The token proves that
+  contract self-tests ran successfully; it does not prove cryptographic strength.
 
 `WsConnection` methods (available directly on the type; assembled by the internal
 `impl_ws_connection!` helper):
 
 | Group | Method | Behavior |
 | --- | --- | --- |
-| Construction | `new(connect_param: &WsConnectParam, default_enc_key: &[u8], my_role: MyRole, seeds: &Seeds, identified: &Identified) -> Result<Self, WisErr<String, String>>` | Validates topology/identity/seed consistency and creates algorithm state. An initiator also queues its first handshake file. |
+| Construction | `new(validated: &ValidatedAlgorithms<'_, Thmaker, Tcrcser, Tenc, EndCpt>, my_role: MyRole, identified: &Identified) -> Result<Self, WisErr<String, String>>` (`Thmaker: Clone`) | Uses the validated parameters, bootstrap key, and seeds without repeating self-tests. Performs per-connection topology/identity/seed consistency checks and creates algorithm state. An initiator also queues its first handshake file. |
 | Receive | `recv_data(&mut self, parsed: ParsedPacket<'_, '_>) -> Result<RecvOutcome, WTypeErr>` | Reconstructs counter/type, authenticates first, then commits ordering, fback, handshake, close, and file state. |
 | Receive | `get_files(&mut self) -> Vec<Vec<u8>>` | Drains completed user files in stream order. Handshake files are internal. |
 | Send | `send_data(&mut self, fake_mode: FakeMode, send_api: impl FnMut(&[u8]) -> Result<(), String>, curent_time: f32) -> Result<SendResult, WTypeErr>` | Sends one data packet or a pending close-control packet. Calls `send_api` exactly once if there is work, with the exact wire bytes. |
@@ -226,7 +235,7 @@ are comma-separated tokens `TrickyByte`, `Counter:<n>`, `IdSender:<n>`,
 `IdReceiver:<n>`, `IdConnect:<n>`, `Len:<n>`, `HeadCRC:<n>`, `TTL:<n>`, `Nonce:<n>`, and
 `UserField:<n>` (order and repeated user fields preserved). Identity values
 (`my_metall_id`, `my_s_r_id`, `id_conn`) and `MyRole` are supplied separately to
-`WsConnection::new`.
+`WsConnection::new`, together with a `ValidatedAlgorithms` proof token (see §1.8).
 
 ### 1.5 Packet schemes and topologies
 
@@ -322,12 +331,29 @@ are comma-separated tokens `TrickyByte`, `Counter:<n>`, `IdSender:<n>`,
 - `TrickyBMaker<FuserLogicBuf>`: `new(seed, PackScheme)`,
   `get_tricky_byte(pack_type, ctr, Option<&mut FuserLogicBuf>) -> u8`.
 
-### 1.8 Validation helpers (`wis::validation` / root / prelude)
+### 1.8 Validation and `ValidatedAlgorithms` (`wis::validation` / root / prelude)
 
-`ValidationError(pub String)` is the typed failure result. All helpers are meant to be called
-from the user's own tests; they are not runtime checks and are not a proof of cryptographic
-security.
+`ValidationError(pub String)` is the typed failure result. The individual helpers remain
+available for targeted tests; `ValidatedAlgorithms::validate` invokes the applicable ones
+once and returns a token required by `WsConnection::new`. None of these checks is a proof of
+cryptographic strength.
 
+- `ValidatedAlgorithms::validate(&connect_param, &default_enc_key, &seeds)` — mandatory
+  one-time validation gate. It collects every `PackScheme` variant (`OnePack` or all
+  present `GroupPack` variants), runs `validate_handshake`, runs `validate_crcser` for each
+  unique CRC length only when a CRC field exists (requiring `seeds.crc` in that case),
+  runs `validate_encryption` for each unique `(tag_len, nonce presence)` variant with the
+  actual key and `Some(seeds.nonce)` or `None` (requiring `seeds.nonce` when a nonce variant
+  exists), and runs `validate_end_crypt_stuctor`. It returns `Ok(token)` only if every
+  applicable check passes.
+  - The token borrows `connect_param`, `default_enc_key`, and `seeds`, binds the exact
+    algorithm generic types, and has private fields; safe code outside the crate cannot
+    construct or forge it. No production bypass constructor exists.
+  - Keep the token where the application configures its algorithms and pass `&token` to
+    every `WsConnection::new` using those same inputs. `new` does not rerun these
+    self-tests, but still performs ordinary per-connection checks and can fail.
+  - The token proves that the documented contract checks ran successfully for those
+    inputs and types; it does not prove cryptographic security.
 - `validate_end_crypt_stuctor<TEnd>(key)` — default key, install, roundtrip bytes, and
   default-not-equal checks.
 - `validate_noncer<TNoncer>(seed, nonce_len)` — consecutive nonce variation (rejects zero
@@ -493,8 +519,9 @@ noted.
 - `Seeds`, `DATA_START_CTR`, `FBACK_START_CTR`, `WsConnection` — see §1.1.
 - `add_two(num: &mut u64) -> Result<(), String>` — increments a counter with overflow
   detection; used by close/control counter handling.
-- `WsConnection::new` and all inherent methods are implemented across `t5conn_new`,
-  `t5connecta`, and `t5recv` via the internal method macro.
+- `WsConnection::new` accepts a `ValidatedAlgorithms` token and all inherent methods are
+  implemented across `t5conn_new`, `t5connecta`, and `t5recv` via the internal method
+  macro.
 
 ### 2.11 `deep::t5connecta`
 

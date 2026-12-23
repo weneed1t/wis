@@ -23,6 +23,7 @@ use crate::t3files_m::WSFileSplitter;
 use crate::t4param;
 use crate::t5conn_new::{Seeds, UnconfirmedPacket, WsConnection};
 use crate::t5recv::{PacketBytes, ParsedPacket};
+use crate::t5validation::validated_for_tests;
 use crate::w1types::{HandMaker, Identified, MyRole, PackScheme, Ttl};
 
 /// Connection type used by the deterministic test harness.
@@ -309,8 +310,9 @@ fn test_connection_with_param(
         id_conn: Some((999, role)),
     };
 
-    <TestConn>::new(param, &[1, 1, 1, 1], role, &seeds, &identified)
-        .expect("test connection must build")
+    let key = [1u8, 1, 1, 1];
+    let validated = validated_for_tests(param, &key, &seeds);
+    <TestConn>::new(&validated, role, &identified).expect("test connection must build")
 }
 
 /// Build one deterministic endpoint with caller-selected random send settings.

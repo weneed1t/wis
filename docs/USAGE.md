@@ -168,7 +168,9 @@ The traits are re-exported from the crate root and `wis::prelude`, and are also 
 
 The crate contains `wis::deep::t1dumb_srct` implementations (`DumpNonser`, `DumpCrcser`, `DumpRandomer`, `DumpThrasher`, `DumpEndCrypt`, `DumpHandMaker`, etc.). They are **test fixtures** and intentionally insecure; most trait methods panic when compiled outside `cfg(test)`. Do not ship them in a real product.
 
-For algorithm implementations, use the public `wis::validation` helpers in your own tests: `validate_handshake::<MyHandMaker, MyEndCrypt>()`, `validate_encryption::<MyCipher, MyEndCrypt>(...)`, `validate_noncer`, `validate_crcser`, `validate_randomer`, `validate_thrasher`, `validate_tricky_byte`, and `validate_end_crypt_stuctor`. `validate_handshake` checks the step machine with independent role seeds, declared file lengths, malformed/replayed file rejection, wrong-side calls, terminal key agreement, and typed `ValidationError`s. The legacy `validate_handshake_contract` (also `wis::deep::w1types::hand_maker_tester`) is a weaker smoke helper that uses identical seeds. Passing these tests is necessary but not sufficient for cryptographic security. See [HANDSHAKE.md](HANDSHAKE.md) for the complete handshake contract and [API.md](API.md) for all validation helpers.
+The production connection gate is `ValidatedAlgorithms::validate(&param, &default_enc_key, &seeds)` (re-exported from the crate root, `wis::validation`, and `wis::prelude`). It runs `validate_handshake::<MyHandMaker, MyEndCrypt>()`, validates `Crcser` only when the scheme has `HeadCRC` (requiring `seeds.crc` in that case), validates `EncWis` for every unique `(tag_len, nonce)` variant using the real key and `Some(seeds.nonce)` or `None` (requiring `seeds.nonce` when a nonce variant exists), and validates `EndCryptStuctor`. It inspects every variant of `PackScheme`, including all present `GroupPack` variants. Only after all checks pass does it return an opaque, non-forgeable token bound to the exact parameters, seeds, key, and generic implementation types. `WsConnection::new` requires that token and does not rerun the self-tests. Keep the token in application configuration (for example an application-owned `OnceLock`) and reuse it for connections with those same inputs; the library does not use a global registry.
+
+The individual `wis::validation` helpers remain available for targeted tests: `validate_handshake`, `validate_encryption`, `validate_noncer`, `validate_crcser`, `validate_randomer`, `validate_thrasher`, `validate_tricky_byte`, and `validate_end_crypt_stuctor`. `validate_handshake` checks the step machine with independent role seeds, declared file lengths, malformed/replayed file rejection, wrong-side calls, terminal key agreement, and typed `ValidationError`s; it requires the first step on both sides to be `InitiatorFileSize` with equal non-zero sizes. The legacy `validate_handshake_contract` (also `wis::deep::w1types::hand_maker_tester`) is a weaker smoke helper that uses identical seeds. Passing these tests is necessary but not sufficient for cryptographic security: they check the documented contract and common failures, not the strength of your algorithm. See [HANDSHAKE.md](HANDSHAKE.md) for the complete handshake contract and [API.md](API.md) for all validation helpers.
 
 ### Handshake implementation essentials
 
@@ -339,18 +341,23 @@ let identified = Identified {
 ## 7. Construct a connection
 
 ```rust
-use wis::{MyRole, WsConnection};
+use wis::{MyRole, ValidatedAlgorithms, WsConnection};
 
-let mut conn = AppConnection::new(
-    &param,
-    &default_enc_key, // bootstrap key used before handshake key installation
-    MyRole::Initiator,
-    &seeds,
-    &identified,
-)?;
+// One-time validation for these exact parameters, bootstrap key, seeds, and algorithm types.
+let validated = ValidatedAlgorithms::<
+    MyHandshake<MyEndCrypt>,
+    MyCrc,
+    MyCipher,
+    MyEndCrypt,
+>::validate(&param, &default_enc_key, &seeds)?;
+
+// Reuse &validated for every connection with the same validated inputs.
+let mut conn = AppConnection::new(&validated, MyRole::Initiator, &identified)?;
 ```
 
-Construction validates the scheme/identity/seed consistency and returns `WisErr<String, String>`:
+`ValidatedAlgorithms::validate` must succeed before a connection can be constructed. It checks `HandMaker`, `Crcser` when the scheme has CRC, `EncWis` for every scheme variant with the actual key/tag/nonce configuration, and `EndCryptStuctor`; missing required `seeds.crc` or `seeds.nonce` is an error. The token stores borrows to the exact parameters, seeds, and key and binds the algorithm types; safe code outside the crate cannot forge it. A single token can be reused for multiple connections (including different roles and `Identified` values). `WsConnection::new` reads the parameters, key, and seeds from the token and does not rerun these self-tests, though it still performs per-connection scheme/identity/seed construction checks and can fail. The library does not keep a global validation cache; store the token wherever your application manages configuration.
+
+Construction returns `WisErr<String, String>`:
 
 - `WisErr::Warning` is recoverable within the library's larger algorithms, but construction normally returns `Critical` for non-recoverable configuration errors.
 - `WisErr::Critical` means construction failed; do not use a partially built connection.
@@ -582,7 +589,8 @@ Close is an orderly, reliable protocol exchange, not an immediate drop:
 Before shipping an integration:
 
 - [ ] Production implementations of every required trait exist; no `wis::deep::t1dumb_srct` dumps are used.
-- [ ] `EncWis` authenticates AAD/header and payload and rejects tampering; `wis::validation::validate_encryption` passes, handshake keys are equal on both sides, and `wis::validation::validate_handshake` (plus your own protocol vectors) passes.
+- [ ] `ValidatedAlgorithms::validate` succeeds for your production `HandMaker`, `Crcser`, `EncWis`, and `EndCryptStuctor` types and configuration, and the same token is reused for connections.
+- [ ] `EncWis` authenticates AAD/header and payload and rejects tampering; `wis::validation::validate_encryption` passes, handshake keys are equal on both sides, and `wis::validation::validate_handshake` (plus your own protocol vectors) passes. Remember that these self-tests verify contracts and common failures, not cryptographic strength.
 - [ ] Packet scheme, `HeadCRC`, `TTL`, `IdConnect`, sender/receiver IDs, and tricky-byte variants match on all peers and relays.
 - [ ] MTU, queue sizes, counter width, RTO/timing units, file size limit, and TTL values are validated by the builder on your target configuration.
 - [ ] The transport callback copies bytes synchronously and never re-enters the connection.
