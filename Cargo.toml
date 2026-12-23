@@ -34,5 +34,23 @@ overflow-checks = true
 mambo_map = "0.1.23"
 
 
+[dev-dependencies]
+chacha20poly1305 = "0.11.0"
+hkdf = "0.13.0"
+ml-kem = "0.3.8"
+rand_chacha = "0.10.1"
+sha2 = "0.11.3"
+tokio = { version = "1.55.0", features = [
+    "io-std",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+
+
 [lints.clippy]
 unwrap_used = "deny"
