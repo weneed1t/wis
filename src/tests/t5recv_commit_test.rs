@@ -372,7 +372,7 @@ fn close_flags_are_applied_only_after_authentication() {
 }
 
 #[test]
-fn invalid_flag_combinations_are_rejected_before_state_commit() {
+fn invalid_flag_combinations_are_rejected_and_fback_nedt_is_accepted() {
     let topology = one_topology();
 
     let mut last_data_conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
@@ -403,7 +403,9 @@ fn invalid_flag_combinations_are_rejected_before_state_commit() {
 
     let mut trim_fback_conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
     install_new_key(&mut trim_fback_conn, &NEW_KEY, None);
-    let payload = fback_payload(&[0]);
+    let mut payload = fback_payload(&[0]);
+    let pad_byte = !*payload.last().unwrap();
+    payload.resize(payload.len() + 5, pad_byte);
     let mut trim_fback = build_packet(
         1,
         PackType::Fback,
@@ -416,14 +418,48 @@ fn invalid_flag_combinations_are_rejected_before_state_commit() {
     );
     let info = parse_info(&mut trim_fback, &topology);
     let before = recv_state(&mut trim_fback_conn);
-    let error = trim_fback_conn
+    let outcome = trim_fback_conn
         .recv_data(parsed_from(&mut trim_fback, &topology, info))
-        .unwrap_err();
-    assert_eq!(
-        error,
-        WTypeErr::CompileFieldsErr("NEDT is only valid on data packets".to_string())
-    );
+        .unwrap();
+    assert!(outcome.fback_processed);
     assert_eq!(recv_state(&mut trim_fback_conn), before);
+}
+
+#[test]
+fn nedt_trims_fback_padding_before_wait_queue_removal() {
+    let mut conn = test_connection_with_fresh_handshake(MyRole::Initiator, 1000);
+    install_new_key(&mut conn, &NEW_KEY, None);
+    conn.wait_queue
+        .push(
+            0,
+            0.0,
+            UnconfirmedPacket {
+                attempts: 0,
+                payload: Rc::from(vec![0x11].into_boxed_slice()),
+                is_fake: false,
+            },
+        )
+        .unwrap();
+    let mut payload = fback_payload(&[0]);
+    let pad_byte = !*payload.last().unwrap();
+    payload.resize(payload.len() + 5, pad_byte);
+    let topology = one_topology();
+    let mut bytes = build_packet(
+        1,
+        PackType::Fback,
+        false,
+        true,
+        false,
+        false,
+        &NEW_KEY,
+        &payload,
+    );
+    let info = parse_info(&mut bytes, &topology);
+    let outcome = conn
+        .recv_data(parsed_from(&mut bytes, &topology, info))
+        .unwrap();
+    assert!(outcome.fback_processed);
+    assert!(conn.wait_queue.is_empty());
 }
 
 #[test]

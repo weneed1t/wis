@@ -664,6 +664,11 @@ pub fn float_to_u32_scaled(val: f32) -> Result<u32, String> {
 /// # Returns
 /// `Ok(usize)` with the adjusted length, clamped to `[1, max_len]`.
 /// Returns an error if `max_len` is zero.
+///
+/// This compatibility helper preserves the historical asymmetric `range / 2` and
+/// `rand % range` formula. Connection send paths use the stricter
+/// [`crate::t5payload_len::PayloadLengthPolicy`] decisions so file Data never adds
+/// padding and fixed-payload packets only grow a padding tail.
 pub fn fuck_coeff_of_rand_pack_trim(
     max_len: &usize,
     payload_len: &usize,
@@ -671,53 +676,11 @@ pub fn fuck_coeff_of_rand_pack_trim(
     rand_range: &usize,
     no_trim: bool,
 ) -> Result<usize, String> {
-    // Reject zero maximum, as it would make all lengths invalid.
-    if *max_len == 0 {
-        return Err("max_len must be greater than 0".to_string());
-    }
-
-    // Effective range cannot exceed the maximum length.
-    let range = if rand_range > max_len {
-        max_len
-    } else {
-        rand_range
-    };
-
-    // Half of the range (used to lower the length when trimming is allowed).
-    // `checked_div` returns `None` only when dividing by zero, which cannot happen
-    // because `range` is zero only when `rand_range` is zero, but division by zero
-    // is still safe – we handle it with `unwrap_or(0)`.
-    let half_range = range.checked_div(2).unwrap_or(0);
-    // Random offset within the effective range.
-    let random_offset = rand_num.checked_rem(*range).unwrap_or(0);
-
-    let adjusted = if no_trim {
-        // Can only grow: add the random offset, saturating on overflow.
-        payload_len.saturating_add(random_offset)
-    } else {
-        // Can both shrink and grow.
-        if *payload_len >= half_range {
-            // Safe subtraction because payload_len >= half_range.
-            let base = payload_len.saturating_sub(half_range);
-            base.saturating_add(random_offset)
-        } else {
-            // payload_len < half_range, so we compute the deficit.
-            let deficit = half_range.saturating_sub(*payload_len);
-            if random_offset <= deficit {
-                // The resulting length would be <= 0, so we later clamp it to 1.
-                0
-            } else {
-                // Positive difference, safe with saturating_sub.
-                random_offset.saturating_sub(deficit)
-            }
-        }
-    };
-
-    // Ensure the result is at least 1.
-    let result = if adjusted == 0 { 1 } else { adjusted };
-
-    // Clamp to the absolute maximum.
-    let result = if result > *max_len { *max_len } else { result };
-
-    Ok(result)
+    crate::t5payload_len::calculate_legacy_adjusted_len(
+        *max_len,
+        *payload_len,
+        *rand_num,
+        *rand_range,
+        no_trim,
+    )
 }

@@ -15,7 +15,7 @@ use crate::t1dumb_srct::{DumpEnc, DumpEndCrypt, DumpNonser};
 use crate::t1fields::{crypt, get_counter, get_headbyte};
 use crate::t4param::{self, WsConnectParam};
 use crate::t5connecta::{PayloadErr, SendKind, WhatSend};
-use crate::t5coon_d3_rand::FakeMode;
+use crate::t5coon_d3_rand::{FakeMode, PayloadLengthPolicy};
 use crate::t5validation::validated_for_tests;
 use crate::tests::harness_test::{TestConn, test_seeds};
 use crate::w1types::{
@@ -38,7 +38,8 @@ impl_ws_connection! {
 /// `fake_mode`: `Random` keeps the random fake decision, `Real` forces a real
 /// packet, and `Fake` forces a fake packet. Fake packets get zero useful payload
 /// and never call the payload callback.
-/// `force_payload_len` bypasses random length trimming for resends and fback.
+/// A test-only `force_payload_len` maps to the explicit `Exact` policy and offer length;
+/// otherwise Data uses `VaryUseful` and fixed-payload kinds use padding.
 pub(crate) fn send_any_pack<F>(
     &mut self,
     what_should_send: WhatSend,
@@ -53,11 +54,21 @@ where
 {
     let is_kill = self.outbound_kill_flag(what_should_send, pack_ctr);
     let is_last_before_close = self.outbound_last_flag(what_should_send, pack_ctr);
+    let (payload_policy, offered_len) = if let Some(forced) = force_payload_len {
+        (PayloadLengthPolicy::Exact, forced)
+    } else if matches!(what_should_send, WhatSend::Data) {
+        (PayloadLengthPolicy::VaryUseful, real_payload_len)
+    } else {
+        (
+            PayloadLengthPolicy::FixedUsefulWithPadding,
+            real_payload_len,
+        )
+    };
     self.send_any_pack_with_flags(
         what_should_send,
         fake_mode,
-        force_payload_len,
-        real_payload_len,
+        payload_policy,
+        offered_len,
         pack_ctr,
         is_kill,
         is_last_before_close,
@@ -202,17 +213,26 @@ fn fake_data_packet_has_no_payload_and_skips_callback() {
 }
 
 #[test]
-fn random_length_adds_pad_maker_padding() {
+fn random_length_varies_useful_payload_without_padding() {
     let range = 50;
     let param = test_param(1400, None, Some(range));
     let mut conn = new_conn(&param);
-    let data = [10u8, 20, 30];
+    let data: Vec<u8> = (0..100).collect();
+    let tp = param
+        .sheme()
+        .get_topol(0, PackTypeGroup::Data)
+        .unwrap()
+        .clone();
+    let free = param.mtu() - tp.overhead_len();
 
     let mut rnd = conn.random_gener.clone().unwrap();
     let _ = rnd.gen_rand_u32();
-    let random_offset = rnd.gen_rand_usize() % range;
-    assert!(random_offset > 0);
-    let expected_len = data.len() + random_offset;
+    let rand_n = rnd.gen_rand_usize();
+    let expected_len =
+        crate::t5payload_len::calculate_varying_useful_len(data.len(), free, rand_n, range)
+            .unwrap();
+    assert!(expected_len > 0 && expected_len <= data.len());
+    let mut callback_len = 0usize;
 
     let outcome = conn
         .send_any_pack(
@@ -222,8 +242,9 @@ fn random_length_adds_pad_maker_padding() {
             data.len(),
             0,
             |gate| {
-                assert_eq!(gate.len(), data.len());
-                gate.copy_from_slice(&data);
+                callback_len = gate.len();
+                assert_eq!(gate.len(), expected_len);
+                gate.copy_from_slice(&data[..expected_len]);
                 Ok(())
             },
         )
@@ -234,10 +255,10 @@ fn random_length_adds_pad_maker_padding() {
     let payload = &plain[start..end];
 
     assert_eq!(outcome.sent_kind, SendKind::Data);
+    assert_eq!(callback_len, expected_len);
     assert_eq!(payload.len(), expected_len);
-    assert_eq!(&payload[..data.len()], &data);
-    assert!(payload[data.len()..].iter().all(|&byte| byte == !data[2]));
-    assert!(head.need_trim());
+    assert_eq!(payload, &data[..expected_len]);
+    assert!(!head.need_trim());
     assert!(!head.is_fake());
 }
 
@@ -364,7 +385,7 @@ fn kill_flag_is_propagated() {
         .send_any_pack_with_flags(
             WhatSend::Data,
             FakeMode::Fake,
-            Some(0),
+            PayloadLengthPolicy::Exact,
             0,
             0,
             true,

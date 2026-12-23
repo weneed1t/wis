@@ -10,9 +10,13 @@
 #![forbid(unsafe_code)]
 
 use crate::t4param::WsConnectParam;
-use crate::t5packets::free_payload_zone;
 
-use crate::w1utils::{check_probability, fuck_coeff_of_rand_pack_trim};
+pub use crate::t5payload_len::{PayloadLengthDecision, PayloadLengthPolicy};
+use crate::t5payload_len::{
+    calculate_padding_len, calculate_varying_useful_len, free_payload_zone,
+};
+
+use crate::w1utils::check_probability;
 
 /// Public fake/real packet selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,54 +66,115 @@ impl FakeMode {
     }
 }
 
-/// Determines the final payload length, the fake flag, and whether padding is needed.
+/// Resolve the payload length, fake flag, and padding requirement for one packet.
 ///
-/// A fake packet always has zero payload. A forced length bypasses random trimming
-/// and is still validated against the free space left by the packet overhead.
+/// `payload_len` is the useful payload available from the source. Random variation is
+/// enabled only when `cp.length_trimming_range()` is `Some`:
+///
+/// - `Exact`: fixed useful bytes, zero padding;
+/// - `VaryUseful`: file Data picks a bounded useful length and never pads;
+/// - `FixedUsefulWithPadding`: fixed useful bytes plus a random padding tail whose NEDT
+///   flag is set only when that tail is non-empty;
+/// - fake: zero useful bytes plus an unmarked random filler payload.
+///
+/// The free payload zone is derived from the topology overhead and is validated before
+/// any length is selected.
 #[allow(clippy::too_many_arguments)]
 pub fn get_pack_len_and_is_fake(
     cp: &WsConnectParam,
     fake_mode: FakeMode,
-    force_payload_len: Option<usize>,
-    can_trim: bool,
+    policy: PayloadLengthPolicy,
     payload_len: &usize,
     overhead_len: &usize,
     rand_for_fake: Option<u32>,
     rand_for_range: Option<usize>,
-) -> Result<(usize, bool, bool), String> {
+) -> Result<PayloadLengthDecision, String> {
     let was_set_fake = fake_mode.resolve(cp, rand_for_fake)?;
-    if was_set_fake {
-        return Ok((0, true, false));
-    }
-
     let free_len_zone =
         free_payload_zone(cp.mtu(), *overhead_len).map_err(|error| error.err_to_str())?;
 
-    if let Some(exact_len) = force_payload_len {
-        if exact_len > free_len_zone {
-            return Err(format!(
-                "force_payload_len {exact_len} exceeds free payload zone {free_len_zone}"
-            ));
-        }
-        return Ok((exact_len, false, false));
+    if was_set_fake {
+        return fake_length_decision(cp, free_len_zone, rand_for_range);
     }
-
-    if !cp.need_init_random() {
-        return Ok((*payload_len, false, false));
+    if *payload_len > free_len_zone {
+        return Err(format!(
+            "useful payload length {payload_len} exceeds free payload zone {free_len_zone}"
+        ));
     }
-
-    let final_len = adjust_payload_len(payload_len, &free_len_zone, can_trim, cp, rand_for_range)?;
-    let needs_trim = final_len > *payload_len;
-
-    Ok((final_len, false, needs_trim))
+    real_length_decision(cp, policy, *payload_len, free_len_zone, rand_for_range)
 }
 
-/// Randomly shortens or lengthens the payload within an allowed range.
-/// If `cp.length_trimming_range()` is `None`, the length remains unchanged.
+/// Fake packets carry zero useful bytes; with a trim range the whole payload area is
+/// unmarked random filler. Without a trim range the payload area stays empty.
+fn fake_length_decision(
+    cp: &WsConnectParam,
+    free_len_zone: usize,
+    rand_for_range: Option<usize>,
+) -> Result<PayloadLengthDecision, String> {
+    let final_len = match cp.length_trimming_range() {
+        Some(range) => {
+            let rand_n = rand_for_range
+                .ok_or("rand_for_range must be Some when length_trimming_range() is Some")?;
+            calculate_padding_len(free_len_zone, rand_n, range)?
+        },
+        None => 0,
+    };
+    PayloadLengthDecision::try_new(0, final_len, true, false)
+}
+
+/// Choose the real packet length according to the explicit policy.
+fn real_length_decision(
+    cp: &WsConnectParam,
+    policy: PayloadLengthPolicy,
+    useful_len: usize,
+    free_len_zone: usize,
+    rand_for_range: Option<usize>,
+) -> Result<PayloadLengthDecision, String> {
+    match policy {
+        PayloadLengthPolicy::Exact => {
+            PayloadLengthDecision::try_new(useful_len, useful_len, false, false)
+        },
+        PayloadLengthPolicy::VaryUseful => {
+            let chosen = adjust_payload_len(&useful_len, &free_len_zone, cp, rand_for_range)?;
+            PayloadLengthDecision::try_new(chosen, chosen, false, false)
+        },
+        PayloadLengthPolicy::FixedUsefulWithPadding => {
+            let padding_len = fixed_padding_len(cp, useful_len, free_len_zone, rand_for_range)?;
+            let final_len = useful_len
+                .checked_add(padding_len)
+                .ok_or("padding length overflow")?;
+            PayloadLengthDecision::try_new(useful_len, final_len, false, final_len > useful_len)
+        },
+    }
+}
+
+/// Choose the rare padding tail for a fixed-useful packet.
+fn fixed_padding_len(
+    cp: &WsConnectParam,
+    useful_len: usize,
+    free_len_zone: usize,
+    rand_for_range: Option<usize>,
+) -> Result<usize, String> {
+    if useful_len == 0 {
+        return Ok(0);
+    }
+    let Some(range) = cp.length_trimming_range() else {
+        return Ok(0);
+    };
+    let rand_n =
+        rand_for_range.ok_or("rand_for_range must be Some when length_trimming_range() is Some")?;
+    let available_padding = free_len_zone.checked_sub(useful_len).ok_or_else(|| {
+        format!("useful payload length {useful_len} exceeds free payload zone {free_len_zone}")
+    })?;
+    calculate_padding_len(available_padding, rand_n, range)
+}
+
+/// Randomly select a file Data useful length without exceeding the offered bytes.
+///
+/// If `cp.length_trimming_range()` is `None`, the offered length remains unchanged.
 pub(crate) fn adjust_payload_len(
     payload_len: &usize,
     free_len_zone: &usize,
-    can_trim: bool,
     cp: &WsConnectParam,
     rand_for_range: Option<usize>,
 ) -> Result<usize, String> {
@@ -118,5 +183,5 @@ pub(crate) fn adjust_payload_len(
     };
     let rand_n =
         rand_for_range.ok_or("rand_for_range must be Some when length_trimming_range() is Some")?;
-    fuck_coeff_of_rand_pack_trim(free_len_zone, payload_len, &rand_n, &rangee, can_trim)
+    calculate_varying_useful_len(*payload_len, *free_len_zone, rand_n, rangee)
 }

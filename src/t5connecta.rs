@@ -29,7 +29,7 @@
 #![forbid(clippy::todo)]
 #![forbid(clippy::float_cmp)]
 #![forbid(unsafe_code)]
-use crate::t5coon_d3_rand::FakeMode;
+use crate::t5coon_d3_rand::{FakeMode, PayloadLengthPolicy};
 #[allow(unused_imports)]
 pub(crate) use crate::t5packets::build_head_byte;
 pub use crate::t5packets::{PayloadErr, SendKind, SendOutcome, SendResult};
@@ -174,6 +174,8 @@ impl_ws_connection! {
     /// a real packet; fake packets and every error path abort the tentative read. On
     /// callback error the wait queue entry is removed, and the file splitter, counter,
     /// handshake, and EMA are unchanged. Fake packets never commit file progress.
+    /// With `length_trimming_range(Some(_))`, real file Data varies its useful chunk
+    /// length and never pads; fake packets use unmarked random filler.
     /// `reported_next_resend_at` uses the priority actually stored by the queue, which
     /// may be promoted to an older packet's deadline. It is a report only; use
     /// `next_wake_in()` for scheduling.
@@ -307,7 +309,7 @@ impl_ws_connection! {
         let outcome = self.send_any_pack_with_flags(
             WhatSend::Data,
             FakeMode::Fake,
-            Some(0),
+            PayloadLengthPolicy::Exact,
             0,
             pack_ctr,
             matches!(control, CloseControl::Kill),
@@ -775,15 +777,19 @@ impl_ws_connection! {
             recv_data: None,
 
         };
+        let payload_policy = if is_close_request {
+            PayloadLengthPolicy::Exact
+        } else {
+            PayloadLengthPolicy::VaryUseful
+        };
         let mut captured = None;
 
         let result = {
             let mut source = PayloadSource::File(&staging);
-            let force_payload_len = is_close_request.then_some(real_payload_len);
             self.send_any_pack_with_flags(
                 WhatSend::Data,
                 fake_mode,
-                force_payload_len,
+                payload_policy,
                 real_payload_len,
                 packet_ctr,
                 is_close_request,
@@ -1013,8 +1019,11 @@ impl_ws_connection! {
     /// A real fback consumes the queue only after the callback accepts the packet; a
     /// fake fback never consumes it. On callback error the queue, including its first
     /// arrival timestamp, remains untouched and the fback counter does not advance.
-    /// Fback packets are best-effort and never enter `wait_queue`. The result reports
-    /// only the send that this call performed; scheduling comes from `next_wake_in()`.
+    /// Fback packets are best-effort and never enter `wait_queue`. With
+    /// `length_trimming_range(Some(_))`, real fback keeps its serialized bytes and adds
+    /// a random trailing padding tail (NEDT set only when padding is non-empty), while
+    /// fake fback uses unmarked filler. The result reports only the send that this call
+    /// performed; scheduling comes from `next_wake_in()`.
     pub fn send_fback<F>(
         &mut self,
         fake_mode: FakeMode,
@@ -1097,7 +1106,7 @@ impl_ws_connection! {
         let outcome = self.send_any_pack_with_flags(
             WhatSend::Fback,
             fake_mode,
-            Some(serialized_len),
+            PayloadLengthPolicy::FixedUsefulWithPadding,
             serialized_len,
             packet_ctr,
             false,
@@ -1253,7 +1262,7 @@ impl_ws_connection! {
         let outcome = self.send_any_pack_with_flags(
             WhatSend::DataResending,
             FakeMode::from_is_fake(is_fake),
-            Some(payload_len),
+            PayloadLengthPolicy::FixedUsefulWithPadding,
             payload_len,
             ctr,
             is_kill,

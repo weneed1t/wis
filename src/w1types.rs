@@ -238,7 +238,8 @@ impl<T: EndCryptStuctor + Clone> AtomHandFile<T> {
 ///
 /// Each flag occupies a fixed bit position:
 /// - bit 0 → `is_fake`
-/// - bit 1 → `need_trim` / padding marker (`NEDT`)
+/// - bit 1 → `need_trim` / NEDT padding marker (set on real fixed-useful packets
+///   with a non-empty padding tail; clear on file Data and fake packets)
 /// - bit 2 → `is_kill`
 /// - bit 3 → `last_packet_before_close`
 /// - bits 4..=7 → reserved fields `reserve_4` … `reserve_7`
@@ -305,12 +306,18 @@ impl HeadByteStruct {
         }
     }
 
-    /// Returns the `need_trim` / padding marker (bit 1).
+    /// Returns the `need_trim` / NEDT padding marker (bit 1).
+    ///
+    /// The historical name is kept for compatibility. On receive, this flag makes real
+    /// Data and Fback payloads strip trailing `pad_maker` padding before parsing.
     pub fn need_trim(&self) -> bool {
         (self.state & Self::MASK_NEDT) != 0
     }
 
-    /// Sets the `need_trim` / padding marker (bit 1).
+    /// Sets the `need_trim` / NEDT padding marker (bit 1).
+    ///
+    /// Set it only for a real packet whose payload has a non-empty padding tail; fake
+    /// filler and file Data never set NEDT.
     pub fn set_need_trim_is_pad(&mut self, value: bool) {
         if value {
             self.state |= Self::MASK_NEDT;
@@ -717,7 +724,7 @@ pub trait Crcser: Sized {
     /// Writes the CRC of `payload` into `crc_field`.
     fn gen_crc(&mut self, payload: &[u8], crc_field: &mut [u8]) -> Result<(), String>;
 }
-/// Supplies pseudo-random values for fake packets and payload trimming.
+/// Supplies pseudo-random values for fake packets and payload length/padding choices.
 pub trait Randomer: Sized {
     /// Creates a generator from seed material.
     fn new(seed: &[u8]) -> Result<Self, String>;

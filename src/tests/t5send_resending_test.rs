@@ -158,8 +158,21 @@ fn limit_error(ctr: u64, attempts: usize, limit: usize) -> WTypeErr {
 
 fn oversize_error(payload_len: usize, free: usize) -> WTypeErr {
     WTypeErr::WorkTimeErr(format!(
-        "force_payload_len {payload_len} exceeds free payload zone {free}"
+        "useful payload length {payload_len} exceeds free payload zone {free}"
     ))
+}
+
+fn expected_fixed_padding(conn: &TestConn, useful_len: usize, is_fake: bool) -> usize {
+    let Some(range) = conn.connect_param().length_trimming_range() else {
+        return 0;
+    };
+    crate::tests::t5padding_test_helpers::expected_padding_len_with_range(
+        conn,
+        data_overhead(conn),
+        range,
+        useful_len,
+        is_fake,
+    )
 }
 
 fn data_topology(conn: &TestConn) -> crate::t0pology::PackTopology {
@@ -207,6 +220,48 @@ fn assert_callback_packet(
         is_fake
     );
     assert_eq!(payload_slice(conn, bytes.len(), &plain), expected_payload);
+}
+
+fn assert_callback_packet_with_padding(
+    conn: &TestConn,
+    ctr: u64,
+    bytes: &[u8],
+    is_fake: bool,
+    expected_payload: &[u8],
+    padding: usize,
+    context: &str,
+) {
+    let key = conn.encrypt.outgoing_data_key(ctr).unwrap().clone();
+    let mut plain = try_decrypt_bytes(conn, ctr, bytes, &key).unwrap();
+    let topology = data_topology(conn);
+    let (got_ctr, pack_type) = get_counter(&plain, &topology, 0, 0).unwrap();
+    assert_eq!(got_ctr, ctr, "{context}");
+    assert_eq!(pack_type, PackType::Data, "{context}");
+    let head = get_headbyte(&mut plain, &topology).unwrap();
+    assert_eq!(head.is_fake(), is_fake, "{context}");
+    let payload = payload_slice(conn, bytes.len(), &plain);
+    assert_eq!(payload.len(), expected_payload.len() + padding, "{context}");
+    if is_fake {
+        assert_eq!(expected_payload.len(), 0, "{context}");
+        assert!(payload.iter().all(|&byte| byte == 0), "{context}");
+        assert!(!head.need_trim(), "{context}");
+    } else {
+        assert_eq!(
+            &payload[..expected_payload.len()],
+            expected_payload,
+            "{context}"
+        );
+        assert_eq!(head.need_trim(), padding > 0, "{context}");
+        if padding > 0 {
+            let expected_pad_byte = !expected_payload.last().unwrap();
+            assert!(
+                payload[expected_payload.len()..]
+                    .iter()
+                    .all(|&byte| byte == expected_pad_byte),
+                "{context}"
+            );
+        }
+    }
 }
 
 fn payload_slice<'a>(conn: &TestConn, sent_len: usize, plain: &'a [u8]) -> &'a [u8] {
@@ -844,6 +899,7 @@ fn random_fake_and_trim_settings_do_not_change_resend_identity() {
         push_packet(&mut conn, 0, NOW - 1.0, 0, payload_len, is_fake);
         let mut sent = Vec::new();
 
+        let padding = expected_fixed_padding(&conn, payload_len, is_fake);
         let outcome = conn
             .send_resending(
                 |bytes| {
@@ -858,13 +914,17 @@ fn random_fake_and_trim_settings_do_not_change_resend_identity() {
 
         assert_eq!(sent.len(), 1, "is_fake={is_fake}");
         assert_eq!(outcome.is_fake, is_fake, "is_fake={is_fake}");
-        let expected_len = if is_fake {
-            data_overhead(&conn)
-        } else {
-            data_overhead(&conn) + payload_len
-        };
+        let expected_len = data_overhead(&conn) + payload_len + padding;
         assert_eq!(outcome.sent_len, expected_len, "is_fake={is_fake}");
-        assert_callback_packet(&conn, 0, &sent[0], is_fake, &payload);
+        assert_callback_packet_with_padding(
+            &conn,
+            0,
+            &sent[0],
+            is_fake,
+            &payload,
+            padding,
+            &format!("is_fake={is_fake} padding={padding}"),
+        );
         let (p_order, stored) = queue_entry(&mut conn, 0).unwrap();
         assert_eq!(p_order, NOW + latency_after, "is_fake={is_fake}");
         assert_eq!(stored.attempts, 1, "is_fake={is_fake}");

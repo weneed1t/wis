@@ -126,21 +126,29 @@ fn trimming_fake_selection_and_immediate_feedback_are_observable() {
         trimmed
             .paste_file(Rcc::new(vec![index as u8; 400].into_boxed_slice()))
             .unwrap();
-        let mut sent = Vec::new();
-        let result = trimmed
-            .send_data(
-                FakeMode::Random,
-                |bytes| {
-                    sent.push(bytes.len());
-                    Ok(())
-                },
-                NOW + index as f32,
-            )
-            .unwrap();
-        assert!(result.is_sent(), "trim send {index}");
-        assert!(!result.is_fake(), "trim send {index} must stay real");
-        assert_eq!(sent.len(), 1);
-        lengths.insert(sent[0]);
+        let mut drains = 0u32;
+        while trimmed.file_splitter.i_have_some_send() {
+            let mut sent = Vec::new();
+            let result = trimmed
+                .send_data(
+                    FakeMode::Random,
+                    |bytes| {
+                        sent.push(bytes.len());
+                        Ok(())
+                    },
+                    NOW + index as f32 + drains as f32 * 0.01,
+                )
+                .unwrap();
+            assert!(result.is_sent(), "trim send {index}/{drains}");
+            assert!(
+                !result.is_fake(),
+                "trim send {index}/{drains} must stay real"
+            );
+            assert_eq!(sent.len(), 1);
+            lengths.insert(sent[0]);
+            drains += 1;
+            assert!(drains < 400, "trim send {index} must drain the file");
+        }
     }
     assert!(
         lengths.len() > 1,

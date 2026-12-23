@@ -11,7 +11,7 @@
 #![allow(clippy::todo)]
 
 use crate::t1dumb_srct::{DumpEnc, DumpEndCrypt, DumpNonser};
-use crate::t1fields::crypt;
+use crate::t1fields::{crypt, get_headbyte};
 use crate::t1queues::WSFbackQueue;
 use crate::t5conn_new::{FBACK_START_CTR, add_two};
 use crate::t5connecta::{
@@ -42,6 +42,24 @@ fn fback_overhead(conn: &TestConn) -> usize {
         .get_topol(0, PackTypeGroup::Fback)
         .unwrap()
         .overhead_len()
+}
+
+fn expected_padding_len(
+    conn: &TestConn,
+    trim: Option<usize>,
+    useful_len: usize,
+    is_fake: bool,
+) -> usize {
+    let Some(range) = trim else {
+        return 0;
+    };
+    crate::tests::t5padding_test_helpers::expected_padding_len_with_range(
+        conn,
+        fback_overhead(conn),
+        range,
+        useful_len,
+        is_fake,
+    )
 }
 
 fn fill_fback(conn: &mut TestConn, state: QueueState) -> usize {
@@ -78,7 +96,12 @@ fn fback_topology(conn: &TestConn) -> crate::t0pology::PackTopology {
         .clone()
 }
 
-fn decrypt_fback_payload(conn: &TestConn, outcome: &SendOutcome, ctr: u64, len: usize) -> Vec<u8> {
+fn decrypt_fback_with_head(
+    conn: &TestConn,
+    outcome: &SendOutcome,
+    ctr: u64,
+    len: usize,
+) -> (Vec<u8>, bool) {
     let topology = fback_topology(conn);
     let mut packet = conn.non_alloc_buf[..outcome.sent_len].to_vec();
     let key = conn.encrypt.active_key().unwrap().clone();
@@ -91,10 +114,14 @@ fn decrypt_fback_payload(conn: &TestConn, outcome: &SendOutcome, ctr: u64, len: 
         None,
     )
     .unwrap();
-
+    let needs_padding = get_headbyte(&mut packet, &topology).unwrap().need_trim();
     let start = topology.content_start_pos();
     let end = start + len;
-    packet[start..end].to_vec()
+    (packet[start..end].to_vec(), needs_padding)
+}
+
+fn decrypt_fback_payload(conn: &TestConn, outcome: &SendOutcome, ctr: u64, len: usize) -> Vec<u8> {
+    decrypt_fback_with_head(conn, outcome, ctr, len).0
 }
 
 fn fback_counter_type_bit(conn: &TestConn) -> u8 {
@@ -262,13 +289,15 @@ fn fback_payload_gate_must_match_serialized_length() {
 }
 
 #[test]
-fn trim_configuration_never_changes_real_fback_length() {
+fn trim_configuration_only_adds_real_fback_padding_tail() {
     let mtu = test_param().mtu();
     for trim in [None, Some(1), Some(mtu)] {
         let mut conn = new_conn(trim);
         fill_fback(&mut conn, QueueState::One);
-        let expected_len = serialized_expected(&conn).len();
+        let expected = serialized_expected(&conn);
+        let expected_len = expected.len();
         let overhead = fback_overhead(&conn);
+        let padding = expected_padding_len(&conn, trim, expected_len, false);
 
         let outcome = conn
             .send_fback(FakeMode::Real, |_gate| Ok(()), NOW)
@@ -278,14 +307,33 @@ fn trim_configuration_never_changes_real_fback_length() {
 
         assert_eq!(
             outcome.sent_len,
-            overhead + expected_len,
-            "trim={trim:?} mtu={mtu}"
+            overhead + expected_len + padding,
+            "trim={trim:?} mtu={mtu} padding={padding}"
         );
         assert!(!outcome.is_fake, "trim={trim:?} mtu={mtu}");
         assert!(
             conn.fback_queue.try_borrow().unwrap().is_empty(),
             "trim={trim:?} mtu={mtu}"
         );
+        let (payload, needs_padding) =
+            decrypt_fback_with_head(&conn, &outcome, FBACK_START_CTR, expected_len + padding);
+        assert_eq!(&payload[..expected_len], expected.as_slice());
+        assert_eq!(
+            needs_padding,
+            padding > 0,
+            "trim={trim:?} mtu={mtu} padding={padding}"
+        );
+        if padding > 0 {
+            let expected_pad_byte = !expected.last().unwrap();
+            assert!(
+                payload[expected_len..]
+                    .iter()
+                    .all(|&byte| byte == expected_pad_byte),
+                "trim={trim:?} mtu={mtu} padding={padding}"
+            );
+        } else {
+            assert_eq!(payload, expected);
+        }
     }
 }
 
@@ -440,12 +488,20 @@ fn check_matrix_case(
     let before = conn.fback_queue.try_borrow().unwrap().test_get_state();
     let data_before = conn.my_ctr_data();
     conn.ctrs.my_fback = fback_ctr;
+    let is_fake = matches!(fake_mode, FakeMode::Fake);
+    let padding = expected_padding_len(
+        &conn,
+        trim,
+        if is_fake { 0 } else { serialized_len },
+        is_fake,
+    );
     let expected = expected_matrix(
         count,
         serialized_len,
         fake_mode,
         fback_ctr,
         fback_overhead(&conn),
+        padding,
     );
     let actual = conn.send_fback(fake_mode, |_gate| Ok(()), NOW);
 
@@ -487,6 +543,7 @@ fn expected_matrix(
     fake_mode: FakeMode,
     fback_ctr: u64,
     overhead: usize,
+    padding: usize,
 ) -> Result<SendResult, WTypeErr> {
     let explicit_fake = matches!(fake_mode, FakeMode::Fake);
     if count == 0 && !explicit_fake {
@@ -497,11 +554,8 @@ fn expected_matrix(
     }
 
     let is_fake = explicit_fake;
-    let sent_len = if is_fake {
-        overhead
-    } else {
-        overhead + serialized_len
-    };
+    let useful_len = if is_fake { 0 } else { serialized_len };
+    let sent_len = overhead + useful_len + padding;
     Ok(expected_outcome(sent_len, is_fake))
 }
 

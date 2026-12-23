@@ -135,7 +135,7 @@ mod tests {
         let free_len_zone = 1000;
 
         assert_eq!(
-            adjust_payload_len(&len, &free_len_zone, false, &cp, None).unwrap(),
+            adjust_payload_len(&len, &free_len_zone, &cp, None).unwrap(),
             len
         );
     }
@@ -151,7 +151,7 @@ mod tests {
         let len = 100;
         let free_len_zone = 1000;
 
-        assert!(adjust_payload_len(&len, &free_len_zone, false, &cp, None).is_err());
+        assert!(adjust_payload_len(&len, &free_len_zone, &cp, None).is_err());
     }
 
     #[test]
@@ -163,15 +163,15 @@ mod tests {
         let cp = temp;
         let len = 100;
         let free_len_zone = 1000;
-        let can_trim = false;
         let rand_n = 7;
 
         let rangee = cp.length_trimming_range().unwrap();
-        let expected =
-            fuck_coeff_of_rand_pack_trim(&free_len_zone, &len, &rand_n, &rangee, can_trim).unwrap();
+        let expected = fuck_coeff_of_rand_pack_trim(&free_len_zone, &len, &rand_n, &rangee, false)
+            .unwrap()
+            .min(len);
 
         assert_eq!(
-            adjust_payload_len(&len, &free_len_zone, can_trim, &cp, Some(rand_n)).unwrap(),
+            adjust_payload_len(&len, &free_len_zone, &cp, Some(rand_n)).unwrap(),
             expected
         );
     }
@@ -191,11 +191,20 @@ mod tests {
         // will indicate that it needs to be disabled right here.
         assert!(!cp.need_init_random());
 
-        assert_eq!(
-            get_pack_len_and_is_fake(&cp, FakeMode::Random, None, false, &77, &13, None, None)
-                .unwrap(),
-            (77, false, false)
-        );
+        let decision = get_pack_len_and_is_fake(
+            &cp,
+            FakeMode::Random,
+            PayloadLengthPolicy::VaryUseful,
+            &77,
+            &13,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(decision.useful_len(), 77);
+        assert_eq!(decision.final_len(), 77);
+        assert!(!decision.is_fake());
+        assert!(!decision.needs_padding());
     }
 
     #[test]
@@ -204,37 +213,46 @@ mod tests {
         temp.need_use_random.percent_fake_any_packets = None;
         temp.need_use_random.length_trimming_range = None;
 
-        assert_eq!(
-            get_pack_len_and_is_fake(&temp, FakeMode::Fake, Some(100), true, &77, &13, None, None)
-                .unwrap(),
-            (0, true, false)
-        );
+        let decision = get_pack_len_and_is_fake(
+            &temp,
+            FakeMode::Fake,
+            PayloadLengthPolicy::Exact,
+            &77,
+            &13,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(decision.useful_len(), 0);
+        assert_eq!(decision.final_len(), 0);
+        assert!(decision.is_fake());
+        assert!(!decision.needs_padding());
     }
 
     #[test]
-    fn forced_length_bypasses_random_without_padding() {
+    fn exact_policy_bypasses_random_without_padding() {
         let mut temp = fast_wconn_maker().connect_param().as_ref().clone();
         temp.need_use_random.percent_fake_any_packets = None;
         temp.need_use_random.length_trimming_range = Some(500);
 
-        assert_eq!(
-            get_pack_len_and_is_fake(
-                &temp,
-                FakeMode::Real,
-                Some(120),
-                true,
-                &100,
-                &13,
-                None,
-                None
-            )
-            .unwrap(),
-            (120, false, false)
-        );
+        let decision = get_pack_len_and_is_fake(
+            &temp,
+            FakeMode::Real,
+            PayloadLengthPolicy::Exact,
+            &120,
+            &13,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(decision.useful_len(), 120);
+        assert_eq!(decision.final_len(), 120);
+        assert!(!decision.is_fake());
+        assert!(!decision.needs_padding());
     }
 
     #[test]
-    fn forced_length_above_free_zone_is_error() {
+    fn length_above_free_zone_is_error() {
         let temp = fast_wconn_maker().connect_param().as_ref().clone();
         let free_zone = temp.mtu().checked_sub(13).unwrap();
 
@@ -242,12 +260,11 @@ mod tests {
             get_pack_len_and_is_fake(
                 &temp,
                 FakeMode::Real,
-                Some(free_zone + 1),
-                true,
-                &10,
+                PayloadLengthPolicy::Exact,
+                &(free_zone + 1),
                 &13,
                 None,
-                None
+                None,
             )
             .is_err()
         );

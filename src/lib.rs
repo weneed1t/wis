@@ -53,6 +53,7 @@ pub(crate) use deep::{
 pub(crate) mod t3files_recv;
 pub(crate) mod t5close_state;
 pub(crate) mod t5packets;
+pub(crate) mod t5payload_len;
 pub(crate) mod t5validation;
 
 // High-level, ready-to-use API.

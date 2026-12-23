@@ -7,7 +7,9 @@
 //! field and the current committed peer counters with `get_counter`; the caller never
 //! supplies or reconstructs that counter itself. All values in [`crate::ParsedPacket`] are still
 //! untrusted candidates. `recv_data` changes counters, close state, queues, or files only
-//! after `crypt` has authenticated the packet.
+//! after `crypt` has authenticated the packet. Real Data and Fback payloads with the NEDT
+//! marker have trailing `pad_maker` padding trimmed before file reassembly or fback
+//! counter parsing; fake payloads are ignored after authentication.
 #![forbid(clippy::indexing_slicing)]
 #![forbid(clippy::unwrap_used)]
 #![forbid(clippy::as_conversions)]
@@ -182,8 +184,11 @@ fn data_counter_to_reorder_slot(counter: u64) -> Result<u64, WTypeErr> {
         .ok_or_else(|| WTypeErr::WorkTimeErr("data counter shift by one failed".to_string()))
 }
 
-/// Extract the data payload region and apply NEDT trimming when requested.
-fn try_get_useful_data_payload<'a>(
+/// Extract the useful payload region and strip NEDT padding when present.
+///
+/// Both data and real fback packets may carry padding in their trailing payload bytes.
+/// Fake packets ignore the region entirely.
+fn try_get_useful_payload<'a>(
     pack: &'a [u8],
     topology: &PackTopology,
     head: HeadByteStruct,
@@ -436,11 +441,8 @@ impl_ws_connection! {
                 "KILL and LAST_PACKET_BEFORE_CLOSE are allowed only on fake data".to_string(),
             ));
         }
-        if pack_type.is_fback() && head.need_trim() {
-            return Err(WTypeErr::CompileFieldsErr(
-                "NEDT is only valid on data packets".to_string(),
-            ));
-        }
+        // NEDT is valid on data and fback packets: the receiver trims the trailing
+        // padding before file reassembly or fback counter parsing.
         Ok(())
     }
 
@@ -471,7 +473,7 @@ impl_ws_connection! {
                     .to_string(),
             ));
         }
-        let useful = try_get_useful_data_payload(pack, topology, head)?;
+        let useful = try_get_useful_payload(pack, topology, head)?;
 
         let reorder_counter = data_counter_to_reorder_slot(counter)?;
 
@@ -558,7 +560,7 @@ impl_ws_connection! {
         outcome.fback_processed = true;
 
         if !head.is_fake() {
-            let payload = t1fields::payload_sls(pack, topology)?;
+            let payload = try_get_useful_payload(pack, topology, head)?;
             let counter_len = topology
                 .counter_slice()
                 .ok_or_else(|| {

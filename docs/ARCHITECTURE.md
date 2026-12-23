@@ -36,7 +36,7 @@ All low-level modules are declared under `src/deep.rs` and accessed as `wis::dee
 | `t4param` | `WsConnectParam`, `WsConnectParamBuilder`, `RandConfig`, `NeedyParam`, `get_max_len_ctr_len_ttl_len_opt` | Static per-connection configuration, validation, and derived limits. |
 | `t5conn_new` | `WsConnection`, `Seeds`, `DATA_START_CTR`, `FBACK_START_CTR`, connection getters | Connection state, construction, generic algorithm owners, and state accessors. |
 | `t5connecta` | `send_data`, `send_fback`, `send_resending`, `next_wake_in`, `next_close_in`, `poll_close`, `WakeState`, `WakeDeadline`, `RecvOutcome`, re-exported `SendResult`/`SendOutcome`/`SendKind`/`PayloadErr`, `kill`, `paste_file`, `check_paste_file` | Outbound packet paths, close control, scheduler snapshot, file enqueue, and close requests. |
-| `t5coon_d3_rand` | `FakeMode`, `get_pack_len_and_is_fake` | Fake-packet and payload-trimming decisions. |
+| `t5coon_d3_rand` | `FakeMode`, `PayloadLengthPolicy`, `PayloadLengthDecision`, `get_pack_len_and_is_fake` | Explicit fake-packet and payload-length/padding decisions. |
 | `t5pack_flds` | `parse_packet_with_scheme` (also root), `get_all_pub_info_of_package`, `MutCockSuck`, `init_all_pack_to_send` | High-level topology-selecting public parse wrapper, raw public header parse for relays, and low-level outbound packet serializer. |
 | `t5recv` | `ParsedPacket`, `PacketBytes`, `recv_data`, `get_files` | Public parse record, authentication boundary, inbound queues/commit, handshake/file routing, and completed-file pull API. |
 | `w1rcc` | `Rcc`, `WsArc`, `WsRc` | Compile-time ownership selection: default/`--features arc` selects `WsArc` (`std::sync::Arc`), `--features rc` selects `WsRc` (`std::rc::Rc`). The only production module allowed to import raw `Arc`/`Rc`. |
@@ -118,7 +118,9 @@ new() --default key--> handshake in progress --new key installed--> established
 
 - `send_data` builds one data (or fake/control) packet per call when there is work. It writes into a reusable connection-owned buffer and invokes your transport callback with the exact valid packet slice.
 - The callback is synchronous and non-reentrant. Packet state advances only after the callback accepts the packet; a callback error leaves committed state unchanged (subject to method-specific post-transport caveats documented in source).
-- Successful real/fake packets are tracked in the unconfirmed queue under their data counter. Fake packets carry no useful file payload and do not commit file bytes.
+- Successful real/fake packets are tracked in the unconfirmed queue under their data counter. Fake packets carry no useful file/fback payload, never invoke the payload source callback, and do not commit file bytes; with `length_trimming_range(Some(_))` they may carry unmarked random filler in the payload area.
+- Payload lengths are explicit policy decisions. File Data uses `VaryUseful` and never adds padding or NEDT: with a range it varies its useful chunk length within `min(remaining_file, free_zone)` using the legacy asymmetric formula capped to that maximum. Resend and real Fback use `FixedUsefulWithPadding`: their useful bytes stay exact and a random trailing padding tail may be appended, with NEDT set only when padding is non-empty.
+- `length_trimming_range(None)` disables all random length/padding behavior even when a `Randomer` exists for fake-packet probability: Data takes the maximum fit, resend/real Fback are exact, and fake payload is empty.
 - `send_fback` serializes acknowledged counters from the fback queue, calls the transport, and consumes the queue only after acceptance. Fback packets are best-effort and never enter the resend queue.
 - `send_resending` scans expired entries in the unconfirmed queue, rebuilds them under their original counters, and invokes the callback per packet. Retry attempts/RTO backoff are applied by the connection; a failure after callback acceptance is terminal for the connection.
 

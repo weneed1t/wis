@@ -22,12 +22,12 @@ use crate::{checked_cast, w1utils};
 pub struct RandConfig {
     /// Scaled fake-packet probability (`0..=u32::MAX`), if configured.
     pub percent_fake_any_packets: Option<u32>,
-    /// Payload-trimming maximum reduction parameter, if configured.
+    /// Randomized payload-length and padding range parameter, if configured.
     pub length_trimming_range: Option<usize>,
 }
 
 impl RandConfig {
-    /// Returns `true` when fake packets or payload trimming need a random source.
+    /// Returns `true` when fake packets or randomized payload lengths need a random source.
     pub fn need_use_random(&self) -> bool {
         self.percent_fake_any_packets.is_some() || self.length_trimming_range.is_some()
     }
@@ -802,13 +802,25 @@ impl WsConnectParamBuilder {
         self
     }
 
-    /// Sets the maximum random payload-length reduction.
+    /// Sets the random payload-length and padding range.
     ///
-    /// `None` disables length trimming. `Some(value)` requires `1 <= value <= mtu` and
-    /// requires a random seed in `Seeds`. The serializer derives a per-packet length in
-    /// the range from the topology minimum to `mtu` using the random input and this
-    /// range; see [`crate::deep::w1utils::fuck_coeff_of_rand_pack_trim`] for the exact
-    /// adjustment rule. The final length is clamped to `1..=mtu`.
+    /// `None` disables randomization: padding and fake filler are zero, file Data uses
+    /// the largest packet that fits, and resend/real-fback payloads are exact. This is
+    /// true even when a `Randomer` is present for fake-packet probability.
+    ///
+    /// `Some(value)` requires `1 <= value <= mtu` and a random source. With a range:
+    /// - file Data selects a useful length with the historical asymmetric formula
+    ///   (`range / 2` shrink plus `rand % range` growth), capped to the available
+    ///   file/free-zone maximum, and never appends padding or sets NEDT;
+    /// - resend and real fback keep their useful bytes exact and may append a trailing
+    ///   padding tail of length `rand % min(range, available_free)`; NEDT is set only
+    ///   when that tail is non-empty;
+    /// - fake Data, fake fback, and KILL/LAST close packets carry zero useful bytes and
+    ///   may fill the whole payload area with unmarked random bytes of the same bounded
+    ///   length; their NEDT bit stays clear.
+    ///
+    /// See [`crate::deep::t5coon_d3_rand::PayloadLengthPolicy`] and
+    /// [`crate::deep::t5coon_d3_rand::get_pack_len_and_is_fake`] for the decision API.
     pub fn length_trimming_range(mut self, value: Option<usize>) -> Self {
         self.length_trimming_range = value;
         self

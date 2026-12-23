@@ -200,6 +200,11 @@ replayed.
   with `need_use_random() -> bool` — derived randomization configuration.
 - `FakeMode` — `Random` (use configured probability), `Real` (force real), or `Fake`
   (force fake). Methods: `from_is_fake`, `forced_is_fake`, `allows_empty_fback`, `resolve`.
+  Fake packets carry no useful payload and never invoke the payload source callback.
+- `length_trimming_range(None)` disables all random length and padding behavior even if a
+  random source exists for fake-packet probability: real Data uses the largest payload
+  that fits, resend/real fback payloads are exact, and fake payload area is empty.
+  `Some(range)` enables the policy-driven behavior described in §2.12.
 
 `ConnectionConfig` and `wis:` configuration API (also in `wis::deep::t0config`):
 
@@ -281,10 +286,13 @@ are comma-separated tokens `TrickyByte`, `Counter:<n>`, `IdSender:<n>`,
   and sufficient field capacity when used in a topology. Getters `max`, `edit`, `start`,
   `forced_pruning`.
 - `HeadByteStruct` — one encrypted control byte with bit flags: bit 0 `is_fake`, bit 1
-  `need_trim`/padding marker, bit 2 `is_kill`, bit 3 `last_packet_before_close`, bits
-  4..=7 reserved. Constructors `new`, `from_byte`, `to_byte`; getters/setters include
-  `is_fake`, `set_is_fake`, `is_kill`, `set_is_kill`, `need_trim`,
-  `set_need_trim_is_pad`, `is_last_packet_before_close`,
+  `need_trim`/NEDT padding marker, bit 2 `is_kill`, bit 3 `last_packet_before_close`,
+  bits 4..=7 reserved. `NEDT` is set only on real fixed-useful packets (resend/real fback)
+  with a non-empty trailing padding tail; it is clear for file Data and every fake packet.
+  On receive, real Data and Fback payloads with `NEDT` have `pad_maker` padding trimmed
+  before file reassembly or fback parsing. Constructors `new`, `from_byte`, `to_byte`;
+  getters/setters include `is_fake`, `set_is_fake`, `is_kill`, `set_is_kill`,
+  `need_trim`, `set_need_trim_is_pad`, `is_last_packet_before_close`,
   `set_last_packet_before_close`, and reserved bit accessors `reserve_3`..`reserve_7` /
   `set_reserve_3`..`set_reserve_7`.
 - `AtomHandFile<T>` — handshake step: `InitiatorFileSize(usize)`,
@@ -534,11 +542,31 @@ noted.
 ### 2.12 `deep::t5coon_d3_rand`
 
 - `FakeMode` — see §1.4.
-- `get_pack_len_and_is_fake(cp, fake_mode, force_payload_len, can_trim, payload_len,
-  overhead_len, rand_for_fake, rand_for_range) -> Result<(usize, bool, bool), String>` —
-  returns `(final_payload_len, is_fake, needs_trim)`. A fake packet has zero payload; a
-  forced payload length bypasses random trimming and is checked against free payload
-  space.
+- `PayloadLengthPolicy` — explicit outbound length policy: `Exact` (fixed useful bytes, no
+  padding), `VaryUseful` (file Data may vary its useful length, never pads), or
+  `FixedUsefulWithPadding` (fixed useful bytes plus an optional random padding tail).
+- `PayloadLengthDecision` — validated result with getters `useful_len()`, `final_len()`,
+  `is_fake()`, and `needs_padding()`. Invariants: `useful_len <= final_len`; a real packet
+  has padding exactly when `final_len > useful_len`; a fake packet has zero useful bytes
+  and never sets the padding marker.
+- `get_pack_len_and_is_fake(cp, fake_mode, policy, payload_len, overhead_len,
+  rand_for_fake, rand_for_range) -> Result<PayloadLengthDecision, String>` — resolves one
+  packet's payload layout from the free payload zone (`mtu - overhead_len`):
+  - `length_trimming_range = None`: real packets keep their offered length exactly,
+    padding is always zero, and fake packets have zero final length; this applies even
+    when a `Randomer` exists only for `percent_fake_any_packets`.
+  - `Exact`: fixed useful bytes, no padding.
+  - `VaryUseful`: picks a useful length with the historical asymmetric formula
+    (`range / 2` shrink, `rand % range` growth) evaluated against the free zone and
+    capped to the offered useful bytes; final length equals that useful length, so file
+    Data never pads or sets NEDT.
+  - `FixedUsefulWithPadding`: keeps useful bytes exact and appends
+    `rand % min(range, available_free)` trailing padding bytes; zero padding is allowed
+    and means no NEDT marker. A zero-useful packet has no padding room and stays exact.
+  - Fake modes: zero useful bytes; with a range, the entire payload area is an unmarked
+    random filler of length `rand % min(range, free_zone)`. Fake filler never sets NEDT.
+  - A useful length larger than the free payload zone is an error. Policies that select a
+    random length or padding require `rand_for_range = Some(_)` when a range is set.
 
 ### 2.13 `deep::t5pack_flds`
 
@@ -596,8 +624,9 @@ Low-level checked utilities:
 - `Ema` — exponential moving average (`new`, `next`, `get`; test-only `f_is_initialized`,
   `f_current_avg`, `f_alpha`).
 - `fuck_coeff_of_rand_pack_trim(max_len, payload_len, rand_num, rand_range, no_trim)` —
-  random packet-length adjustment helper used by length trimming; returns a length
-  clamped to `[1, max_len]`.
+  legacy-compatible random packet-length adjustment wrapper preserving the historical
+  asymmetric `range / 2` plus `rand % range` formula; returns a length clamped to
+  `[1, max_len]`. Normal send paths use `PayloadLengthPolicy` decisions instead.
 
 ### 2.17 `deep::wacross`
 

@@ -241,7 +241,7 @@ let param = WsConnectParamBuilder::new(scheme)
     .safe_mesh(true)                // reject schemes where any variant lacks TTL
     .ttl_max_start_cost(ttl)
     .percent_fake_any_packets(None) // Some(0.1) means 10% fake traffic
-    .length_trimming_range(None)    // Some(n) randomizes payload length
+    .length_trimming_range(None)    // Some(n) randomizes payload length/padding
     .build()?;
 ```
 
@@ -255,7 +255,7 @@ Notes that prevent common configuration mistakes:
 - Queue constraints: `maximum_length_fback_queue_packages <= maximum_length_queue_unconfirmed_packages <= maximum_length_udp_queue_packages`; equality is accepted. All must be positive and fit within the topology's counter capacity. The fback queue must also fit in one fback packet at the configured MTU; `build()` returns an error if it is too large rather than silently reducing it. Start with conservative values and use the builder's validation errors to adjust them.
 - Validation is structural/protocol only: it does not enforce a hard memory cap or reserve a memory budget. Connection construction preallocates buffers sized from `mtu` and the queue lengths (for example `vec![0; mtu]` and queue arrays), so choosing `mtu` and queue sizes for your target memory budget is the caller's responsibility; values that pass validation can still cause huge allocations, OOM, or process abort when a connection is constructed.
 - `percent_fake_any_packets` accepts a fraction in `(0.0, 1.0]`, despite its name. Use `FakeMode::Random` when sending to honor it; `FakeMode::Real` / `FakeMode::Fake` force a behavior.
-- `length_trimming_range` is 1..=mtu and requires a `Randomer` and `Seeds::random`.
+- `length_trimming_range` is 1..=mtu and requires a `Randomer` and `Seeds::random`. `None` disables all random length/padding behavior even when a random source exists for fake-packet probability. With `Some(n)`, file Data varies only its useful chunk length (never padding/NEDT); resend and real fback keep useful bytes exact and may add a random padding tail with NEDT set only when padding is non-zero; fake Data/fback/close packets carry zero useful bytes and may fill the payload area with unmarked random filler.
 - `ttl_max_start_cost(ttl)` is required if and only if the scheme has at least one `TTL` field.
 - `safe_mesh(true)` hard-requires every topology variant in the scheme to contain a `TTL` field; `build()` rejects schemes with mixed TTL/no-TTL variants or no TTL field at all. The default `safe_mesh(false)` preserves mixed-TTL acceptance. **If you build a mesh network and some topology variants lack a `TTL` field, you must ensure packets cannot live forever yourself:** those variants have no TTL/hop-limit protection, so packets may live forever or loop. Use only TTL-enabled variants or set `safe_mesh(true)` to reject any such scheme.
 - `max_len_file` defaults to 10 MiB. `Some(0)` is rejected, and `None` does not disable the limit for a live connection: `WSFileSplitter::new(None)` applies the 10 MiB `DEFAULT_MAX_RECV_FILE_SIZE` fallback. Use a positive explicit limit for bounded memory.
@@ -564,7 +564,8 @@ The mesh256 suite uses exactly this public parse/TTL/forward split and verifies 
 ### Fake traffic, padding, and user fields
 
 - `percent_fake_any_packets(Some(f))` with `FakeMode::Random` can emit fake data/fback packets with probability `f` (0 < f <= 1).
-- `length_trimming_range(Some(n))` randomizes packet payload lengths within the valid payload budget and needs `Seeds::random` and a `Randomer`.
+- Fake data, fake fback, and KILL/LAST close packets carry zero useful bytes and never invoke payload sources. With `length_trimming_range(Some(n))`, their payload area may be filled with `rand % min(n, free_payload_zone)` unmarked random bytes; NEDT stays clear. Without a range, fake payload area is empty even if a `Randomer` is configured for fake probability.
+- `length_trimming_range(Some(n))` enables random payload lengths/padding and needs `Seeds::random` and a `Randomer`. File Data never adds padding or NEDT: it selects a useful chunk length with the historical asymmetric formula (`n / 2` shrink, `rand % n` growth), capped to `min(remaining_file, free_payload_zone)`, and the receiver reassembles the exact file bytes. Resend and real fback keep their useful bytes exact and may append a padding tail of `rand % min(n, available_free)` bytes; NEDT is set only when padding is non-zero, and the receiver trims it before parsing. Zero padding is valid, and a zero-useful fixed packet has no padding room. `length_trimming_range(None)` disables all of this even when a `Randomer` exists for fake packets: Data takes the maximum fit, resend/real fback are exact, and fake payload is empty.
 - `UserField(n)` insert non-encrypted trash/user bytes filled by `Thrasher`; useful for traffic mimicry, but not confidential data.
 - `GroupPack` + `TrickyByte` + `TrickyBMaker` vary packet layouts. All variants in a group must have compatible field lengths and a common tricky position, and both peers/relays must be able to choose the topology from the packet byte.
 
