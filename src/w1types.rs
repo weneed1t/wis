@@ -97,6 +97,19 @@ impl PackScheme {
     pub fn is_one(&self) -> bool {
         matches!(self, Self::OnePack(_))
     }
+    /// Reports whether every topology variant in this scheme has a `Len` field.
+    ///
+    /// For [`PackScheme::OnePack`] this returns `Some((true, len))` when the single
+    /// topology has a `Len` field and `None` otherwise. For [`PackScheme::GroupPack`]
+    /// this delegates to [`GroupTopology::all_have_len_field`]: all variants with `Len`
+    /// yield `Some((true, len))`, mixed variants yield `Some((false, len))`, and a group
+    /// without any `Len` field yields `None`.
+    pub fn all_have_len_field(&self) -> Option<(bool, usize)> {
+        match self {
+            Self::OnePack(x) => x.len_slice().map(|(_, _, len)| (true, len)),
+            Self::GroupPack(x) => x.all_have_len_field(),
+        }
+    }
     /// Maximum minimal packet length for data packets in this scheme.
     ///
     /// For [`PackScheme::OnePack`] the single topology is used for every packet, so

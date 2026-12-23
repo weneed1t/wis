@@ -151,7 +151,8 @@ replayed.
     `latency_increase_coefficient = 0.2`;
   - `sleep_time_fback = 20.0`, `rto_noise_filtering = 0.0`;
   - `max_len_file = Some(10 * 1024 * 1024)`;
-  - `intermediate_questionable_packages_queue = false`, `safe_mesh = false`;
+  - `intermediate_questionable_packages_queue = false`, `safe_mesh = false`,
+    `tcp_mode = false`;
   - `percent_fake_any_packets = None`, `length_trimming_range = None`, `ttl = None`;
   - queue sizes and `max_num_attempts_resend_package` have no default and must be set.
   Setters: `mtu`, `instant_feedback_on_packet_loss`, `max_ms_latency`, `min_ms_latency`,
@@ -161,7 +162,7 @@ replayed.
   `max_num_attempts_resend_package`, `ttl_max_start_cost(Ttl)`,
   `percent_fake_any_packets(Option<f32>)`, `length_trimming_range(Option<usize>)`,
   `intermediate_questionable_packages_queue(bool)`, `safe_mesh(bool)`,
-  `max_len_file(Option<usize>)`.
+  `tcp_mode(bool)`, `max_len_file(Option<usize>)`.
   `build(self) -> Result<WsConnectParam, String>` validates required fields and the
   structural/protocol constraints below; it does not enforce a memory cap.
 - `WsConnectParam` — validated static parameters; `WsConnectParam::new(...)` is the
@@ -173,12 +174,13 @@ replayed.
   `maximum_length_queue_unconfirmed_packages()`, `percent_fake_any_packets() -> Option<u32>`
   (scaled), `length_trimming_range() -> Option<usize>`,
   `instant_feedback_on_packet_loss()`, `intermediate_questionable_packages_queue()`,
-  `safe_mesh() -> bool`, `max_len_file() -> Option<usize>`, `ctr_max_capacity_real()`,
-  `need_init_random()`.
+  `safe_mesh() -> bool`, `tcp_mode() -> bool`, `max_len_file() -> Option<usize>`,
+  `ctr_max_capacity_real()`, `need_init_random()`.
   Validation rules include: positive queue sizes with
   `fback <= unconfirmed <= udp`, queue/attempt limits within the topology counter capacity,
   fback batch fitting the fback receive buffer at `mtu`, `ttl` present iff the topology has
   `TTL`, `safe_mesh = true` only when every topology variant has `TTL`,
+  `tcp_mode = true` only when every topology variant has `Len`,
   `percent_fake_any_packets` in `(0.0, 1.0]`, `length_trimming_range` in `1..=mtu`,
   `max_len_file != Some(0)`, and `min_ms_latency <= start_ms_latency <= max_ms_latency`
   with `latency_increase_coefficient` in `(0.0, 1.0]`.
@@ -189,6 +191,11 @@ replayed.
   must ensure their lifetime, use only TTL-enabled variants, or set `safe_mesh(true)`,
   which hard-rejects any scheme where not every topology variant has a `TTL` field
   (including schemes with no TTL field at all).
+  **TCP length requirement:** `tcp_mode` defaults to `false` and is independent of
+  `scheme.tcp_mode`. When `tcp_mode = true`, every topology variant must contain a
+  `Len` field; mixed groups and schemes without `Len` are rejected because packets
+  cannot be delimited in a TCP/stream transport. When `false`, this parameter does
+  not require `Len`.
   `max_len_file = None` does not disable the limit in a live connection: its splitter uses
   `WSFileSplitter::DEFAULT_MAX_RECV_FILE_SIZE` (10 MiB).
   Validation is structural/protocol only and does not enforce a hard memory cap or
@@ -235,7 +242,9 @@ keys include `scheme.mode` (`one`/`group`), `scheme.tag_len`, `scheme.data_save`
 `scheme.tcp_mode`, `scheme.one.fields`, and `scheme.group.count`,
 `scheme.group.<i>.key`, `scheme.group.<i>.type`, `scheme.group.<i>.fields`. Optional
 parameter key `param.safe_mesh` (`t`, default `false`) enables the strict
-all-variants-have-TTL check; canonical serialization always emits it. Field lists
+all-variants-have-TTL check, and optional `param.tcp_mode` (`t`, default `false`)
+independently enables the strict all-variants-have-`Len` check; canonical
+serialization always emits both. Field lists
 are comma-separated tokens `TrickyByte`, `Counter:<n>`, `IdSender:<n>`,
 `IdReceiver:<n>`, `IdConnect:<n>`, `Len:<n>`, `HeadCRC:<n>`, `TTL:<n>`, `Nonce:<n>`, and
 `UserField:<n>` (order and repeated user fields preserved). Identity values
@@ -246,6 +255,8 @@ are comma-separated tokens `TrickyByte`, `Counter:<n>`, `IdSender:<n>`,
 
 - `PackScheme` — `OnePack(PackTopology)` or `GroupPack(GroupTopology)`. Methods:
   `get_topol(tbyte, group_pack_type) -> Option<&PackTopology>`, `is_group()`, `is_one()`,
+  `all_have_len_field() -> Option<(bool, usize)>` (`Some((true, len))` when every
+  variant has `Len`, `Some((false, len))` for mixed groups, `None` without `Len`),
   `data_max_minimal_len()`, `fback_max_minimal_len()`.
 - `PackTopology` — validated packet layout. `PackTopology::new(mtu, fields, tcp_mode,
   data_save)` validates field lengths/order and computes field slices. Public methods:
@@ -515,7 +526,8 @@ noted.
 ### 2.9 `deep::t4param`
 
 - `RandConfig`, `NeedyParam` (maximum overheads, counter slice length, optional TTL slice
-  length, and `all_have_ttl` indicating whether every topology variant has a TTL field),
+  length, `all_have_ttl` indicating whether every topology variant has a TTL field, and
+  `all_have_len` indicating whether every topology variant has a `Len` field),
   `get_max_len_ctr_len_ttl_len_opt(scheme) -> Result<NeedyParam, String>` —
   scheme-derived limits used by `WsConnectParam::new`.
 - `WsConnectParam`, `WsConnectParamBuilder` — all getters/setters in §1.4.

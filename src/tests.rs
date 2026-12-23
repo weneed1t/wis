@@ -39,6 +39,7 @@ mod t5thread_boundary_test;
 mod t5timing_test;
 mod t5validation_test;
 mod t5watchdog_hard_test;
+mod tcp_mode_param_test;
 
 #[path = "tests_finall/mod.rs"]
 mod tests_finall;

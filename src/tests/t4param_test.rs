@@ -1898,6 +1898,7 @@ mod tests_max_len {
             counter_slice_len: topo.counter_slice().unwrap().2, // always Some
             ttl_slice_len: topo.ttl_slice().map(|(_, _, len)| len),
             all_have_ttl: topo.ttl_slice().is_some(),
+            all_have_len: topo.len_slice().is_some(),
         }
     }
 
@@ -1915,6 +1916,7 @@ mod tests_max_len {
             counter_slice_len: counter.1,
             ttl_slice_len: group.all_have_ttl_field().map(|(_, len)| len),
             all_have_ttl: matches!(group.all_have_ttl_field(), Some((true, _))),
+            all_have_len: matches!(group.all_have_len_field(), Some((true, _))),
         }
     }
 
@@ -2156,7 +2158,7 @@ mod tests_safe_mesh {
     ) -> Result<WsConnectParam, String> {
         WsConnectParam::new(
             scheme, 1400, false, 100, 20, 60, 3, 100.0, 10.0, 50.0, 0.5, 0.0, 0.0, ttl, None, None,
-            None, false, safe_mesh,
+            None, false, safe_mesh, false,
         )
     }
 

@@ -251,6 +251,7 @@ mod tests {
                 .intermediate_questionable_packages_queue()
         );
         assert!(!config.connect_param.safe_mesh());
+        assert!(!config.connect_param.tcp_mode());
         assert_eq!(config.connect_param.percent_fake_any_packets(), None);
         assert_eq!(config.connect_param.length_trimming_range(), None);
         assert_eq!(config.connect_param.ttl_max_start_cost(), None);
@@ -1168,6 +1169,7 @@ mod tests {
             Some(&Value::Bool(false))
         );
         assert_eq!(values.get("param.safe_mesh"), Some(&Value::Bool(false)));
+        assert_eq!(values.get("param.tcp_mode"), Some(&Value::Bool(false)));
         assert_eq!(
             values.get("connection.default_enc_key"),
             Some(&Value::Bytes(KEY.to_vec().into_boxed_slice()))

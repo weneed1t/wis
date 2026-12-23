@@ -50,6 +50,12 @@ pub struct NeedyParam {
     /// `true` only when `all_have_ttl_field()` returns `Some((true, _))`; mixed
     /// variants (`Some((false, _))`) and groups without TTL (`None`) are `false`.
     pub all_have_ttl: bool,
+    /// `true` only when every topology variant in the scheme has a `Len` field.
+    ///
+    /// This is `matches!(scheme.all_have_len_field(), Some((true, _)))`: a single
+    /// topology with `Len` is `true`, while mixed groups and schemes without `Len`
+    /// are `false`.
+    pub all_have_len: bool,
 }
 
 /// Build the scheme-derived limits used by [`WsConnectParam::new`].
@@ -60,8 +66,10 @@ pub struct NeedyParam {
 /// - `absolute_maximal_fback_overhead` — maximum fback packet overhead;
 /// - `counter_slice_len` — size of the counter field;
 /// - `ttl_slice_len` — optional size of the TTL field;
-/// - `all_have_ttl` — whether every topology variant has a TTL field.
+/// - `all_have_ttl` — whether every topology variant has a TTL field;
+/// - `all_have_len` — whether every topology variant has a `Len` field.
 pub fn get_max_len_ctr_len_ttl_len_opt(scheme: PackScheme) -> Result<NeedyParam, String> {
+    let all_have_len = matches!(scheme.all_have_len_field(), Some((true, _)));
     Ok(match scheme {
         PackScheme::GroupPack(x) => {
             let counter_slice_len = x.all_have_counter_field().ok_or("PackScheme::GroupPack x.all_have_counter_field() == None; for this algorithm to work, all package topologies must have a counter field!")?;
@@ -82,6 +90,7 @@ pub fn get_max_len_ctr_len_ttl_len_opt(scheme: PackScheme) -> Result<NeedyParam,
                 counter_slice_len: counter_slice_len.1,
                 ttl_slice_len: ttl_field.map(|(_, third)| third),
                 all_have_ttl: matches!(ttl_field, Some((true, _))),
+                all_have_len,
             }
         },
         PackScheme::OnePack(x) => {
@@ -99,6 +108,7 @@ pub fn get_max_len_ctr_len_ttl_len_opt(scheme: PackScheme) -> Result<NeedyParam,
                     .2,
                 ttl_slice_len: ttl_slice.map(|(_, _, third)| third),
                 all_have_ttl: ttl_slice.is_some(),
+                all_have_len,
             }
         },
     })
@@ -140,6 +150,7 @@ pub struct WsConnectParam {
     max_len_file: Option<usize>,
     intermediate_questionable_packages_queue: bool,
     safe_mesh: bool,
+    tcp_mode: bool,
     pub(crate) need_use_random: RandConfig,
 }
 
@@ -168,11 +179,19 @@ impl WsConnectParam {
     /// on those variants yourself, use only TTL-enabled variants, or set
     /// `safe_mesh(true)`.
     ///
+    /// When `tcp_mode` is `true`, every topology variant in `scheme` must contain a
+    /// `Len` field; mixed groups (some variants with `Len`, some without) and schemes
+    /// without any `Len` field are rejected. This is a network-wide parameter
+    /// independent of the topology constructor's `scheme.tcp_mode`; it exists because
+    /// TCP/stream transports need a length field to delimit packet boundaries. When
+    /// `tcp_mode` is `false`, `Len` is not required by this validation.
+    ///
     /// # Errors
     ///
     /// Returns an error when structural/protocol parameters are invalid, including
-    /// `safe_mesh = true` for a scheme where any topology variant lacks a TTL field.
-    /// See [`WsConnectParamBuilder`] for the recommended owned builder.
+    /// `safe_mesh = true` for a scheme where any topology variant lacks a TTL field,
+    /// or `tcp_mode = true` for a scheme where any topology variant lacks a `Len`
+    /// field. See [`WsConnectParamBuilder`] for the recommended owned builder.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         scheme: PackScheme,
@@ -203,6 +222,7 @@ impl WsConnectParam {
         max_len_file: Option<usize>,
         intermediate_questionable_packages_queue: bool,
         safe_mesh: bool,
+        tcp_mode: bool,
     ) -> Result<Self, String> {
         let needy_param = get_max_len_ctr_len_ttl_len_opt(scheme.clone())?;
 
@@ -212,6 +232,16 @@ impl WsConnectParam {
                  mixed or missing TTL fields are rejected because packets in variants without \
                  TTL have no hop-lifetime protection and may live forever. Add a TTL field to \
                  every topology variant or set safe_mesh(false) to accept this scheme."
+                    .to_string(),
+            );
+        }
+
+        if tcp_mode && !needy_param.all_have_len {
+            return Err(
+                "tcp_mode = true requires every topology variant to contain a Len field; \
+                 mixed or missing Len fields are rejected because packets in variants without \
+                 Len cannot be delimited in a TCP/stream transport. Add a Len field to every \
+                 topology variant or set tcp_mode(false) to accept this scheme."
                     .to_string(),
             );
         }
@@ -469,6 +499,7 @@ impl WsConnectParam {
             max_len_file,
             intermediate_questionable_packages_queue,
             safe_mesh,
+            tcp_mode,
             need_use_random: RandConfig {
                 percent_fake_any_packets: none_or_some_f32_as_u32(percent_fake_any_packets)?,
                 length_trimming_range,
@@ -574,6 +605,13 @@ impl WsConnectParam {
     pub fn safe_mesh(&self) -> bool {
         self.safe_mesh
     }
+    /// Returns whether the network-wide strict `Len` validation was enabled.
+    ///
+    /// When `true`, construction rejected any scheme where not every topology variant
+    /// had a `Len` field. This setting is independent of `scheme.tcp_mode`.
+    pub fn tcp_mode(&self) -> bool {
+        self.tcp_mode
+    }
 }
 
 /// A builder for `WsConnectParam` that follows the consuming (owned) pattern.
@@ -611,6 +649,7 @@ pub struct WsConnectParamBuilder {
     length_trimming_range: Option<usize>,
     intermediate_questionable_packages_queue: bool,
     safe_mesh: bool,
+    tcp_mode: bool,
     max_len_file: Option<Option<usize>>, // default is Some(10*1024*1024)
 }
 
@@ -641,6 +680,7 @@ impl WsConnectParamBuilder {
             max_len_file: Some(Some(10 * 1024 * 1024)), // default Some(...)
             intermediate_questionable_packages_queue: false,
             safe_mesh: false,
+            tcp_mode: false,
         }
     }
 
@@ -875,6 +915,18 @@ impl WsConnectParamBuilder {
         self.safe_mesh = value;
         self
     }
+    /// Requires every topology variant in the scheme to contain a `Len` field.
+    ///
+    /// The default is `false`. When `true`, `build` rejects any scheme where at least
+    /// one topology variant lacks a `Len` field, including groups mixing variants with
+    /// and without `Len` and schemes without any `Len` field. This network-wide setting
+    /// is independent of the topology constructor's `scheme.tcp_mode` and ensures
+    /// packets can be delimited in a TCP/stream transport. Setting `false` imposes no
+    /// `Len` requirement.
+    pub fn tcp_mode(mut self, value: bool) -> Self {
+        self.tcp_mode = value;
+        self
+    }
     /// Sets the maximum incoming and outgoing file size.
     ///
     /// The default is `Some(10 * 1024 * 1024)`. `Some(0)` is rejected by `build`.
@@ -938,6 +990,7 @@ impl WsConnectParamBuilder {
             max_len_file,
             intermediate_questionable_packages_queue,
             self.safe_mesh,
+            self.tcp_mode,
         )
     }
 }

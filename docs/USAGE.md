@@ -239,6 +239,7 @@ let param = WsConnectParamBuilder::new(scheme)
     .max_len_file(Some(10 * 1024 * 1024))
     .intermediate_questionable_packages_queue(true)
     .safe_mesh(true)                // reject schemes where any variant lacks TTL
+    .tcp_mode(false)                // true: reject schemes where any variant lacks Len
     .ttl_max_start_cost(ttl)
     .percent_fake_any_packets(None) // Some(0.1) means 10% fake traffic
     .length_trimming_range(None)    // Some(n) randomizes payload length/padding
@@ -258,6 +259,7 @@ Notes that prevent common configuration mistakes:
 - `length_trimming_range` is 1..=mtu and requires a `Randomer` and `Seeds::random`. `None` disables all random length/padding behavior even when a random source exists for fake-packet probability. With `Some(n)`, file Data varies only its useful chunk length (never padding/NEDT); resend and real fback keep useful bytes exact and may add a random padding tail with NEDT set only when padding is non-zero; fake Data/fback/close packets carry zero useful bytes and may fill the payload area with unmarked random filler.
 - `ttl_max_start_cost(ttl)` is required if and only if the scheme has at least one `TTL` field.
 - `safe_mesh(true)` hard-requires every topology variant in the scheme to contain a `TTL` field; `build()` rejects schemes with mixed TTL/no-TTL variants or no TTL field at all. The default `safe_mesh(false)` preserves mixed-TTL acceptance. **If you build a mesh network and some topology variants lack a `TTL` field, you must ensure packets cannot live forever yourself:** those variants have no TTL/hop-limit protection, so packets may live forever or loop. Use only TTL-enabled variants or set `safe_mesh(true)` to reject any such scheme.
+- `tcp_mode(true)` hard-requires every topology variant in the scheme to contain a `Len` field; `build()` rejects schemes with mixed Len/no-Len variants or no `Len` field at all. This network-wide setting defaults to `false` and is independent of `scheme.tcp_mode`. Use it when packets travel over a TCP/stream transport and need length-delimited framing; `false` imposes no `Len` requirement.
 - `max_len_file` defaults to 10 MiB. `Some(0)` is rejected, and `None` does not disable the limit for a live connection: `WSFileSplitter::new(None)` applies the 10 MiB `DEFAULT_MAX_RECV_FILE_SIZE` fallback. Use a positive explicit limit for bounded memory.
 - `intermediate_questionable_packages_queue(true)` keeps packets that failed authentication during an unfinished handshake so they can be retried after a key switch. It is useful on reordering links; it is optional.
 - `WsConnectParam` is cheap to clone/share as a configuration object; each connection copies the parameter into an internal `Rcc` (compile-time selected `WsArc` or `WsRc`).
@@ -287,7 +289,7 @@ Supported keys are flat and indexed:
 - `scheme.one.fields` for a single topology
 - `scheme.group.count`, `scheme.group.<i>.key`, `scheme.group.<i>.type` (`data`, `fback`, `any`), and `scheme.group.<i>.fields` for grouped topologies (up to 255 variants)
 - required parameter keys: `param.maximum_length_udp_queue_packages`, `param.maximum_length_fback_queue_packages`, `param.maximum_length_queue_unconfirmed_packages`, `param.max_num_attempts_resend_package`
-- optional parameter keys: `param.mtu`, `param.instant_feedback_on_packet_loss`, `param.max_ms_latency`, `param.min_ms_latency`, `param.start_ms_latency`, `param.latency_increase_coefficient`, `param.sleep_time_fback`, `param.rto_noise_filtering`, `param.max_len_file` (`default`, `none`, or a positive integer), `param.intermediate_questionable_packages_queue`, `param.safe_mesh`, `param.percent_fake_any_packets`, `param.length_trimming_range`
+- optional parameter keys: `param.mtu`, `param.instant_feedback_on_packet_loss`, `param.max_ms_latency`, `param.min_ms_latency`, `param.start_ms_latency`, `param.latency_increase_coefficient`, `param.sleep_time_fback`, `param.rto_noise_filtering`, `param.max_len_file` (`default`, `none`, or a positive integer), `param.intermediate_questionable_packages_queue`, `param.safe_mesh`, `param.tcp_mode`, `param.percent_fake_any_packets`, `param.length_trimming_range`
 - TTL keys (all four if any): `param.ttl.max`, `param.ttl.edit`, `param.ttl.start`, `param.ttl.forced_pruning`
 - connection keys: `connection.default_enc_key` (required by `parse_connection_config`), `seeds.handmaker` (required by `parse_connection_config`), and optional `seeds.nonce`, `seeds.random`, `seeds.user_field`, `seeds.crc`, `seeds.tricky`
 
